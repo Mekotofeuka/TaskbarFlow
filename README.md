@@ -1,21 +1,53 @@
+<div align="center">
+
 # TaskbarFlow
 
-Lightweight native Rust engine for Windows 10 that centers taskbar icons, styles the taskbar with zero black-flash flicker, mirrors the system tray across monitors, and manages displays from a single WebView2 Studio UI.
+**Native Rust taskbar centering, flicker-free styling, Liquid Glass, secondary tray mirror, and display manager for Windows 10.**
 
-[Русская версия ниже](#русская-версия)
+English | [Русский](README.ru.md)
 
-## Features
+[![Platform](https://img.shields.io/badge/Windows-10%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Mekotofeuka/TaskbarFlow)
+[![Built with Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=black)](https://www.rust-lang.org/)
+[![Memory](https://img.shields.io/badge/RAM-~2.3%20MB-2EA043?style=flat-square)](#measured-resource-usage)
+[![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
-- **Centering and smooth motion:** Centers icons on primary and secondary monitors independently, supports offsets, per-monitor toggles, horizontal/vertical taskbars, 40+ easing presets, and an interactive custom Catmull-Rom curve editor. Adapts animation step rate to each monitor's refresh rate.
-- **Zero-flicker styling:** Uses a small pinned `SetWindowCompositionAttribute` IAT hook (`TaskbarFlowHook.dll`) with a lock-free double-buffered shared policy table and heartbeat timeout. Opening Start, Search, Action Center, or pressing `Win+D` produces 0 black taskbar flash frames.
-- **Taskbar materials:** `Liquid Glass` (optical edge refraction, RGB dispersion, separable blur, smooth 8-bit antialiased pill corners, Eco/Static/15/30/60 FPS modes), `Transparent`, `Blur`, `Acrylic`, `Tint`, `Solid`, and native `Windows`. Preserves Fitts's Law clickability along the bottom edge and corners `(0, H-1)` / `(W-1, H-1)`.
-- **Clickable secondary tray mirror:** Mirrors the primary `TrayNotifyWnd` 1-to-1 onto secondary monitors (`mirror_tray_to_secondary`), hides duplicate secondary clocks, and forwards left, right, middle, and double clicks natively.
-- **Built-in display controls:** Topology switcher, per-display resolution, refresh rate, DPI scale, HDR toggle, and native gamma-ramp Night Light (`6500K-2400K`) + brightness with a 10-second revert confirmation dialog.
-- **Low footprint:** Written in Rust with static CRT (`+crt-static`) and zero background polling when idle.
+</div>
+
+![TaskbarFlow Studio dark theme with Liquid Glass live preview](docs/images/studio-dark-en.png)
+
+TaskbarFlow replaces heavy Electron and C# taskbar utilities with a single native Rust engine. It centers taskbar icons on one or multiple monitors, styles the taskbar without black-flash flicker when opening Start or pressing `Win+D`, mirrors the full clickable system tray onto secondary monitors, and exposes resolution, refresh rate, DPI, HDR, and Night Light controls in one settings window.
+
+![Live Liquid Glass taskbar with antialiased pill edge and clickable secondary tray mirror](docs/images/live-liquid-glass-mirror.png)
+
+## What it does
+
+**Icon centering and custom motion**
+TaskbarFlow centers pinned and running app icons independently on primary and secondary monitors, supports custom horizontal or vertical offsets, and syncs animation cadence to each display's refresh rate (tested at 240 Hz + 75 Hz). You can pick from 40+ easing presets or drag control points in the interactive Catmull-Rom curve editor, with a separate lighter curve when on battery.
+
+**Zero-flicker styling and Liquid Glass**
+Standard Windows 10 taskbar stylers fight `explorer.exe` in a polling loop, which causes a black flash whenever you open Start, Search, Action Center, or press `Win+D`. TaskbarFlow installs a small pinned IAT hook (`TaskbarFlowHook.dll`) on `SetWindowCompositionAttribute` backed by a lock-free double-buffered policy table and a heartbeat failsafe. The result is 0 black flash frames and an automatic fallback to native Windows styling if the daemon stops.
+
+Seven taskbar materials are built in: `Liquid Glass` (optical edge refraction, RGB dispersion, separable core blur, 8-bit antialiased pill corners, Eco/Static/15/30/60 FPS modes), `Transparent`, `Blur`, `Acrylic`, `Tint`, `Solid`, and native `Windows`. Bottom-edge and screen-corner click targets `(0, H-1)` and `(W-1, H-1)` stay intact.
+
+**Clickable secondary tray mirror**
+Windows 10 only puts the real system tray on the primary display. Enabling `mirror_tray_to_secondary` mirrors the primary `TrayNotifyWnd` 1-to-1 onto secondary monitors, hides duplicate secondary clocks, renders native hover and pressed highlights per slot, and routes left, right, middle, and double clicks without warping your mouse cursor. Popups (overflow `^`, Volume, Network, Clock/Calendar, context menus, and third-party tray apps) open directly on the clicked secondary monitor.
+
+**Built-in Displays hub**
+Change display topology, resolution, refresh rate, DPI scale, HDR, and native gamma-ramp Night Light (`6500K` to `2400K`) with brightness control directly from the Studio UI. Every risky mode switch shows a 10-second confirmation dialog and reverts automatically if you do not confirm.
+
+## Studio UI
+
+TaskbarFlow ships with an embedded WebView2 Studio UI supporting dark and light themes, English and Russian locales, and full keyboard navigation. When the settings window is closed, WebView2 exits completely and only the small background daemon stays running.
+
+| Light theme | Interactive curve editor |
+| :---: | :---: |
+| ![TaskbarFlow Studio light theme](docs/images/studio-light.png) | ![TaskbarFlow Studio custom animation curve editor](docs/images/studio-animation.png) |
+
+![TaskbarFlow Studio Displays tab with per-monitor resolution, refresh rate, DPI, and HDR](docs/images/studio-displays.png)
 
 ## Measured resource usage
 
-Measured on Windows 10 (16 logical CPUs, dual 1080p monitors at 240 Hz + 75 Hz) in steady state:
+Measured on Windows 10 (16 logical CPUs, dual 1080p monitors at 240 Hz and 75 Hz) in steady state with the Studio UI closed:
 
 | Mode | CPU (total) | RAM (Working Set) | GDI handles |
 | --- | --- | --- | --- |
@@ -26,83 +58,53 @@ Measured on Windows 10 (16 logical CPUs, dual 1080p monitors at 240 Hz + 75 Hz) 
 | `liquid_glass` (30 FPS) | ~0.32% | 7.3 MB | 11 |
 | `liquid_glass` (Eco + tray mirror) | ~0.17% | 8.0 MB | 11 |
 
-## Architecture
+## Quick start
 
-- `src/main.rs`: Process entry point (`--daemon`, `--ui`, `--stop`, Per-Monitor V2 DPI, emergency restore panic hook).
-- `src/engine.rs`: Taskbar discovery, UI Automation bounds measurement, centering animation loop, and style policy sync.
-- `src/liquid_glass.rs`: Layered optical backdrop renderer, wallpaper/window composition, and smooth pill geometry.
-- `src/tray_mirror.rs`: Dedicated `GetMessageW` thread mirroring the primary tray onto secondary monitors with click forwarding.
-- `src/hook_bridge.rs` + `hook/src/lib.rs`: Lock-free double-buffered policy IPC and `TaskbarFlowHook.dll` IAT hook for `explorer.exe`.
-- `src/display_mgr.rs`: Win32 DisplayConfig, DXGI GPU query, DPI scaling, HDR, and gamma-ramp Night Light.
-- `src/ipc_tray.rs`, `src/ui.rs`, `ui/index.html`: Single-instance daemon IPC, tray icon, and WebView2 Studio UI (Dark/Light, EN/RU, full keyboard navigation).
-
-## Build from source
+### Build from source
 
 Requirements:
 - Windows 10 (x64)
 - Rust toolchain (`x86_64-pc-windows-msvc`, edition 2024)
-- Microsoft Edge WebView2 Runtime (only needed when opening `--ui`)
+- Microsoft Edge WebView2 Runtime (already installed on most Windows 10 systems; only needed for `--ui`)
 
 ```powershell
+git clone https://github.com/Mekotofeuka/TaskbarFlow.git
+cd TaskbarFlow
 cargo build --release --workspace
 ```
 
-Build outputs:
+Copy both compiled artifacts into the same folder:
 - `target\release\TaskbarFlow.exe`
 - `target\release\TaskbarFlowHook.dll`
 
-Place both files in the same folder.
-
-## Usage
+### Run
 
 ```powershell
-# Start daemon and open Settings Studio
+# Start the background daemon and open Settings Studio
 .\TaskbarFlow.exe
 
-# Start background daemon only
+# Start only the background daemon (no UI window)
 .\TaskbarFlow.exe --daemon
 
-# Open Settings Studio for a running daemon
+# Open Settings Studio for the running daemon
 .\TaskbarFlow.exe --ui
 
-# Stop daemon and restore default Windows taskbar
+# Stop the daemon and restore the default Windows taskbar
 .\TaskbarFlow.exe --stop
 ```
 
-Settings are stored in `config.toml` next to `TaskbarFlow.exe`.
+All settings live in `config.toml` next to `TaskbarFlow.exe`.
+
+## Project structure
+
+- `src/main.rs`: CLI entry point (`--daemon`, `--ui`, `--stop`), Per-Monitor V2 DPI setup, panic restore hook.
+- `src/engine.rs`: taskbar discovery, UI Automation bounds tracking, centering animation loop, and policy sync.
+- `src/liquid_glass.rs`: layered optical glass backdrop renderer, wallpaper/window sampling, and SDF pill geometry.
+- `src/tray_mirror.rs`: dedicated `GetMessageW` thread mirroring `TrayNotifyWnd` with zero-warp click routing, hover highlights, Z-order guard, and secondary-monitor popup placement.
+- `src/hook_bridge.rs` + `hook/src/lib.rs`: lock-free double-buffered IPC and `TaskbarFlowHook.dll` IAT hook for `explorer.exe`.
+- `src/display_mgr.rs`: Win32 DisplayConfig, DXGI GPU query, DPI scaling, HDR toggle, and gamma-ramp Night Light.
+- `src/ipc_tray.rs`, `src/ui.rs`, `ui/index.html`: single-instance daemon IPC, tray icon, and WebView2 Studio UI.
 
 ## License
 
 [MIT](LICENSE)
-
----
-
-## Русская версия
-
-Лёгкий нативный движок на Rust для Windows 10: центрирование иконок панели задач, стилизация без чёрных вспышек, кликабельное зеркало системного трея на дополнительных мониторах и управление экранами в одном окне Studio UI.
-
-### Возможности
-
-- **Центрирование и плавная анимация:** раздельная настройка основного и дополнительных мониторов, смещение, горизонтальная и вертикальная ориентация, 40+ кривых анимации и интерактивный редактор кастомной кривой (Catmull-Rom) с подстройкой под частоту обновления каждого экрана.
-- **Стилизация без мерцания:** компактный IAT-хук `SetWindowCompositionAttribute` (`TaskbarFlowHook.dll`) с lock-free двойной буферизацией и heartbeat-таймаутом: открытие Пуска, Поиска, Центра уведомлений и `Win+D` дают 0 кадров чёрной вспышки.
-- **Материалы панели:** `Liquid Glass` (оптическое преломление краёв, RGB-дисперсия, размытие, гладкое 8-битное скругление капсул, режимы Эко / Статика / 15 / 30 / 60 FPS), `Прозрачная`, `Размытие`, `Акрил`, `Тинт`, `Заливка` и стандартный `Windows`. Полностью сохранена кликабельность по нижней кромке и углам экрана (закон Фиттса).
-- **Кликабельное зеркало трея:** копирует системный трей 1-в-1 на дополнительные мониторы (`mirror_tray_to_secondary`), скрывает дублирующие часы и пробрасывает ЛКМ, ПКМ, СКМ и двойной клик.
-- **Управление экранами:** переключение топологии, разрешение, герцовка, масштаб DPI, HDR и нативный Ночной свет (`6500K-2400K`) + яркость с подтверждением за 10 секунд и автоматическим откатом.
-- **Минимальное потребление:** в прозрачном режиме ~2.3 МБ RAM и ~0.05% CPU, в Liquid Glass (Эко) ~7.3 МБ RAM и ~0.05% CPU, без утечек GDI-дескрипторов.
-
-### Сборка и запуск
-
-```powershell
-cargo build --release --workspace
-```
-
-Скопируйте `target\release\TaskbarFlow.exe` и `target\release\TaskbarFlowHook.dll` в одну папку:
-
-```powershell
-.\TaskbarFlow.exe          # запустить движок и открыть окно настроек
-.\TaskbarFlow.exe --daemon # запуск только в фоне
-.\TaskbarFlow.exe --ui     # открыть окно настроек
-.\TaskbarFlow.exe --stop   # остановить движок и вернуть стандартную панель
-```
-
-Конфигурация сохраняется в `config.toml` рядом с `TaskbarFlow.exe`. Лицензия: [MIT](LICENSE).

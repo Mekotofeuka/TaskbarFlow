@@ -771,6 +771,13 @@
     position: relative;
     width: 100%;
   }
+  .cselect.open {
+    z-index: 60;
+  }
+  .mon-card:has(.cselect.open), .card:has(.cselect.open) {
+    position: relative;
+    z-index: 50;
+  }
   .cselect-trigger {
     width: 100%;
     min-height: 38px;
@@ -2246,6 +2253,11 @@ function createCustomSelect(mountOrId, options, currentVal, onChange, onHover, d
 
   function openMenu(focusActive) {
     closeAllSelects();
+    const rect = trigger.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    const autoDropUp = dropUp || (spaceBelow < 240 && spaceAbove > spaceBelow);
+    root.classList.toggle('drop-up', autoDropUp);
     root.classList.add('open');
     trigger.setAttribute('aria-expanded', 'true');
     hiIdx = Math.max(0, options.findIndex(o => o.value === val));
@@ -2256,6 +2268,9 @@ function createCustomSelect(mountOrId, options, currentVal, onChange, onHover, d
       if (focusActive) btns[hiIdx].focus({ preventScroll: true });
     }
   }
+
+  menu.addEventListener('click', e => e.stopPropagation());
+  menu.addEventListener('mousedown', e => e.stopPropagation());
 
   trigger.addEventListener('click', e => {
     e.stopPropagation();
@@ -3043,6 +3058,7 @@ function renderDisplays() {
 
     const card = document.createElement('div');
     card.className = 'mon-card';
+    card.dataset.dev = d.device_name;
     card.innerHTML = `
       <div class="mon-top">
         <div>
@@ -3055,8 +3071,8 @@ function renderDisplays() {
         <div class="mon-stat">${t('mon_res')}<strong>${d.width}×${d.height}</strong></div>
         <div class="mon-stat">${t('mon_scale')}<strong>${d.scale_pct || 100} %</strong></div>
         <div class="mon-stat">${t('mon_hz')}<strong>${d.refresh_hz ? `${d.refresh_hz} ${t('unit_hz')}` : '—'}</strong></div>
-        ${tm ? `<div class="mon-stat">${t('mon_icons')}<strong>${tm.icons_span} px</strong></div>
-                <div class="mon-stat">${t('mon_pos')}<strong>${tm.current_pos} px</strong></div>` : ''}
+        <div class="mon-stat" data-tm-icons-wrap style="${tm ? '' : 'display:none'}">${t('mon_icons')}<strong data-tm-icons>${tm ? `${tm.icons_span} px` : ''}</strong></div>
+        <div class="mon-stat" data-tm-pos-wrap style="${tm ? '' : 'display:none'}">${t('mon_pos')}<strong data-tm-pos>${tm ? `${tm.current_pos} px` : ''}</strong></div>
       </div>`;
 
     // Resolution selector (.cselect)
@@ -3289,8 +3305,9 @@ function renderTelemetry(tm) {
 
   if (Date.now() > autostartLockUntil && tm) {
     document.getElementById('autostartToggle').checked = !!tm.autostart_enabled;
-    if (tm.autostart_enabled && tm.autostart_delay_sec > 0) {
-      document.getElementById('startupDelay').value = tm.autostart_delay_sec;
+    const delayEl = document.getElementById('startupDelay');
+    if (tm.autostart_enabled && tm.autostart_delay_sec > 0 && document.activeElement !== delayEl) {
+      delayEl.value = tm.autostart_delay_sec;
       document.getElementById('vStartDelay').textContent = `${tm.autostart_delay_sec} ${t('unit_sec')}`;
     }
   }
@@ -3299,7 +3316,37 @@ function renderTelemetry(tm) {
     cfg.paused = paused;
     updatePauseButton();
   }
-  renderDisplays();
+  updateDisplaysTelemetry();
+}
+
+function updateDisplaysTelemetry() {
+  const grid = document.getElementById('monGrid');
+  if (!grid) return;
+  const cards = grid.querySelectorAll('.mon-card[data-dev]');
+  if (!cards.length) {
+    if (displays.length || (telemetry && telemetry.monitors && telemetry.monitors.length)) {
+      renderDisplays();
+    }
+    return;
+  }
+  const telemMap = new Map((telemetry && telemetry.monitors || []).map(m => [m.name, m]));
+  cards.forEach(card => {
+    const tm = telemMap.get(card.dataset.dev);
+    const iconsWrap = card.querySelector('[data-tm-icons-wrap]');
+    const posWrap = card.querySelector('[data-tm-pos-wrap]');
+    const iconsEl = card.querySelector('[data-tm-icons]');
+    const posEl = card.querySelector('[data-tm-pos]');
+    if (!iconsWrap || !posWrap || !iconsEl || !posEl) return;
+    if (tm) {
+      iconsWrap.style.display = '';
+      posWrap.style.display = '';
+      iconsEl.textContent = `${tm.icons_span} px`;
+      posEl.textContent = `${tm.current_pos} px`;
+    } else {
+      iconsWrap.style.display = 'none';
+      posWrap.style.display = 'none';
+    }
+  });
 }
 
 function hydrateControls() {

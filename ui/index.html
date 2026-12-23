@@ -1695,6 +1695,7 @@
             </div>
             <div class="divider"></div>
             <div style="display:flex;flex-wrap:wrap;gap:10px">
+              <button class="btn" id="btnOpenFolder" type="button" data-i18n="btn_open_folder"></button>
               <button class="btn" id="btnResetDefaults" type="button" data-i18n="btn_reset"></button>
               <button class="btn btn-danger" id="btnStopDaemon" type="button" data-i18n="btn_stop_daemon"></button>
             </div>
@@ -1818,7 +1819,7 @@ const I18N = {
     tray_card_title: 'Иконка в трее и процесс',
     show_tray_label: 'Показывать иконку в системном трее',
     show_tray_hint: 'ЛКМ открывает настройки, ПКМ открывает меню паузы и выхода',
-    btn_reset: 'Сбросить настройки', btn_stop_daemon: 'Остановить и вернуть панель',
+    btn_open_folder: 'Открыть папку программы', btn_reset: 'Сбросить настройки', btn_stop_daemon: 'Остановить и вернуть панель',
     unit_ms: 'мс', unit_sec: 'с', unit_mb: 'МБ', unit_gb: 'ГБ', unit_hz: 'Гц',
     toast_paused: 'Панель поставлена на паузу',
     toast_resumed: 'TaskbarFlow возобновлён',
@@ -1928,7 +1929,7 @@ const I18N = {
     tray_card_title: 'System tray & engine',
     show_tray_label: 'Show system tray icon',
     show_tray_hint: 'Left-click opens Studio, right-click opens pause & exit menu',
-    btn_reset: 'Reset defaults', btn_stop_daemon: 'Stop engine & restore taskbar',
+    btn_open_folder: 'Open app folder', btn_reset: 'Reset defaults', btn_stop_daemon: 'Stop engine & restore taskbar',
     unit_ms: 'ms', unit_sec: 's', unit_mb: 'MB', unit_gb: 'GB', unit_hz: 'Hz',
     toast_paused: 'Taskbar paused',
     toast_resumed: 'TaskbarFlow resumed',
@@ -3729,6 +3730,9 @@ function bindEvents() {
   document.getElementById('btnKillLegacy').addEventListener('click', () => {
     post({ type: 'stop_legacy_taskbarx' });
     showToast(t('toast_legacy'));
+  });
+  document.getElementById('btnOpenFolder').addEventListener('click', () => {
+    post({ type: 'open_app_folder' });
   });
   document.getElementById('btnResetDefaults').addEventListener('click', () => {
     post({ type: 'reset_defaults' });

@@ -46,6 +46,7 @@ enum UiMessage {
     ApplyConfig { config: Config },
     TogglePause,
     RestartEngine,
+    OpenAppFolder,
     StopDaemon,
     StopLegacyTaskbarX,
     SetAutostart { enabled: bool, delay_sec: u32 },
@@ -361,6 +362,9 @@ pub fn run_ui(config_path: PathBuf) -> anyhow::Result<()> {
                     }
                     UiMessage::RestartEngine => {
                         let _ = ipc_tray::send_ipc(&IpcRequest::RestartEngine);
+                    }
+                    UiMessage::OpenAppFolder => {
+                        ipc_tray::open_app_folder();
                     }
                     UiMessage::StopDaemon => {
                         display_mgr::revert_pending_if_any();

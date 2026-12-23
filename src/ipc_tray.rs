@@ -3,6 +3,7 @@ use crate::engine::{EngineCommand, EngineHandle};
 use crate::scheduler;
 use crate::win32_api;
 use serde::{Deserialize, Serialize};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,7 +55,20 @@ const MENU_OPEN_UI: usize = 1001;
 const MENU_TOGGLE_PAUSE: usize = 1002;
 const MENU_RESTART_ENGINE: usize = 1003;
 const MENU_REVERT_EXIT: usize = 1004;
+const MENU_OPEN_FOLDER: usize = 1005;
 const UI_WINDOW_TITLE: PCWSTR = windows::core::w!("TaskbarFlow Studio");
+
+/// Opens Windows Explorer with the current `TaskbarFlow.exe` selected.
+pub fn open_app_folder() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let raw = exe.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut cmd = Command::new("explorer.exe");
+    cmd.raw_arg(format!("/select,\"{clean}\""));
+    let _ = cmd.spawn();
+}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -343,11 +357,12 @@ fn show_tray_menu(hwnd: HWND, ctx: &DaemonCtx) {
     // SAFETY: Builds native Win32 popup menu and tracks selection synchronously.
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else { return };
-        let (lbl_open, lbl_pause, lbl_rescan, lbl_exit) = if is_ru {
+        let (lbl_open, lbl_pause, lbl_rescan, lbl_folder, lbl_exit) = if is_ru {
             (
                 windows::core::w!("Настройки TaskbarFlow"),
                 windows::core::w!("Пауза (вернуть панель влево)"),
                 windows::core::w!("Пересканировать мониторы"),
+                windows::core::w!("Открыть папку программы"),
                 windows::core::w!("Сбросить панель и выйти"),
             )
         } else {
@@ -355,6 +370,7 @@ fn show_tray_menu(hwnd: HWND, ctx: &DaemonCtx) {
                 windows::core::w!("TaskbarFlow Studio"),
                 windows::core::w!("Pause (restore left alignment)"),
                 windows::core::w!("Rescan monitors"),
+                windows::core::w!("Open app folder"),
                 windows::core::w!("Revert & Exit"),
             )
         };
@@ -366,6 +382,7 @@ fn show_tray_menu(hwnd: HWND, ctx: &DaemonCtx) {
             lbl_pause,
         );
         let _ = AppendMenuW(hmenu, MF_STRING, MENU_RESTART_ENGINE, lbl_rescan);
+        let _ = AppendMenuW(hmenu, MF_STRING, MENU_OPEN_FOLDER, lbl_folder);
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, MENU_REVERT_EXIT, lbl_exit);
 
@@ -660,6 +677,7 @@ unsafe extern "system" fn daemon_wndproc(
                     }
                     MENU_TOGGLE_PAUSE => handle_ipc(hwnd, ctx, IpcRequest::TogglePause),
                     MENU_RESTART_ENGINE => handle_ipc(hwnd, ctx, IpcRequest::RestartEngine),
+                    MENU_OPEN_FOLDER => open_app_folder(),
                     MENU_REVERT_EXIT => handle_ipc(hwnd, ctx, IpcRequest::StopDaemon),
                     _ => {}
                 }

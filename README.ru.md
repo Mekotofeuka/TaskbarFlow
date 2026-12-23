@@ -109,3 +109,17 @@ cargo build --release --workspace
 ## Лицензия
 
 [MIT](LICENSE)
+
+## Поддержать проект
+
+TaskbarFlow бесплатный и с открытым кодом. Если программа пригодилась, можно поставить звезду репозиторию или закинуть донат через [CryptoBot в Telegram](https://t.me/send?start=IVlaFvgWdkxH) либо напрямую на криптокошельки:
+
+[<img width="150" height="150" alt="Поддержать через CryptoBot" src="https://github.com/user-attachments/assets/b910c839-ec45-486d-b7f0-05da8de41b74" />](https://t.me/send?start=IVlaFvgWdkxH)
+
+| Сеть | Адрес |
+| --- | --- |
+| USDT (TRC20) | `TH8jwDmdRZmxZPSbWWnbT9EH6FFVdLVR5f` |
+| USDT (BEP20) | `0xB15CDB4eDBC6264B70C72746ca579D0fB4Dc75F5` |
+| TON (GRAM) | `UQBGHDKNsBj8nJODoEK5Pi993gU940BnNW9tvXIA15lzg22h` |
+| BTC | `bc1qsrpd79gtc0ttkcxyapg5ue4x60qfm9rd54g9sc` |
+| SOL (SPL) | `J2fdY6G4JimD2fEA685Upt4riTTJtPMfXfLBLc7H3zas` |

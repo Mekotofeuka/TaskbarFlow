@@ -133,6 +133,7 @@ struct DaemonCtx {
     engine_tx: std::sync::mpsc::Sender<EngineCommand>,
     telemetry: Arc<RwLock<EngineTelemetry>>,
     initial_telem_written: AtomicBool,
+    last_telem_bytes: RwLock<Vec<u8>>,
     taskbar_created_msg: u32,
     tray_added: RwLock<bool>,
     recalc_pending: AtomicBool,
@@ -191,6 +192,7 @@ pub fn run_daemon(initial_cfg: Config, config_path: PathBuf, open_ui_on_start: b
         engine_tx: engine.tx.clone(),
         telemetry: Arc::clone(&engine.telemetry),
         initial_telem_written: AtomicBool::new(false),
+        last_telem_bytes: RwLock::new(Vec::new()),
         taskbar_created_msg,
         tray_added: RwLock::new(false),
         recalc_pending: AtomicBool::new(false),
@@ -217,7 +219,7 @@ pub fn run_daemon(initial_cfg: Config, config_path: PathBuf, open_ui_on_start: b
     // SAFETY: Subscribe to session lock/unlock events and WinEvent hooks (zero polling latency).
     unsafe {
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-        let _ = SetTimer(Some(hwnd), TIMER_TELEMETRY_ID, 700, None);
+        let _ = SetTimer(Some(hwnd), TIMER_TELEMETRY_ID, 1500, None);
     }
     let global_hooks = install_global_win_events();
     reinstall_explorer_win_events(&ctx);
@@ -475,13 +477,28 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     let Some(ctx) = DAEMON_CTX.get() else { return };
-    if matches!(event, EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_REORDER) {
+    if matches!(
+        event,
+        EVENT_OBJECT_CREATE
+            | EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_LOCATIONCHANGE
+            | EVENT_OBJECT_REORDER
+    ) {
         let cls = win32_api::get_class_name(hwnd);
-        if cls == "TrayNotifyWnd" {
+        if matches!(
+            cls.as_str(),
+            "TrayNotifyWnd"
+                | "ToolbarWindow32"
+                | "TrayClockWClass"
+                | "InputIndicatorButton"
+                | "TrayInputIndicatorWClass"
+        ) {
             ctx.tray_changed_pending.store(true, Ordering::Release);
         } else if !matches!(
             cls.as_str(),
-            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MSTaskListWClass"
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MSTaskListWClass" | "ReBarWindow32"
         ) {
             return;
         }
@@ -795,12 +812,19 @@ fn should_write_initial_telemetry_ctx(ctx: &DaemonCtx) -> bool {
 
 fn write_telemetry_file(ctx: &DaemonCtx) {
     let Ok(guard) = ctx.telemetry.read() else { return };
-    if let Ok(json) = serde_json::to_vec(&*guard) {
-        let path = telemetry_file_path();
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    let Ok(json) = serde_json::to_vec(&*guard) else { return };
+    if let Ok(prev) = ctx.last_telem_bytes.read()
+        && *prev == json
+    {
+        return;
+    }
+    let path = telemetry_file_path();
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json).is_ok()
+        && std::fs::rename(&tmp, &path).is_ok()
+        && let Ok(mut prev) = ctx.last_telem_bytes.write()
+    {
+        *prev = json;
     }
 }
 

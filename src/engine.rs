@@ -86,6 +86,7 @@ struct TaskbarState {
     last_region_sig: Option<RegionSig>,
     region_initialized: bool,
     last_region_anim_push: Instant,
+    last_glass_anim_push: Instant,
     last_hide_start: Option<bool>,
     last_hide_tray: Option<bool>,
     has_maximized: bool,
@@ -169,6 +170,7 @@ fn run_engine(
     let mut last_legacy_check = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut last_ram_trim = Instant::now();
+    let mut last_policy_sig: Vec<(u64, TaskbarStyleMode, crate::config::RgbaColor)> = Vec::new();
     let mut session_locked = false;
 
     discover_taskbars(&mut taskbars);
@@ -177,7 +179,15 @@ fn run_engine(
         cfg.dont_center = true;
     }
 
-    sync_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook, &cfg, true);
+    sync_all(
+        &mut taskbars,
+        &mut glass,
+        &mut tray_mirror,
+        &mut hook,
+        &mut last_policy_sig,
+        &cfg,
+        true,
+    );
     win32_api::trim_working_set();
     publish_telemetry(
         &taskbars,
@@ -197,13 +207,15 @@ fn run_engine(
         } else {
             cfg.refresh_rate_ms
         };
+        // WinEvent hooks wake the engine in 16ms on real changes; stretch idle safety poll to >=2000ms.
+        let idle_poll_ms = u64::from(base_poll_ms).max(2000);
         let live_poll_ms = glass.next_live_poll_ms(cfg.glass_fps, on_battery);
         let poll_ms = if session_locked {
-            1000
+            2000
         } else if let Some(live_ms) = live_poll_ms {
-            u64::from(base_poll_ms).min(live_ms)
+            idle_poll_ms.min(live_ms)
         } else {
-            u64::from(base_poll_ms)
+            idle_poll_ms
         };
 
         // Wait either non-blocking (when vsync-animating) or sleeping cleanly on the channel.
@@ -280,7 +292,7 @@ fn run_engine(
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if !session_locked {
-                        if last_full_sync.elapsed() >= Duration::from_millis(u64::from(base_poll_ms)) {
+                        if last_full_sync.elapsed() >= Duration::from_millis(idle_poll_ms) {
                             need_sync = true;
                         } else if live_poll_ms.is_some() {
                             live_glass_only = true;
@@ -299,7 +311,12 @@ fn run_engine(
             hook.pulse_heartbeat();
             last_heartbeat = Instant::now();
         }
-        if !any_animating && last_ram_trim.elapsed() >= Duration::from_secs(60) {
+        // Only trim working set occasionally when RAM actually grew past 12 MB; periodic 60s
+        // EmptyWorkingSet causes unnecessary page-fault disk I/O spikes on next window event.
+        if !any_animating
+            && last_ram_trim.elapsed() >= Duration::from_secs(600)
+            && win32_api::current_process_ram_kb() > 12_288
+        {
             win32_api::trim_working_set();
             last_ram_trim = Instant::now();
         }
@@ -329,9 +346,11 @@ fn run_engine(
             .values()
             .any(|t| t.last_effective_style != TaskbarStyleMode::Default);
         let refresh_interval = if hook.is_hook_loaded() {
-            Duration::from_secs(3)
+            Duration::from_secs(5)
+        } else if on_battery {
+            Duration::from_secs(1)
         } else {
-            Duration::from_millis(100)
+            Duration::from_millis(500)
         };
         if any_styled && last_style_refresh.elapsed() >= refresh_interval {
             force_style = true;
@@ -339,7 +358,15 @@ fn run_engine(
         }
 
         if need_sync || force_style {
-            sync_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook, &cfg, force_style);
+            sync_all(
+                &mut taskbars,
+                &mut glass,
+                &mut tray_mirror,
+                &mut hook,
+                &mut last_policy_sig,
+                &cfg,
+                force_style,
+            );
             last_full_sync = Instant::now();
         } else if live_glass_only {
             refresh_live_glass_only(&taskbars, &mut glass, &cfg, on_battery);
@@ -348,34 +375,33 @@ fn run_engine(
         if taskbars.values().any(|t| t.anim_start.is_some()) {
             step_animations(&mut taskbars, &mut glass, &cfg, on_battery);
             win32_api::dwm_flush();
-        }
-
-        let ui_open = win32_api::is_studio_ui_open();
-        let legacy_interval = if ui_open {
-            Duration::from_secs(8)
-        } else {
-            Duration::from_secs(60)
-        };
-        if last_legacy_check.elapsed() >= legacy_interval {
-            cached_legacy_running = win32_api::is_legacy_taskbarx_running();
-            last_legacy_check = Instant::now();
-        }
-
-        let telem_interval = if ui_open {
-            Duration::from_millis(750)
-        } else {
-            Duration::from_secs(5)
-        };
-        if last_telemetry_push.elapsed() >= telem_interval {
-            publish_telemetry(
-                &taskbars,
-                &cfg,
-                cached_autostart,
-                cached_legacy_running,
-                &hook,
-                &telemetry_shared,
-            );
-            last_telemetry_push = Instant::now();
+        } else if last_telemetry_push.elapsed() >= Duration::from_millis(750) {
+            let ui_open = win32_api::is_studio_ui_open();
+            let legacy_interval = if ui_open {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(60)
+            };
+            if last_legacy_check.elapsed() >= legacy_interval {
+                cached_legacy_running = win32_api::is_legacy_taskbarx_running();
+                last_legacy_check = Instant::now();
+            }
+            let telem_interval = if ui_open {
+                Duration::from_millis(750)
+            } else {
+                Duration::from_secs(5)
+            };
+            if last_telemetry_push.elapsed() >= telem_interval {
+                publish_telemetry(
+                    &taskbars,
+                    &cfg,
+                    cached_autostart,
+                    cached_legacy_running,
+                    &hook,
+                    &telemetry_shared,
+                );
+                last_telemetry_push = Instant::now();
+            }
         }
     }
 }
@@ -438,6 +464,7 @@ fn handle_cmd(
             CmdAction::Continue
         }
         EngineCommand::TrayNotifyChanged => {
+            tray_mirror.notify_tray_changed();
             // Re-sync toolbar geometry immediately when TrayNotifyWnd resizes if enabled.
             if cfg.fix_toolbars_on_tray_change {
                 for tb in taskbars.values_mut() {
@@ -545,6 +572,7 @@ fn discover_taskbars(taskbars: &mut HashMap<u64, TaskbarState>) {
                 last_region_sig: None,
                 region_initialized: false,
                 last_region_anim_push: Instant::now() - Duration::from_secs(1),
+                last_glass_anim_push: Instant::now() - Duration::from_secs(1),
                 last_hide_start: None,
                 last_hide_tray: None,
                 has_maximized: false,
@@ -579,11 +607,13 @@ fn current_relative_pos(tasklist: HWND, parent: HWND, orient: Orientation) -> i3
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_all(
     taskbars: &mut HashMap<u64, TaskbarState>,
     glass: &mut LiquidGlassManager,
     tray_mirror: &mut TrayMirrorHandle,
     hook: &mut HookBridge,
+    last_policy_sig: &mut Vec<(u64, TaskbarStyleMode, crate::config::RgbaColor)>,
     cfg: &Config,
     force_style: bool,
 ) {
@@ -604,14 +634,17 @@ fn sync_all(
         .unwrap_or(0);
     let mut mirror_targets: Vec<MirrorTarget> = Vec::new();
 
-    // Pre-compute effective styles & publish to Explorer hook BEFORE applying styles or sending resets.
+    // Pre-compute effective styles & publish to Explorer hook ONLY when changed or forced.
     let mut policy_specs = Vec::with_capacity(taskbars.len());
+    let mut policy_sig = Vec::with_capacity(taskbars.len());
     let mut tray_hwnds = Vec::with_capacity(taskbars.len());
-    for tb in taskbars.values_mut() {
+    for (&tray_id, tb) in taskbars.iter_mut() {
         if !win32_api::is_valid_window(tb.tray_hwnd) || !win32_api::is_valid_window(tb.tasklist_hwnd) {
             continue;
         }
-        if let Some(mon) = win32_api::monitor_info_for_window(tb.tray_hwnd) {
+        if (force_style || tb.screen_w <= 0 || tb.screen_h <= 0)
+            && let Some(mon) = win32_api::monitor_info_for_window(tb.tray_hwnd)
+        {
             tb.monitor_name = mon.name;
             tb.screen_w = mon.bounds.right - mon.bounds.left;
             tb.screen_h = mon.bounds.bottom - mon.bounds.top;
@@ -627,14 +660,19 @@ fn sync_all(
         };
         tb.last_effective_style = effective_style;
         tray_hwnds.push(tb.tray_hwnd);
+        policy_sig.push((tray_id, effective_style, cfg.style_color));
         policy_specs.push(TaskbarPolicySpec {
             hwnd: tb.tray_hwnd,
             mode: effective_style,
             color: cfg.style_color,
         });
     }
-    hook.publish_policies(&policy_specs);
-    hook.ensure_attached(&tray_hwnds);
+    policy_sig.sort_unstable_by_key(|&(id, _, _)| id);
+    if force_style || *last_policy_sig != policy_sig || !hook.is_hook_loaded() {
+        hook.publish_policies(&policy_specs);
+        hook.ensure_attached(&tray_hwnds);
+        *last_policy_sig = policy_sig;
+    }
 
     for (&tray_id, tb) in taskbars.iter_mut() {
         if !win32_api::is_valid_window(tb.tray_hwnd) || !win32_api::is_valid_window(tb.tasklist_hwnd) {
@@ -1223,7 +1261,11 @@ fn step_animations(
                 );
                 tb.last_region_anim_push = now;
             }
-            if tb.last_effective_style == TaskbarStyleMode::LiquidGlass {
+            // Throttle Liquid Glass CPU pixel shader to ~60Hz during 240Hz icon slides
+            // while icons keep sliding at full VSync; always paint exact final frame on completion.
+            if tb.last_effective_style == TaskbarStyleMode::LiquidGlass
+                && (!still_animating || tb.last_glass_anim_push.elapsed() >= Duration::from_millis(16))
+            {
                 let pills = compute_glass_pills(
                     tb,
                     cfg,
@@ -1246,6 +1288,7 @@ fn step_animations(
                     animating: still_animating,
                     on_battery,
                 });
+                tb.last_glass_anim_push = now;
             }
         }
     }

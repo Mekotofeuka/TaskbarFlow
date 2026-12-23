@@ -1284,29 +1284,72 @@ pub(crate) fn tray_bgra_to_transparent_rgba(bgra: &[u8], w: usize, h: usize) -> 
     out
 }
 
-/// Converts captured `TrayNotifyWnd` BGRA pixels into premultiplied BGRA for `UpdateLayeredWindow`.
-/// Sets a floor `min_alpha` (e.g. `1`) across the entire rect so Win32 hit-testing catches clicks
-/// everywhere on the mirrored tray, including gaps between icons and the bottom edge.
-pub(crate) fn tray_bgra_to_premul_overlay(bgra: &[u8], w: usize, h: usize, min_alpha: u8) -> Vec<u8> {
-    let rgba = tray_bgra_to_transparent_rgba(bgra, w, h);
-    let mut out = vec![0u8; w * h * 4];
-    for (src, dst) in rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        let (r, g, b, a) = (src[0], src[1], src[2], src[3]);
-        if a == 0 {
+/// Converts captured `TrayNotifyWnd` BGRA pixels into premultiplied BGRA for `UpdateLayeredWindow`
+/// directly into `out` (reusing allocation). Sets a floor `min_alpha` (e.g. `1`) across the entire
+/// rect so Win32 hit-testing catches clicks everywhere on the mirrored tray.
+pub(crate) fn tray_bgra_to_premul_overlay_into(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+    min_alpha: u8,
+    out: &mut Vec<u8>,
+) {
+    let len = w * h * 4;
+    out.resize(len, 0);
+    if bgra.len() < len || w == 0 || h == 0 {
+        out.fill(0);
+        return;
+    }
+    let corners = [0usize, w - 1, (h - 1) * w, (h - 1) * w + (w - 1)];
+    let corners_alpha_zero = corners
+        .iter()
+        .all(|&idx| bgra.get(idx * 4 + 3).copied().unwrap_or(0) == 0);
+    let any_nonzero_alpha = bgra[..len].chunks_exact(4).any(|p| p[3] > 0);
+    let use_native_alpha = corners_alpha_zero && any_nonzero_alpha;
+
+    if use_native_alpha {
+        // PrintWindow on TrayNotifyWnd already returns premultiplied BGRA; clamp alpha floor in-place.
+        for (src, dst) in bgra[..len].chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            let a = src[3];
+            if a == 0 {
+                dst[0] = 0;
+                dst[1] = 0;
+                dst[2] = 0;
+                dst[3] = min_alpha;
+            } else {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = a.max(min_alpha);
+            }
+        }
+        return;
+    }
+
+    for (src, dst) in bgra[..len].chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        let (b, g, r) = (src[0], src[1], src[2]);
+        let max_c = r.max(g).max(b);
+        if max_c <= 6 {
             dst[0] = 0;
             dst[1] = 0;
             dst[2] = 0;
             dst[3] = min_alpha;
         } else {
-            let eff_a = a.max(min_alpha);
-            let a16 = u16::from(a);
-            dst[0] = ((u16::from(b) * a16) / 255) as u8;
-            dst[1] = ((u16::from(g) * a16) / 255) as u8;
-            dst[2] = ((u16::from(r) * a16) / 255) as u8;
-            dst[3] = eff_a;
+            let min_c = r.min(g).min(b);
+            let sat = max_c - min_c;
+            let alpha = if sat > 18 {
+                (u16::from(max_c) * 2).min(255) as u8
+            } else {
+                max_c
+            };
+            let m16 = u16::from(max_c);
+            let a16 = u16::from(alpha);
+            dst[0] = ((u16::from(b) * a16) / m16).min(255) as u8;
+            dst[1] = ((u16::from(g) * a16) / m16).min(255) as u8;
+            dst[2] = ((u16::from(r) * a16) / m16).min(255) as u8;
+            dst[3] = alpha.max(min_alpha);
         }
     }
-    out
 }
 
 /// Area-average box downsample so wallpaper previews stay crisp without aliasing.

@@ -13,9 +13,9 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, FindWindowExW,
-    GWL_EXSTYLE, GetWindowLongPtrW, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
+    GW_HWNDNEXT, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible,
+    PW_RENDERFULLCONTENT, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR};
@@ -164,6 +164,11 @@ struct BackdropOverlay {
     wp_static_streak: u8,
     wp_strip_hash: u64,
     last_wp_capture: Instant,
+
+    // Cached overlapping-window signature & capture timestamps to avoid 400ms full-window PrintWindow readbacks.
+    last_overlap_sig: Vec<(u64, RECT, RECT)>,
+    last_overlap_capture: Instant,
+    overlap_valid: bool,
 
     src_buf: Vec<u8>,
     tmp_buf: Vec<u8>,
@@ -380,6 +385,9 @@ impl LiquidGlassManager {
                 wp_static_streak: 0,
                 wp_strip_hash: 0,
                 last_wp_capture: Instant::now() - Duration::from_secs(10),
+                last_overlap_sig: Vec::new(),
+                last_overlap_capture: Instant::now() - Duration::from_secs(10),
+                overlap_valid: false,
                 src_buf: Vec::new(),
                 tmp_buf: Vec::new(),
                 out_buf: Vec::new(),
@@ -426,9 +434,10 @@ impl LiquidGlassManager {
         }
         if ov.last_rect != rect_key {
             ov.wp_valid = false;
+            ov.overlap_valid = false;
         }
 
-        // Reuse the cached blurred strip during VSync pill animations for sub-millisecond 240Hz frames.
+        // Reuse the cached blurred strip during VSync pill animations for sub-millisecond frames.
         let reuse_blur = animating
             && ov.blurred_valid
             && ov.last_rect == rect_key
@@ -437,14 +446,19 @@ impl LiquidGlassManager {
         let bg_hash = if reuse_blur {
             ov.last_bg_hash
         } else {
-            compose_backdrop_strip(
+            let captured_new = compose_backdrop_strip(
                 ov,
                 tray_rect,
                 tray_hwnd,
                 cfg.glass_fps,
                 on_battery,
+                force_redraw,
             );
-            fast_hash_pixels(&ov.src_buf)
+            if captured_new || !ov.blurred_valid {
+                fast_hash_pixels(&ov.src_buf)
+            } else {
+                ov.last_bg_hash
+            }
         };
 
         let bg_changed = !ov.blurred_valid
@@ -503,21 +517,26 @@ impl LiquidGlassManager {
         }
 
         // Keep overlay directly behind Shell_TrayWnd in the topmost Z-band (icons stay crisp above).
+        // Skip redundant cross-process Z-order syscall when already directly behind `tray_hwnd`.
         // SAFETY: Both HWNDs are valid; SWP_NOACTIVATE never steals focus.
         unsafe {
-            if !ov.visible {
+            let need_show = !ov.visible;
+            if need_show {
                 let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
                 ov.visible = true;
             }
-            let _ = SetWindowPos(
-                ov.hwnd,
-                Some(tray_hwnd),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            let already_behind = !need_show && GetWindow(tray_hwnd, GW_HWNDNEXT).ok() == Some(ov.hwnd);
+            if !already_behind {
+                let _ = SetWindowPos(
+                    ov.hwnd,
+                    Some(tray_hwnd),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 }
@@ -752,112 +771,163 @@ fn is_rect_fully_covered(tray_rect: RECT, rects: &[RECT]) -> bool {
 
 /// Zero-double-computation backdrop compositor:
 /// 1. If opaque overlapping windows cover 100% of `tray_rect`, skips wallpaper capture entirely.
+const OVERLAP_IDLE_REFRESH: Duration = Duration::from_secs(3);
+const OVERLAP_BURST_COOLDOWN: Duration = Duration::from_millis(220);
+
+fn should_recapture_overlap(
+    prev_sig: &[(u64, RECT, RECT)],
+    cur_sig: &[(u64, RECT, RECT)],
+    overlap_valid: bool,
+    elapsed: Duration,
+    force_redraw: bool,
+) -> bool {
+    if force_redraw || !overlap_valid {
+        return true;
+    }
+    if cur_sig != prev_sig {
+        // Coalesce window open/close/resize storms (e.g. Telegram launch) so DWM readbacks don't spike CPU.
+        return cur_sig.is_empty() || elapsed >= OVERLAP_BURST_COOLDOWN;
+    }
+    // Unchanged overlapping windows: refresh gently every 3s instead of hammering PrintWindow at 400ms.
+    !cur_sig.is_empty() && elapsed >= OVERLAP_IDLE_REFRESH
+}
+
+/// Composes the taskbar backdrop strip into `ov.src_buf`, returning `true` if `src_buf` was updated.
+/// 1. If opaque desktop windows completely cover `tray_rect`, skips wallpaper capture and caches
+///    the overlapping window readback across idle ticks.
 /// 2. Otherwise, if a live animated wallpaper (Wallpaper Engine / Lively / etc.) covers this monitor,
 ///    captures ONLY that live layer (never static `PaintDesktop` behind it) with adaptive refresh.
 /// 3. Otherwise, captures ONLY the 40px static wallpaper strip ONCE via `PaintDesktop`.
-/// 4. Composites any partially overlapping non-hung windows on top using the reused scratch DIB.
+/// 4. Composites any partially overlapping non-hung windows on top only when geometry/timer requires it.
 fn compose_backdrop_strip(
     ov: &mut BackdropOverlay,
     tray_rect: RECT,
     tray_hwnd: HWND,
     glass_fps: u32,
     on_battery: bool,
-) {
+    force_redraw: bool,
+) -> bool {
     let overlapping = find_overlapping_windows(tray_rect, tray_hwnd, ov.hwnd);
+    let cur_sig: Vec<(u64, RECT, RECT)> = overlapping
+        .iter()
+        .map(|&(h, r, e)| (win32_api::hwnd_to_u64(h), r, e))
+        .collect();
     let overlap_ext: Vec<RECT> = overlapping.iter().map(|(_, _, ext)| *ext).collect();
     let fully_occluded = is_rect_fully_covered(tray_rect, &overlap_ext);
+    let overlap_elapsed = ov.last_overlap_capture.elapsed();
+    let need_overlap_capture = should_recapture_overlap(
+        &ov.last_overlap_sig,
+        &cur_sig,
+        ov.overlap_valid,
+        overlap_elapsed,
+        force_redraw,
+    );
 
-    let mut window_covered_all = false;
     if fully_occluded {
-        // Attempt direct opaque-window composition without touching hidden wallpaper layers.
         ov.wp_live_animating = false;
+        if !need_overlap_capture {
+            return false;
+        }
         let mut captured_any = false;
         for &(whwnd, wrect, erect) in overlapping.iter().rev() {
             if capture_window_slice(whwnd, wrect, erect, tray_rect, &mut ov.src_buf) {
                 captured_any = true;
             }
         }
-        window_covered_all = captured_any;
+        if captured_any {
+            ov.last_overlap_sig = cur_sig;
+            ov.last_overlap_capture = Instant::now();
+            ov.overlap_valid = true;
+            return true;
+        }
     }
 
-    if !window_covered_all {
-        // Resolve ONLY the active topmost wallpaper layer (live animated OR static Windows wallpaper).
-        if let Some((live_hwnd, live_rect)) = find_live_wallpaper_window(tray_rect) {
-            let switched_to_live = !ov.wp_is_live;
-            ov.wp_is_live = true;
-            let should_capture = if !ov.wp_valid || switched_to_live {
-                true
-            } else if glass_fps == 1 {
-                // Static / on-change only mode: 0 periodic PrintWindow polling.
-                false
-            } else if glass_fps >= 15 {
-                let hz = if on_battery { glass_fps.min(15) } else { glass_fps };
-                ov.last_wp_capture.elapsed() >= Duration::from_millis((1000 / u64::from(hz)).max(16))
-            } else {
-                let active_interval = if on_battery {
-                    LIVE_ECO_INTERVAL_BAT
-                } else {
-                    LIVE_ECO_INTERVAL_AC
-                };
-                let min_interval = if ov.wp_live_animating {
-                    active_interval
-                } else {
-                    LIVE_IDLE_PROBE_INTERVAL
-                };
-                ov.last_wp_capture.elapsed() >= min_interval
-            };
-            if should_capture {
-                let ok = capture_window_slice(
-                    live_hwnd,
-                    live_rect,
-                    live_rect,
-                    tray_rect,
-                    &mut ov.wp_strip_buf,
-                );
-                ov.last_wp_capture = Instant::now();
-                if ok {
-                    let h = fast_hash_pixels(&ov.wp_strip_buf);
-                    if ov.wp_valid && h != ov.wp_strip_hash {
-                        ov.wp_live_animating = true;
-                        ov.wp_static_streak = 0;
-                    } else if ov.wp_valid {
-                        ov.wp_static_streak = ov.wp_static_streak.saturating_add(1);
-                        if ov.wp_static_streak >= 3 {
-                            ov.wp_live_animating = false;
-                        }
-                    }
-                    ov.wp_strip_hash = h;
-                    ov.wp_valid = true;
-                } else if !ov.wp_valid {
-                    // Fallback to static wallpaper strip only if live window returned blank/hung.
-                    if capture_static_wallpaper_strip(tray_rect, &mut ov.wp_strip_buf) {
-                        ov.wp_valid = true;
-                    }
-                }
-            }
+    // Resolve ONLY the active topmost wallpaper layer (live animated OR static Windows wallpaper).
+    let mut wp_updated = false;
+    if let Some((live_hwnd, live_rect)) = find_live_wallpaper_window(tray_rect) {
+        let switched_to_live = !ov.wp_is_live;
+        ov.wp_is_live = true;
+        let should_capture = if !ov.wp_valid || switched_to_live {
+            true
+        } else if glass_fps == 1 {
+            false
+        } else if glass_fps >= 15 {
+            let hz = if on_battery { glass_fps.min(15) } else { glass_fps };
+            ov.last_wp_capture.elapsed() >= Duration::from_millis((1000 / u64::from(hz)).max(16))
         } else {
-            let switched_to_static = ov.wp_is_live;
-            ov.wp_is_live = false;
-            ov.wp_live_animating = false;
-            ov.wp_static_streak = 0;
-            if !ov.wp_valid || switched_to_static {
-                if capture_static_wallpaper_strip(tray_rect, &mut ov.wp_strip_buf) {
-                    ov.wp_valid = true;
+            let active_interval = if on_battery {
+                LIVE_ECO_INTERVAL_BAT
+            } else {
+                LIVE_ECO_INTERVAL_AC
+            };
+            let min_interval = if ov.wp_live_animating {
+                active_interval
+            } else {
+                LIVE_IDLE_PROBE_INTERVAL
+            };
+            ov.last_wp_capture.elapsed() >= min_interval
+        };
+        if should_capture {
+            let ok = capture_window_slice(
+                live_hwnd,
+                live_rect,
+                live_rect,
+                tray_rect,
+                &mut ov.wp_strip_buf,
+            );
+            ov.last_wp_capture = Instant::now();
+            if ok {
+                let h = fast_hash_pixels(&ov.wp_strip_buf);
+                if ov.wp_valid && h != ov.wp_strip_hash {
+                    ov.wp_live_animating = true;
+                    ov.wp_static_streak = 0;
+                    wp_updated = true;
+                } else if !ov.wp_valid {
+                    wp_updated = true;
                 } else {
-                    for px in ov.wp_strip_buf.chunks_exact_mut(4) {
-                        px.copy_from_slice(&[36, 30, 24, 255]);
+                    ov.wp_static_streak = ov.wp_static_streak.saturating_add(1);
+                    if ov.wp_static_streak >= 3 {
+                        ov.wp_live_animating = false;
                     }
                 }
+                ov.wp_strip_hash = h;
+                ov.wp_valid = true;
+            } else if !ov.wp_valid
+                && capture_static_wallpaper_strip(tray_rect, &mut ov.wp_strip_buf)
+            {
+                ov.wp_valid = true;
+                wp_updated = true;
             }
         }
-
-        ov.src_buf.copy_from_slice(&ov.wp_strip_buf);
-
-        // Composite any partially overlapping visible windows on top of the wallpaper strip.
-        for &(whwnd, wrect, erect) in overlapping.iter().rev() {
-            let _ = capture_window_slice(whwnd, wrect, erect, tray_rect, &mut ov.src_buf);
+    } else {
+        let switched_to_static = ov.wp_is_live;
+        ov.wp_is_live = false;
+        ov.wp_live_animating = false;
+        ov.wp_static_streak = 0;
+        if !ov.wp_valid || switched_to_static {
+            if capture_static_wallpaper_strip(tray_rect, &mut ov.wp_strip_buf) {
+                ov.wp_valid = true;
+            } else {
+                for px in ov.wp_strip_buf.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[36, 30, 24, 255]);
+                }
+            }
+            wp_updated = true;
         }
     }
+
+    if !wp_updated && !need_overlap_capture {
+        return false;
+    }
+
+    ov.src_buf.copy_from_slice(&ov.wp_strip_buf);
+    for &(whwnd, wrect, erect) in overlapping.iter().rev() {
+        let _ = capture_window_slice(whwnd, wrect, erect, tray_rect, &mut ov.src_buf);
+    }
+    ov.last_overlap_sig = cur_sig;
+    ov.last_overlap_capture = Instant::now();
+    ov.overlap_valid = true;
+    true
 }
 
 fn find_overlapping_windows(
@@ -1339,5 +1409,17 @@ mod tests {
             tray,
             &[r(961, 1000, 1920, 1080), r(0, 1000, 960, 1080)]
         ));
+    }
+
+    #[test]
+    fn overlap_recapture_skips_idle_and_coalesces_bursts() {
+        let sig_a = vec![(1u64, r(0, 0, 1920, 1080), r(0, 0, 1920, 1080))];
+        let sig_b = vec![(2u64, r(0, 0, 1920, 1080), r(0, 0, 1920, 1080))];
+        assert!(!should_recapture_overlap(&sig_a, &sig_a, true, Duration::from_millis(400), false));
+        assert!(should_recapture_overlap(&sig_a, &sig_a, true, Duration::from_secs(3), false));
+        assert!(!should_recapture_overlap(&sig_a, &sig_b, true, Duration::from_millis(50), false));
+        assert!(should_recapture_overlap(&sig_a, &sig_b, true, Duration::from_millis(250), false));
+        assert!(should_recapture_overlap(&sig_a, &[], true, Duration::from_millis(10), false));
+        assert!(!should_recapture_overlap(&[], &[], true, Duration::from_secs(10), false));
     }
 }

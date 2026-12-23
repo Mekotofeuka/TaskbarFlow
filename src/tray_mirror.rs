@@ -12,7 +12,7 @@
 //!   `Windows.UI.Core.CoreWindow`, `#32768`, `Xaml_WindowedPopupClass`) is relocated to the clicked
 //!   secondary monitor right above the mirrored tray.
 
-use crate::display_mgr::tray_bgra_to_premul_overlay;
+use crate::display_mgr::tray_bgra_to_premul_overlay_into;
 use crate::win32_api;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -29,7 +29,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+    CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,9 +40,10 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationInvokePattern, SetWinEventHook,
-    TreeScope_Descendants, UIA_InvokePatternId, UnhookWinEvent,
+    AccessibleObjectFromWindow, CUIAutomation, IAccessible, IUIAutomation,
+    IUIAutomationInvokePattern, TreeScope_Descendants, UIA_InvokePatternId,
 };
 use windows::Win32::UI::Controls::{
     TB_BUTTONCOUNT, TB_GETBUTTON, TB_GETITEMRECT, TBSTATE_HIDDEN, WM_MOUSELEAVE,
@@ -49,18 +51,17 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BM_CLICK, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_FOREGROUND,
-    EnumChildWindows, FindWindowExW, FindWindowW, GW_HWNDPREV, GWLP_USERDATA,
-    GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    DestroyWindow, DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GW_HWNDPREV,
+    GWLP_USERDATA, GetMessagePos, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, MSG, PW_RENDERFULLCONTENT, PostMessageW, PostQuitMessage, RegisterClassW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU,
-    WM_INPUTLANGCHANGEREQUEST, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    MA_ACTIVATE, MA_NOACTIVATE, MSG, OBJID_CLIENT, PW_RENDERFULLCONTENT, PostMessageW,
+    PostQuitMessage, RegisterClassW, SC_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE,
+    WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
 
@@ -69,18 +70,18 @@ const CMD_CLASS: PCWSTR = windows::core::w!("TaskbarFlow_TrayMirrorCmd");
 const WM_SYNC_TARGETS: u32 = WM_APP + 1;
 const WM_FORCE_REDRAW: u32 = WM_APP + 2;
 const WM_STOP_THREAD: u32 = WM_APP + 3;
-const WM_ENSURE_ZORDER: u32 = WM_APP + 4;
 const WM_HOVER_REDRAW: u32 = WM_APP + 5;
+const WM_TRAY_CHANGED: u32 = WM_APP + 6;
 const TIMER_REFRESH_ID: usize = 1;
-const TIMER_REFRESH_MS: u32 = 400;
+const TIMER_FAST_MS: u32 = 400;
+const TIMER_IDLE_MS: u32 = 2000;
+const FAST_BURST_WINDOW: Duration = Duration::from_millis(2500);
 
 const NIN_SELECT: u32 = 0x0400;
 const MK_LBUTTON_WP: usize = 0x0001;
 const MK_RBUTTON_WP: usize = 0x0002;
-const INPUTLANGCHANGE_FORWARD: usize = 0x0002;
 
 static REGISTER_ONCE: Once = Once::new();
-static ACTIVE_CMD_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MirrorTarget {
@@ -98,9 +99,34 @@ enum ClickKind {
     LeftDouble,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlotKey {
+    Chevron,
+    Clock,
+    InputIndicator,
+    ShowDesktop,
+    ToolbarIcon { owner_hwnd: u64, uid: u32 },
+    Other { x_bucket: i32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivePopup {
+    slot: SlotKey,
+    popup_hwnd: u64,
+    popup_cls: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClickDecision {
+    CloseOnly(Vec<(u64, String)>),
+    DismissThenOpen(Vec<(u64, String)>),
+    OpenOnly,
+}
+
 struct SharedMirrorState {
     targets: Mutex<Vec<MirrorTarget>>,
     cmd_hwnd: AtomicIsize,
+    active_popup: Mutex<Option<ActivePopup>>,
 }
 
 pub struct TrayMirrorHandle {
@@ -114,6 +140,7 @@ impl TrayMirrorHandle {
         let shared = Arc::new(SharedMirrorState {
             targets: Mutex::new(Vec::new()),
             cmd_hwnd: AtomicIsize::new(0),
+            active_popup: Mutex::new(None),
         });
         let worker_shared = Arc::clone(&shared);
         let join = thread::Builder::new()
@@ -151,6 +178,19 @@ impl TrayMirrorHandle {
         }
     }
 
+    pub fn notify_tray_changed(&self) {
+        if self.last_targets.is_empty() {
+            return;
+        }
+        let raw = self.shared.cmd_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: Valid hidden command window owned by our mirror thread.
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_TRAY_CHANGED, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn clear_all(&mut self) {
         self.sync_targets(Vec::new());
     }
@@ -170,10 +210,86 @@ impl TrayMirrorHandle {
     }
 }
 
+/// Reusable top-down 32-bit DIB surface to avoid per-tick GDI object churn.
+struct DibSurface {
+    dc: HDC,
+    dib: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    dims: (i32, i32),
+}
+
+impl DibSurface {
+    fn new() -> Self {
+        Self {
+            dc: HDC::default(),
+            dib: HBITMAP::default(),
+            old: HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
+            dims: (0, 0),
+        }
+    }
+
+    fn free(&mut self) {
+        // SAFETY: Frees GDI objects owned exclusively by this surface on the mirror thread.
+        unsafe {
+            if !self.dc.is_invalid() {
+                if !self.old.is_invalid() {
+                    let _ = SelectObject(self.dc, self.old);
+                    self.old = HGDIOBJ::default();
+                }
+                if !self.dib.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.dib.0));
+                    self.dib = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.dc);
+                self.dc = HDC::default();
+            }
+        }
+        self.bits = std::ptr::null_mut();
+        self.dims = (0, 0);
+    }
+
+    unsafe fn ensure(&mut self, screen_dc: HDC, w: i32, h: i32) -> bool {
+        if self.dims == (w, h) && !self.dc.is_invalid() && !self.bits.is_null() {
+            return true;
+        }
+        self.free();
+        unsafe {
+            let mdc = CreateCompatibleDC(Some(screen_dc));
+            if mdc.is_invalid() {
+                return false;
+            }
+            let (dib, bits) = create_top_down_dib(mdc, w, h);
+            if dib.is_invalid() || bits.is_null() {
+                if !dib.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(dib.0));
+                }
+                let _ = DeleteDC(mdc);
+                return false;
+            }
+            let old = SelectObject(mdc, HGDIOBJ(dib.0));
+            self.dc = mdc;
+            self.dib = dib;
+            self.old = old;
+            self.bits = bits as *mut u8;
+            self.dims = (w, h);
+            true
+        }
+    }
+}
+
+impl Drop for DibSurface {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
 struct MirrorWindow {
     hwnd: HWND,
     target: MirrorTarget,
     ctx_box: *mut WindowClickCtx,
+    present_surf: DibSurface,
     last_hash: u64,
     last_size: (i32, i32),
     last_pos: (i32, i32),
@@ -181,92 +297,27 @@ struct MirrorWindow {
 }
 
 struct WindowClickCtx {
+    shared: Arc<SharedMirrorState>,
     cmd_hwnd: HWND,
     tray_id: u64,
     src_notify_hwnd: u64,
     src_rect: RECT,
     dst_rect: RECT,
     slots: Vec<RECT>,
+    clock_screen_rect: Option<RECT>,
     hover_rect: Option<RECT>,
     pressed: bool,
     tracking_leave: bool,
+    mouse_down_captured_at: Option<Instant>,
+    mouse_down_popups: Vec<(u64, String)>,
+    mouse_down_active: Option<ActivePopup>,
 }
 
 struct CachedTrayCapture {
     src_w: i32,
     src_h: i32,
     premul: Vec<u8>,
-    hash: u64,
     light_highlight: bool,
-}
-
-struct ZOrderHooks {
-    fg: HWINEVENTHOOK,
-    cap: HWINEVENTHOOK,
-}
-
-impl ZOrderHooks {
-    fn install() -> Self {
-        // SAFETY: Out-of-context WinEvent hooks on this message-loop thread; unhooked on drop.
-        unsafe {
-            let fg = SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(zorder_win_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
-            let cap = SetWinEventHook(
-                EVENT_SYSTEM_CAPTUREEND,
-                EVENT_SYSTEM_CAPTUREEND,
-                None,
-                Some(zorder_win_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
-            Self { fg, cap }
-        }
-    }
-}
-
-impl Drop for ZOrderHooks {
-    fn drop(&mut self) {
-        // SAFETY: Unhooks valid WinEvent handles created by `install`.
-        unsafe {
-            if !self.fg.is_invalid() {
-                let _ = UnhookWinEvent(self.fg);
-            }
-            if !self.cap.is_invalid() {
-                let _ = UnhookWinEvent(self.cap);
-            }
-        }
-    }
-}
-
-unsafe extern "system" fn zorder_win_event_proc(
-    _hook: HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
-    _event_thread: u32,
-    _event_time: u32,
-) {
-    let raw = ACTIVE_CMD_HWND.load(Ordering::Acquire);
-    if raw != 0 {
-        // SAFETY: Valid hidden command window handle while mirror thread is alive.
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(raw as *mut c_void)),
-                WM_ENSURE_ZORDER,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
-    }
 }
 
 impl Drop for MirrorWindow {
@@ -285,6 +336,21 @@ impl Drop for MirrorWindow {
             }
         }
     }
+}
+
+fn set_timer_cadence(cmd_hwnd: HWND, current_ms: &mut u32, desired_ms: u32) {
+    if *current_ms == desired_ms {
+        return;
+    }
+    // SAFETY: Updates or cancels timer on our own hidden command window.
+    unsafe {
+        if desired_ms == 0 {
+            let _ = KillTimer(Some(cmd_hwnd), TIMER_REFRESH_ID);
+        } else {
+            let _ = SetTimer(Some(cmd_hwnd), TIMER_REFRESH_ID, desired_ms, None);
+        }
+    }
+    *current_ms = desired_ms;
 }
 
 fn mirror_thread(shared: Arc<SharedMirrorState>) {
@@ -313,11 +379,11 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
         return;
     }
     shared.cmd_hwnd.store(cmd_hwnd.0 as isize, Ordering::Release);
-    ACTIVE_CMD_HWND.store(cmd_hwnd.0 as isize, Ordering::Release);
 
     let mut windows: HashMap<u64, MirrorWindow> = HashMap::new();
-    let mut timer_active = false;
-    let mut zorder_hooks: Option<ZOrderHooks> = None;
+    let mut timer_ms: u32 = 0;
+    let mut fast_until = Instant::now();
+    let mut capture_surf = DibSurface::new();
     let mut cached_capture: Option<CachedTrayCapture> = None;
     let mut msg = MSG::default();
 
@@ -332,20 +398,30 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                             .lock()
                             .map(|g| g.clone())
                             .unwrap_or_default();
-                        apply_targets(
-                            cmd_hwnd,
-                            &mut windows,
-                            &targets,
-                            &mut timer_active,
-                            &mut zorder_hooks,
-                        );
-                        redraw_all(&mut windows, &mut cached_capture, true);
-                        ensure_zorder(&windows);
+                        apply_targets(&shared, cmd_hwnd, &mut windows, &targets);
+                        if windows.is_empty() {
+                            set_timer_cadence(cmd_hwnd, &mut timer_ms, 0);
+                            capture_surf.free();
+                            cached_capture = None;
+                        } else {
+                            fast_until = Instant::now() + FAST_BURST_WINDOW;
+                            set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_FAST_MS);
+                            redraw_all(&mut windows, &mut capture_surf, &mut cached_capture, true);
+                            ensure_zorder(&windows);
+                        }
                         continue;
                     }
-                    WM_FORCE_REDRAW => {
-                        redraw_all(&mut windows, &mut cached_capture, true);
-                        ensure_zorder(&windows);
+                    WM_FORCE_REDRAW | WM_TRAY_CHANGED => {
+                        if !windows.is_empty() {
+                            fast_until = Instant::now() + FAST_BURST_WINDOW;
+                            set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_FAST_MS);
+                            redraw_all(
+                                &mut windows,
+                                &mut capture_surf,
+                                &mut cached_capture,
+                                msg.message == WM_FORCE_REDRAW,
+                            );
+                        }
                         continue;
                     }
                     WM_HOVER_REDRAW => {
@@ -354,24 +430,22 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                         }
                         continue;
                     }
-                    WM_ENSURE_ZORDER => {
-                        ensure_zorder(&windows);
-                        continue;
-                    }
                     WM_TIMER => {
                         if !windows.is_empty() {
                             ensure_zorder(&windows);
-                            redraw_all(&mut windows, &mut cached_capture, false);
+                            redraw_all(&mut windows, &mut capture_surf, &mut cached_capture, false);
+                            if Instant::now() >= fast_until {
+                                set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_IDLE_MS);
+                            }
+                        } else {
+                            set_timer_cadence(cmd_hwnd, &mut timer_ms, 0);
                         }
                         continue;
                     }
                     WM_STOP_THREAD => {
-                        if timer_active {
-                            let _ = KillTimer(Some(cmd_hwnd), TIMER_REFRESH_ID);
-                        }
-                        zorder_hooks = None;
-                        ACTIVE_CMD_HWND.store(0, Ordering::Release);
+                        set_timer_cadence(cmd_hwnd, &mut timer_ms, 0);
                         windows.clear();
+                        capture_surf.free();
                         let _ = DestroyWindow(cmd_hwnd);
                         PostQuitMessage(0);
                         break;
@@ -383,18 +457,15 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
             DispatchMessageW(&msg);
         }
     }
-    ACTIVE_CMD_HWND.store(0, Ordering::Release);
     shared.cmd_hwnd.store(0, Ordering::Release);
-    drop(zorder_hooks);
     windows.clear();
 }
 
 fn apply_targets(
+    shared: &Arc<SharedMirrorState>,
     cmd_hwnd: HWND,
     windows: &mut HashMap<u64, MirrorWindow>,
     targets: &[MirrorTarget],
-    timer_active: &mut bool,
-    zorder_hooks: &mut Option<ZOrderHooks>,
 ) {
     let live_ids: Vec<u64> = targets.iter().map(|t| t.tray_id).collect();
     windows.retain(|id, _| live_ids.contains(id));
@@ -409,29 +480,9 @@ fn apply_targets(
                 (*win.ctx_box).src_rect = t.src_rect;
                 (*win.ctx_box).dst_rect = t.dst_rect;
             }
-        } else if let Some(win) = create_mirror_window(cmd_hwnd, t.clone()) {
+        } else if let Some(win) = create_mirror_window(Arc::clone(shared), cmd_hwnd, t.clone()) {
             windows.insert(t.tray_id, win);
         }
-    }
-
-    if !windows.is_empty() && !*timer_active {
-        // SAFETY: Starts 400ms refresh timer on our own command window.
-        unsafe {
-            SetTimer(Some(cmd_hwnd), TIMER_REFRESH_ID, TIMER_REFRESH_MS, None);
-        }
-        *timer_active = true;
-    } else if windows.is_empty() && *timer_active {
-        // SAFETY: Stops timer so thread sleeps with 0% CPU when disabled.
-        unsafe {
-            let _ = KillTimer(Some(cmd_hwnd), TIMER_REFRESH_ID);
-        }
-        *timer_active = false;
-    }
-
-    if !windows.is_empty() && zorder_hooks.is_none() {
-        *zorder_hooks = Some(ZOrderHooks::install());
-    } else if windows.is_empty() && zorder_hooks.is_some() {
-        *zorder_hooks = None;
     }
 }
 
@@ -454,8 +505,9 @@ fn is_above_in_zorder(upper: HWND, lower: HWND) -> bool {
     }
 }
 
-/// Keeps each tray mirror strictly above its `Shell_SecondaryTrayWnd` even after the user clicks
-/// empty space on the secondary taskbar (which activates and raises the taskbar in the topmost band).
+/// Defensive fallback: because the mirror is owned by `Shell_SecondaryTrayWnd`, Win32 atomically
+/// keeps it above the secondary taskbar on clicks with zero flicker. This guard only intervenes if
+/// the taskbar is recreated or an external tool reorders Z-bands.
 fn ensure_zorder(windows: &HashMap<u64, MirrorWindow>) {
     for win in windows.values() {
         let sec_tray = HWND(win.target.tray_id as usize as *mut c_void);
@@ -482,23 +534,38 @@ fn ensure_zorder(windows: &HashMap<u64, MirrorWindow>) {
     }
 }
 
-fn create_mirror_window(cmd_hwnd: HWND, target: MirrorTarget) -> Option<MirrorWindow> {
+fn create_mirror_window(
+    shared: Arc<SharedMirrorState>,
+    cmd_hwnd: HWND,
+    target: MirrorTarget,
+) -> Option<MirrorWindow> {
     let ctx = Box::into_raw(Box::new(WindowClickCtx {
+        shared,
         cmd_hwnd,
         tray_id: target.tray_id,
         src_notify_hwnd: target.src_notify_hwnd,
         src_rect: target.src_rect,
         dst_rect: target.dst_rect,
         slots: Vec::new(),
+        clock_screen_rect: None,
         hover_rect: None,
         pressed: false,
         tracking_leave: false,
+        mouse_down_captured_at: None,
+        mouse_down_popups: Vec::new(),
+        mouse_down_active: None,
     }));
-    // SAFETY: Creates our layered topmost clickable mirror window owned by this thread.
+    let owner_sec = HWND(target.tray_id as usize as *mut c_void);
+    let owner_opt = win32_api::is_valid_window(owner_sec).then_some(owner_sec);
+    // SAFETY: Creates our layered topmost clickable mirror popup owned by `Shell_SecondaryTrayWnd`
+    // so Windows keeps it atomically above the secondary taskbar with zero click flicker.
+    // Omit `WS_EX_NOACTIVATE` so `WM_MOUSEACTIVATE` can dynamically return `MA_ACTIVATE` when a
+    // system flyout is open (natively dismissing ShellExperienceHost CoreWindow without WM_CLOSE)
+    // while returning `MA_NOACTIVATE` for all normal clicks.
     let hwnd = unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             MIRROR_CLASS,
             PCWSTR::null(),
             WS_POPUP,
@@ -506,7 +573,7 @@ fn create_mirror_window(cmd_hwnd: HWND, target: MirrorTarget) -> Option<MirrorWi
             target.dst_rect.top,
             (target.dst_rect.right - target.dst_rect.left).max(1),
             (target.dst_rect.bottom - target.dst_rect.top).max(1),
-            None,
+            owner_opt,
             None,
             Some(hinst.into()),
             None,
@@ -521,6 +588,7 @@ fn create_mirror_window(cmd_hwnd: HWND, target: MirrorTarget) -> Option<MirrorWi
         hwnd,
         target,
         ctx_box: ctx,
+        present_surf: DibSurface::new(),
         last_hash: 0,
         last_size: (0, 0),
         last_pos: (i32::MIN, i32::MIN),
@@ -544,6 +612,7 @@ fn detect_light_highlight(premul: &[u8]) -> bool {
 
 fn redraw_all(
     windows: &mut HashMap<u64, MirrorWindow>,
+    capture_surf: &mut DibSurface,
     cached: &mut Option<CachedTrayCapture>,
     force: bool,
 ) {
@@ -554,21 +623,29 @@ fn redraw_all(
     if !win32_api::is_valid_window(notify_hwnd) {
         return;
     }
-    let Some((src_w, src_h, premul)) = capture_tray_premul(notify_hwnd) else {
+
+    let mut premul_buf = cached.take().map(|c| c.premul).unwrap_or_default();
+    let Some((src_w, src_h)) = capture_tray_premul_into(notify_hwnd, capture_surf, &mut premul_buf)
+    else {
         return;
     };
-    let hash = fnv1a_stride(&premul);
-    let light_highlight = detect_light_highlight(&premul);
-    let layout_changed = cached.as_ref().is_none_or(|c| {
-        c.hash != hash || c.src_w != src_w || c.src_h != src_h
+    let hash = fnv1a_stride(&premul_buf);
+    let light_highlight = detect_light_highlight(&premul_buf);
+    let prev_changed = windows.values().any(|w| {
+        w.last_hash != hash || w.last_size == (0, 0) || unsafe { (*w.ctx_box).slots.is_empty() }
     });
 
-    if layout_changed || force {
+    if prev_changed || force {
+        let clock_src = win32_api::find_child_by_class(notify_hwnd, "TrayClockWClass")
+            .and_then(win32_api::get_window_rect);
         for win in windows.values_mut() {
             let slots = compute_tray_slots(notify_hwnd, win.target.src_rect, win.target.dst_rect);
+            let clock_screen = clock_src
+                .map(|cr| map_src_rect_to_dst_screen(cr, win.target.src_rect, win.target.dst_rect));
             // SAFETY: Single-threaded access on `mirror_thread`.
             unsafe {
                 (*win.ctx_box).slots = slots;
+                (*win.ctx_box).clock_screen_rect = clock_screen;
             }
         }
     }
@@ -588,17 +665,20 @@ fn redraw_all(
         {
             continue;
         }
+        let need_show = win.last_size == (0, 0);
         if present_mirror(
             win.hwnd,
+            &mut win.present_surf,
             pos.0,
             pos.1,
             dst_w,
             dst_h,
             src_w,
             src_h,
-            &premul,
+            &premul_buf,
             hover,
             light_highlight,
+            need_show,
         ) {
             win.last_hash = hash;
             win.last_size = sz;
@@ -610,8 +690,7 @@ fn redraw_all(
     *cached = Some(CachedTrayCapture {
         src_w,
         src_h,
-        premul,
-        hash,
+        premul: premul_buf,
         light_highlight,
     });
 }
@@ -627,6 +706,7 @@ fn redraw_hover_only(windows: &mut HashMap<u64, MirrorWindow>, cap: &CachedTrayC
         let pos = (win.target.dst_rect.left, win.target.dst_rect.top);
         if present_mirror(
             win.hwnd,
+            &mut win.present_surf,
             pos.0,
             pos.1,
             dst_w,
@@ -636,13 +716,18 @@ fn redraw_hover_only(windows: &mut HashMap<u64, MirrorWindow>, cap: &CachedTrayC
             &cap.premul,
             hover,
             cap.light_highlight,
+            false,
         ) {
             win.last_hover = hover;
         }
     }
 }
 
-fn capture_tray_premul(notify: HWND) -> Option<(i32, i32, Vec<u8>)> {
+fn capture_tray_premul_into(
+    notify: HWND,
+    surf: &mut DibSurface,
+    out: &mut Vec<u8>,
+) -> Option<(i32, i32)> {
     let rect = win32_api::get_window_rect(notify)?;
     let w = (rect.right - rect.left).clamp(0, 640);
     let h = (rect.bottom - rect.top).clamp(0, 96);
@@ -650,42 +735,32 @@ fn capture_tray_premul(notify: HWND) -> Option<(i32, i32, Vec<u8>)> {
         return None;
     }
 
-    // SAFETY: Allocates one transient DIB, captures `TrayNotifyWnd` via PrintWindow, frees immediately.
+    // SAFETY: Reuses persistent GDI DIB surface on `mirror_thread`, capturing `TrayNotifyWnd` into `out`.
     unsafe {
         let sdc = GetDC(None);
         if sdc.is_invalid() {
             return None;
         }
-        let mdc = CreateCompatibleDC(Some(sdc));
-        let (dib, bits) = create_top_down_dib(mdc, w, h);
-        if mdc.is_invalid() || dib.is_invalid() || bits.is_null() {
-            if !dib.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(dib.0));
-            }
-            if !mdc.is_invalid() {
-                let _ = DeleteDC(mdc);
-            }
-            let _ = ReleaseDC(None, sdc);
+        let ensured = surf.ensure(sdc, w, h);
+        let _ = ReleaseDC(None, sdc);
+        if !ensured {
             return None;
         }
-        let old = SelectObject(mdc, HGDIOBJ(dib.0));
-        let ok = PrintWindow(notify, mdc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        let ok = PrintWindow(notify, surf.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        if !ok {
+            return None;
+        }
         let px_len = (w as usize) * (h as usize) * 4;
-        let pixels = std::slice::from_raw_parts(bits as *const u8, px_len);
-        // Min alpha = 1 guarantees Win32 hit-testing catches clicks over empty tray gaps too.
-        let premul = ok.then(|| tray_bgra_to_premul_overlay(pixels, w as usize, h as usize, 1));
-
-        let _ = SelectObject(mdc, old);
-        let _ = DeleteObject(HGDIOBJ(dib.0));
-        let _ = DeleteDC(mdc);
-        let _ = ReleaseDC(None, sdc);
-        premul.map(|buf| (w, h, buf))
+        let pixels = std::slice::from_raw_parts(surf.bits as *const u8, px_len);
+        tray_bgra_to_premul_overlay_into(pixels, w as usize, h as usize, 1, out);
+        Some((w, h))
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn present_mirror(
     hwnd: HWND,
+    surf: &mut DibSurface,
     dst_x: i32,
     dst_y: i32,
     dst_w: i32,
@@ -695,28 +770,21 @@ fn present_mirror(
     src_premul: &[u8],
     hover: Option<(RECT, bool)>,
     light_highlight: bool,
+    show_first_time: bool,
 ) -> bool {
-    // SAFETY: Allocates a transient DIB sized to `(dst_w, dst_h)`, blits centered tray pixels,
-    // blends native hover/pressed highlight underneath icons, updates layered overlay, and frees GDI handles.
+    // SAFETY: Reuses persistent DIB sized to `(dst_w, dst_h)`, blits tray pixels and hover highlight,
+    // and updates layered overlay without recreating GDI handles or perturbing Z-order.
     unsafe {
         let sdc = GetDC(None);
         if sdc.is_invalid() {
             return false;
         }
-        let mdc = CreateCompatibleDC(Some(sdc));
-        let (dib, bits) = create_top_down_dib(mdc, dst_w, dst_h);
-        if mdc.is_invalid() || dib.is_invalid() || bits.is_null() {
-            if !dib.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(dib.0));
-            }
-            if !mdc.is_invalid() {
-                let _ = DeleteDC(mdc);
-            }
+        if !surf.ensure(sdc, dst_w, dst_h) {
             let _ = ReleaseDC(None, sdc);
             return false;
         }
         let dst_len = (dst_w as usize) * (dst_h as usize) * 4;
-        let dst_buf = std::slice::from_raw_parts_mut(bits as *mut u8, dst_len);
+        let dst_buf = std::slice::from_raw_parts_mut(surf.bits, dst_len);
         for px in dst_buf.chunks_exact_mut(4) {
             px[0] = 0;
             px[1] = 0;
@@ -763,7 +831,6 @@ fn present_mirror(
             }
         }
 
-        let old = SelectObject(mdc, HGDIOBJ(dib.0));
         let dst_pt = POINT { x: dst_x, y: dst_y };
         let sz = SIZE { cx: dst_w, cy: dst_h };
         let src_pt = POINT { x: 0, y: 0 };
@@ -778,26 +845,34 @@ fn present_mirror(
             Some(sdc),
             Some(&dst_pt),
             Some(&sz),
-            Some(mdc),
+            Some(surf.dc),
             Some(&src_pt),
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
         )
         .is_ok();
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            dst_x,
-            dst_y,
-            dst_w,
-            dst_h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-
-        let _ = SelectObject(mdc, old);
-        let _ = DeleteObject(HGDIOBJ(dib.0));
-        let _ = DeleteDC(mdc);
+        if show_first_time {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
         let _ = ReleaseDC(None, sdc);
         ok
     }
@@ -1041,6 +1116,45 @@ fn find_toolbar_icon_at(toolbar: HWND, client_x: i32, client_y: i32) -> Option<T
         let _ = CloseHandle(hproc);
         found
     }
+}
+
+/// Invokes MSAA `IAccessible::accDoDefaultAction(CHILDID_SELF)` on a native shell control
+/// (e.g. secondary `ClockButton`, primary `TrayClockWClass`, `InputIndicatorButton`).
+/// Works even when the secondary `ClockButton` is hidden (`vis=False`, 0-width) and toggles
+/// Clock/Input flyouts natively without ever restarting `ShellExperienceHost` or `explorer.exe`.
+fn invoke_msaa_default(hwnd: HWND) -> bool {
+    if !win32_api::is_valid_window(hwnd) {
+        return false;
+    }
+    // SAFETY: Standard oleacc MSAA default-action call on a valid Explorer control HWND.
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let ok = AccessibleObjectFromWindow(
+            hwnd,
+            OBJID_CLIENT.0 as u32,
+            &IAccessible::IID,
+            &mut raw,
+        )
+        .is_ok()
+            && !raw.is_null();
+        let invoked = if ok {
+            let acc: IAccessible = IAccessible::from_raw(raw);
+            acc.accDoDefaultAction(&VARIANT::from(0i32)).is_ok()
+        } else {
+            false
+        };
+        if com_ok {
+            CoUninitialize();
+        }
+        invoked
+    }
+}
+
+fn find_input_indicator_button(notify: HWND) -> Option<HWND> {
+    win32_api::find_child_by_class(notify, "TrayInputIndicatorWClass")
+        .and_then(|wrap| win32_api::find_child_by_class(wrap, "InputIndicatorButton"))
+        .or_else(|| win32_api::find_child_by_class(notify, "InputIndicatorButton"))
 }
 
 /// Invokes the UI Automation `InvokePattern` of the `TrayNotifyWnd` descendant at `(sx, sy)`.
@@ -1337,24 +1451,176 @@ fn for_each_top_window(mut f: impl FnMut(HWND) -> bool) {
 }
 
 fn snapshot_visible_popups() -> HashSet<u64> {
-    let mut set = HashSet::new();
+    snapshot_visible_popups_with_class()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn snapshot_visible_popups_with_class() -> Vec<(u64, String)> {
+    let mut list = Vec::new();
     for_each_top_window(|hwnd| {
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() || win32_api::is_window_cloaked(hwnd) {
             return true;
         }
         let cls = win32_api::get_class_name(hwnd);
-        if is_relocatable_popup_class(&cls) {
-            set.insert(win32_api::hwnd_to_u64(hwnd));
+        if !is_relocatable_popup_class(&cls) {
+            return true;
+        }
+        if let Some(r) = win32_api::get_window_rect(hwnd) {
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w < 40 || h < 40 {
+                return true;
+            }
+            // Skip full-screen ShellExperienceHost overlays (Start Menu / Search).
+            let work = monitor_work_area((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            let mw = (work.right - work.left).max(1);
+            let mh = (work.bottom - work.top).max(1);
+            if cls == "Windows.UI.Core.CoreWindow" && w >= mw - 40 && h >= mh - 40 {
+                return true;
+            }
+            list.push((win32_api::hwnd_to_u64(hwnd), cls));
         }
         true
     });
-    set
+    list
 }
 
-fn find_new_popup_outside(before: &HashSet<u64>, target_work: RECT) -> Option<(HWND, RECT, bool)> {
+fn decide_click_action(
+    clicked_slot: &SlotKey,
+    mouse_down_popups: &[(u64, String)],
+    mouse_down_active: Option<&ActivePopup>,
+) -> ClickDecision {
+    if mouse_down_popups.is_empty() {
+        return ClickDecision::OpenOnly;
+    }
+
+    let same_as_tracked = mouse_down_active.is_some_and(|active| {
+        active.slot == *clicked_slot
+            && mouse_down_popups
+                .iter()
+                .any(|(id, cls)| *id == active.popup_hwnd || *cls == active.popup_cls)
+    });
+    let same_by_class = match clicked_slot {
+        SlotKey::Chevron => mouse_down_popups.iter().any(|(_, c)| {
+            c == "NotifyIconOverflowWindow" || c == "TopLevelWindowForOverflowXamlIsland"
+        }),
+        SlotKey::InputIndicator => mouse_down_popups
+            .iter()
+            .any(|(_, c)| c == "Shell_InputSwitchTopLevelWindow"),
+        _ => false,
+    };
+
+    if same_as_tracked || same_by_class {
+        ClickDecision::CloseOnly(mouse_down_popups.to_vec())
+    } else {
+        ClickDecision::DismissThenOpen(mouse_down_popups.to_vec())
+    }
+}
+
+fn is_popup_still_visible(hwnd: HWND) -> bool {
+    win32_api::is_valid_window(hwnd)
+        && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        && !win32_api::is_window_cloaked(hwnd)
+}
+
+/// Cleanly dismisses an open tray flyout or context menu WITHOUT ever calling `ShowWindow(SW_HIDE)`
+/// or `PostMessageW(WM_CLOSE)` on Windows 10 UWP `CoreWindow` / DirectUI `Shell_InputSwitchTopLevelWindow`
+/// singletons (which would restart `ShellExperienceHost.exe` or crash `explorer.exe` in `DUI70.dll`).
+fn dismiss_popup(popup_id: u64, cls: &str, notify: HWND, mirror_hwnd: HWND) {
+    let hwnd = HWND(popup_id as usize as *mut c_void);
+    if !is_popup_still_visible(hwnd) {
+        return;
+    }
+    // SAFETY: Uses native Win32/MSAA toggles and non-destructive `WM_SYSCOMMAND(SC_MINIMIZE)`
+    // appropriate to each system popup class.
+    unsafe {
+        match cls {
+            "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland" => {
+                if let Some(btn) = win32_api::find_child_by_class(notify, "Button") {
+                    let _ = PostMessageW(Some(btn), BM_CLICK, WPARAM(0), LPARAM(0));
+                } else {
+                    let _ = PostMessageW(Some(hwnd), WM_ACTIVATE, WPARAM(0), LPARAM(0));
+                }
+            }
+            "#32768" => {
+                let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            "Shell_InputSwitchTopLevelWindow" => {
+                // DirectUI singleton inside explorer.exe: NEVER send WM_CLOSE (crashes DUI70.dll).
+                // Toggle cleanly via MSAA on InputIndicatorButton (closes in ~7ms).
+                let _ = find_input_indicator_button(notify).is_some_and(invoke_msaa_default);
+                let grace = Instant::now() + Duration::from_millis(80);
+                while Instant::now() < grace {
+                    if !is_popup_still_visible(hwnd) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(8));
+                }
+                if is_popup_still_visible(hwnd) && win32_api::is_valid_window(mirror_hwnd) {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = SetForegroundWindow(mirror_hwnd);
+                }
+            }
+            _ => {
+                // `Windows.UI.Core.CoreWindow` (Clock, Volume, Network) & XAML popups:
+                // On real mouse clicks, `WM_MOUSEACTIVATE => MA_ACTIVATE` already deactivated it.
+                // Give ShellExperienceHost a brief window to cloak natively before nudging.
+                let grace = Instant::now() + Duration::from_millis(45);
+                while Instant::now() < grace {
+                    if !is_popup_still_visible(hwnd) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                // `WM_SYSCOMMAND(SC_MINIMIZE)` cleanly cloaks Clock, Volume, and Network CoreWindows
+                // in ~30ms without killing/restarting ShellExperienceHost and allows instant reopen.
+                if is_popup_still_visible(hwnd) {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_MINIMIZE as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn dismiss_popups_and_wait(
+    popups: &[(u64, String)],
+    notify: HWND,
+    mirror_hwnd: HWND,
+    wait_for_close: bool,
+) {
+    for (id, cls) in popups {
+        dismiss_popup(*id, cls, notify, mirror_hwnd);
+    }
+    if !wait_for_close || popups.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(220);
+    while Instant::now() < deadline {
+        let any_open = popups
+            .iter()
+            .any(|(id, _)| is_popup_still_visible(HWND(*id as usize as *mut c_void)));
+        if !any_open {
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+}
+
+fn find_new_popup(
+    before: &HashSet<u64>,
+    target_work: RECT,
+) -> Option<(HWND, String, RECT, bool, bool)> {
     let target_w = (target_work.right - target_work.left).max(1);
     let target_h = (target_work.bottom - target_work.top).max(1);
-    let mut found: Option<(HWND, RECT, bool)> = None;
+    let mut found: Option<(HWND, String, RECT, bool, bool)> = None;
 
     for_each_top_window(|hwnd| {
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() || win32_api::is_window_cloaked(hwnd) {
@@ -1388,41 +1654,40 @@ fn find_new_popup_outside(before: &HashSet<u64>, target_work: RECT) -> Option<(H
             && cx <= target_work.right
             && cy >= target_work.top
             && cy <= target_work.bottom + 96;
-        if !inside_target {
-            found = Some((hwnd, r, is_core));
-            return false;
-        }
-        true
+        let align_right = is_core || cls == "Shell_InputSwitchTopLevelWindow";
+        found = Some((hwnd, cls, r, align_right, inside_target));
+        false
     });
     found
 }
 
-/// Watches at 1ms cadence for a newly spawned system flyout/menu on the primary monitor and
-/// relocates it cleanly onto the secondary monitor before DWM commits a visible frame on Monitor 1.
+/// Watches at 1ms cadence for a newly spawned system flyout/menu, relocates it onto the clicked
+/// secondary monitor if it spawned on Monitor 1, and publishes `(hwnd, class)` immediately to
+/// `shared.active_popup` so rapid follow-up toggle clicks see it without waiting for hold-time.
+#[allow(clippy::too_many_arguments)]
 fn relocate_spawned_popup(
+    shared: &Arc<SharedMirrorState>,
+    slot_key: &SlotKey,
     before: HashSet<u64>,
     target_work: RECT,
     dst_rect: RECT,
     click_x: i32,
     known_overflow: Option<HWND>,
-) {
+) -> Option<(u64, String)> {
     let start = Instant::now();
     let deadline = start + Duration::from_millis(650);
-    let mut tracked: Option<(HWND, bool)> = None;
+    let mut tracked: Option<(HWND, String, bool)> = None;
     let mut hold_until: Option<Instant> = None;
 
     while Instant::now() < deadline {
-        if let Some((hwnd, is_core)) = tracked {
-            if !win32_api::is_valid_window(hwnd)
-                || !unsafe { IsWindowVisible(hwnd) }.as_bool()
-                || win32_api::is_window_cloaked(hwnd)
-            {
+        if let Some((hwnd, _, align_right)) = tracked.as_ref() {
+            if !is_popup_still_visible(*hwnd) {
                 break;
             }
-            if let Some(r) = win32_api::get_window_rect(hwnd) {
+            if let Some(r) = win32_api::get_window_rect(*hwnd) {
                 let cx = (r.left + r.right) / 2;
                 if cx < target_work.left || cx > target_work.right {
-                    move_popup_to_target(hwnd, r, target_work, dst_rect, click_x, is_core);
+                    move_popup_to_target(*hwnd, r, target_work, dst_rect, click_x, *align_right);
                 }
             }
             if hold_until.is_some_and(|t| Instant::now() >= t) {
@@ -1430,20 +1695,39 @@ fn relocate_spawned_popup(
             }
         } else {
             if let Some(ov) = known_overflow
-                && unsafe { IsWindowVisible(ov) }.as_bool()
-                && !win32_api::is_window_cloaked(ov)
+                && is_popup_still_visible(ov)
                 && let Some(r) = win32_api::get_window_rect(ov)
                 && (r.right - r.left) >= 40
             {
                 move_popup_to_target(ov, r, target_work, dst_rect, click_x, false);
-                tracked = Some((ov, false));
+                let cls = "NotifyIconOverflowWindow".to_string();
+                if let Ok(mut g) = shared.active_popup.lock() {
+                    *g = Some(ActivePopup {
+                        slot: slot_key.clone(),
+                        popup_hwnd: win32_api::hwnd_to_u64(ov),
+                        popup_cls: cls.clone(),
+                    });
+                }
+                tracked = Some((ov, cls, false));
                 hold_until = Some(Instant::now() + Duration::from_millis(240));
                 continue;
             }
-            if let Some((hwnd, r, is_core)) = find_new_popup_outside(&before, target_work) {
-                move_popup_to_target(hwnd, r, target_work, dst_rect, click_x, is_core);
-                tracked = Some((hwnd, is_core));
-                hold_until = Some(Instant::now() + Duration::from_millis(260));
+            if let Some((hwnd, cls, r, align_right, inside_target)) =
+                find_new_popup(&before, target_work)
+            {
+                if !inside_target {
+                    move_popup_to_target(hwnd, r, target_work, dst_rect, click_x, align_right);
+                }
+                if let Ok(mut g) = shared.active_popup.lock() {
+                    *g = Some(ActivePopup {
+                        slot: slot_key.clone(),
+                        popup_hwnd: win32_api::hwnd_to_u64(hwnd),
+                        popup_cls: cls.clone(),
+                    });
+                }
+                tracked = Some((hwnd, cls, align_right));
+                let hold_ms = if inside_target { 80 } else { 240 };
+                hold_until = Some(Instant::now() + Duration::from_millis(hold_ms));
                 continue;
             }
         }
@@ -1454,6 +1738,7 @@ fn relocate_spawned_popup(
         };
         thread::sleep(Duration::from_millis(sleep_ms));
     }
+    tracked.map(|(h, cls, _)| (win32_api::hwnd_to_u64(h), cls))
 }
 
 fn move_popup_to_target(
@@ -1490,6 +1775,8 @@ fn move_popup_to_target(
 
 #[allow(clippy::too_many_arguments)]
 fn forward_click(
+    shared: Arc<SharedMirrorState>,
+    mirror_hwnd: HWND,
     cmd_hwnd: HWND,
     tray_id: u64,
     src_notify_raw: u64,
@@ -1498,6 +1785,8 @@ fn forward_click(
     lx: i32,
     ly: i32,
     kind: ClickKind,
+    mouse_down_popups: Vec<(u64, String)>,
+    mouse_down_active: Option<ActivePopup>,
 ) {
     let src_w = (src_rect.right - src_rect.left).max(1);
     let src_h = (src_rect.bottom - src_rect.top).max(1);
@@ -1512,143 +1801,217 @@ fn forward_click(
     let click_y = dst_rect.top + ly;
     let target_work = monitor_work_area(click_x, click_y);
     let cmd_raw = cmd_hwnd.0 as isize;
-    // SAFETY: Snapshot foreground HWND and grant foreground permission right on click arrival.
-    let prev_fg_raw = unsafe {
+    let mirror_raw = mirror_hwnd.0 as isize;
+    // SAFETY: Grant foreground permission right on click arrival.
+    unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        GetForegroundWindow()
     }
-    .0 as isize;
 
     thread::spawn(move || {
         let notify = HWND(src_notify_raw as usize as *mut c_void);
+        let sec_tray = HWND(tray_id as usize as *mut c_void);
+        let mirror = HWND(mirror_raw as *mut c_void);
         if !win32_api::is_valid_window(notify) {
             return;
         }
+
+        let Some((child, child_rect, cls)) = find_child_at(notify, src_x, src_y) else {
+            return;
+        };
+        let cx = (src_x - child_rect.left).max(0);
+        let cy = (src_y - child_rect.top).max(0);
+        let child_lp = LPARAM(pack_i16_pair(cx, cy) as isize);
+
+        let resolved_toolbar = if cls == "ToolbarWindow32" {
+            find_toolbar_icon_at(child, cx, cy)
+        } else {
+            None
+        };
+        let slot_key = match cls.as_str() {
+            "Button" => SlotKey::Chevron,
+            "TrayClockWClass" => SlotKey::Clock,
+            "InputIndicatorButton" | "TrayInputIndicatorWClass" => SlotKey::InputIndicator,
+            "TrayShowDesktopButtonWClass" => SlotKey::ShowDesktop,
+            "ToolbarWindow32" => match resolved_toolbar {
+                Some(icon) => SlotKey::ToolbarIcon {
+                    owner_hwnd: win32_api::hwnd_to_u64(icon.owner_hwnd),
+                    uid: icon.uid,
+                },
+                None => SlotKey::Other { x_bucket: lx / 16 },
+            },
+            _ => SlotKey::Other { x_bucket: lx / 16 },
+        };
+
+        // Handle repeat-click toggle close & cross-dismiss before opening any new flyout/menu.
+        if matches!(kind, ClickKind::Left | ClickKind::Right) {
+            match decide_click_action(&slot_key, &mouse_down_popups, mouse_down_active.as_ref()) {
+                ClickDecision::CloseOnly(to_close) if kind == ClickKind::Left => {
+                    dismiss_popups_and_wait(&to_close, notify, mirror, false);
+                    if let Ok(mut g) = shared.active_popup.lock() {
+                        *g = None;
+                    }
+                    return;
+                }
+                ClickDecision::CloseOnly(to_close) | ClickDecision::DismissThenOpen(to_close) => {
+                    dismiss_popups_and_wait(&to_close, notify, mirror, true);
+                    if let Ok(mut g) = shared.active_popup.lock() {
+                        *g = None;
+                    }
+                }
+                ClickDecision::OpenOnly => {}
+            }
+        }
+
         let before = snapshot_visible_popups();
+        let mut spawned: Option<(u64, String)> = None;
 
-        if let Some((child, child_rect, cls)) = find_child_at(notify, src_x, src_y) {
-            let cx = (src_x - child_rect.left).max(0);
-            let cy = (src_y - child_rect.top).max(0);
-            let child_lp = LPARAM(pack_i16_pair(cx, cy) as isize);
-
-            match cls.as_str() {
-                "Button" => {
-                    if matches!(kind, ClickKind::Left | ClickKind::LeftDouble) {
-                        let overflow = unsafe {
-                            FindWindowW(windows::core::w!("NotifyIconOverflowWindow"), PCWSTR::null())
-                                .ok()
-                                .filter(|h| !h.is_invalid())
-                        };
-                        let was_visible = overflow.is_some_and(|h| {
-                            unsafe { IsWindowVisible(h) }.as_bool() && !win32_api::is_window_cloaked(h)
-                        });
-                        // SAFETY: Opens/toggles Explorer's overflow tray popup (`^`) without moving cursor.
-                        unsafe {
-                            let _ = PostMessageW(Some(child), BM_CLICK, WPARAM(0), LPARAM(0));
-                        }
-                        if !was_visible {
-                            relocate_spawned_popup(before, target_work, dst_rect, click_x, overflow);
-                        }
+        match cls.as_str() {
+            "Button" => {
+                if matches!(kind, ClickKind::Left | ClickKind::LeftDouble) {
+                    let overflow = unsafe {
+                        FindWindowW(windows::core::w!("NotifyIconOverflowWindow"), PCWSTR::null())
+                            .ok()
+                            .filter(|h| !h.is_invalid())
+                    };
+                    // SAFETY: Opens Explorer's overflow tray popup (`^`) without moving cursor.
+                    unsafe {
+                        let _ = PostMessageW(Some(child), BM_CLICK, WPARAM(0), LPARAM(0));
                     }
+                    spawned = relocate_spawned_popup(
+                        &shared,
+                        &slot_key,
+                        before,
+                        target_work,
+                        dst_rect,
+                        click_x,
+                        overflow,
+                    );
                 }
-                "ToolbarWindow32" => {
-                    if let Some(icon) = find_toolbar_icon_at(child, cx, cy) {
-                        let owner_cls = win32_api::get_class_name(icon.owner_hwnd);
-                        let is_v4_left = icon.version >= 4 && matches!(kind, ClickKind::Left);
-                        if is_v4_left {
-                            if !invoke_uia_button_at(notify, src_x, src_y) {
-                                dispatch_tray_icon_callback(icon, click_x, click_y, kind);
-                            }
-                            relocate_spawned_popup(before, target_work, dst_rect, click_x, None);
-                        } else if owner_cls == "TrayiconMessageWindow"
-                            && matches!(kind, ClickKind::Left)
-                        {
-                            // Task Manager minimizes to tray and restores on double-click; honor
-                            // single click as well so secondary-tray clicks open it intuitively.
-                            dispatch_tray_icon_callback(icon, click_x, click_y, ClickKind::LeftDouble);
-                        } else {
+            }
+            "ToolbarWindow32" => {
+                if let Some(icon) = resolved_toolbar {
+                    let owner_cls = win32_api::get_class_name(icon.owner_hwnd);
+                    let is_v4_left = icon.version >= 4 && matches!(kind, ClickKind::Left);
+                    if is_v4_left {
+                        if !invoke_uia_button_at(notify, src_x, src_y) {
                             dispatch_tray_icon_callback(icon, click_x, click_y, kind);
-                            if matches!(kind, ClickKind::Right | ClickKind::Left) {
-                                relocate_spawned_popup(before, target_work, dst_rect, click_x, None);
-                            }
                         }
-                    } else if matches!(kind, ClickKind::Left) {
-                        let _ = invoke_uia_button_at(notify, src_x, src_y);
-                        relocate_spawned_popup(before, target_work, dst_rect, click_x, None);
-                    }
-                }
-                "TrayClockWClass" => {
-                    match kind {
-                        ClickKind::Left | ClickKind::LeftDouble => {
-                            // Prefer the secondary taskbar's native hidden ClockButton so Windows
-                            // spawns the Clock/Calendar flyout directly on the secondary monitor
-                            // with zero flicker on the primary monitor.
-                            let sec_tray = HWND(tray_id as usize as *mut c_void);
-                            let sec_clock = win32_api::find_child_by_class(sec_tray, "ClockButton");
-                            let target_clock = sec_clock.unwrap_or(child);
-                            let lp = if sec_clock.is_some() {
-                                LPARAM(pack_i16_pair(16, 16) as isize)
-                            } else {
-                                child_lp
-                            };
-                            // SAFETY: Posts direct click messages to Clock control without warping cursor.
-                            unsafe {
-                                let _ = PostMessageW(Some(target_clock), WM_MOUSEMOVE, WPARAM(0), lp);
-                                let _ = PostMessageW(
-                                    Some(target_clock),
-                                    WM_LBUTTONDOWN,
-                                    WPARAM(MK_LBUTTON_WP),
-                                    lp,
-                                );
-                                thread::sleep(Duration::from_millis(12));
-                                let _ = PostMessageW(Some(target_clock), WM_LBUTTONUP, WPARAM(0), lp);
-                            }
-                            relocate_spawned_popup(before, target_work, dst_rect, click_x, None);
-                        }
-                        ClickKind::Right => {
-                            // SAFETY: Posts right-click + context menu to primary clock control.
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(child),
-                                    WM_RBUTTONDOWN,
-                                    WPARAM(MK_RBUTTON_WP),
-                                    child_lp,
-                                );
-                                thread::sleep(Duration::from_millis(12));
-                                let _ = PostMessageW(Some(child), WM_RBUTTONUP, WPARAM(0), child_lp);
-                                let _ = PostMessageW(
-                                    Some(child),
-                                    WM_CONTEXTMENU,
-                                    WPARAM(child.0 as usize),
-                                    LPARAM(pack_i16_pair(click_x, click_y) as isize),
-                                );
-                            }
-                            relocate_spawned_popup(before, target_work, dst_rect, click_x, None);
-                        }
-                        ClickKind::Middle => {}
-                    }
-                }
-                "InputIndicatorButton" | "TrayInputIndicatorWClass" => {
-                    if matches!(kind, ClickKind::Left | ClickKind::LeftDouble) {
-                        let fg = HWND(prev_fg_raw as *mut c_void);
-                        if win32_api::is_valid_window(fg) {
-                            // SAFETY: Switches input language natively in the active foreground window.
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(fg),
-                                    WM_INPUTLANGCHANGEREQUEST,
-                                    WPARAM(INPUTLANGCHANGE_FORWARD),
-                                    LPARAM(0),
-                                );
-                            }
-                        }
-                    }
-                }
-                "TrayShowDesktopButtonWClass" => {
-                    if matches!(kind, ClickKind::Left | ClickKind::LeftDouble)
-                        && !invoke_uia_button_at(notify, src_x, src_y)
+                        spawned = relocate_spawned_popup(
+                            &shared,
+                            &slot_key,
+                            before,
+                            target_work,
+                            dst_rect,
+                            click_x,
+                            None,
+                        );
+                    } else if owner_cls == "TrayiconMessageWindow"
+                        && matches!(kind, ClickKind::Left)
                     {
-                        // SAFETY: Fallback direct click on Show Desktop strip.
+                        dispatch_tray_icon_callback(icon, click_x, click_y, ClickKind::LeftDouble);
+                    } else {
+                        dispatch_tray_icon_callback(icon, click_x, click_y, kind);
+                        if matches!(kind, ClickKind::Right | ClickKind::Left) {
+                            spawned = relocate_spawned_popup(
+                                &shared,
+                                &slot_key,
+                                before,
+                                target_work,
+                                dst_rect,
+                                click_x,
+                                None,
+                            );
+                        }
+                    }
+                } else if matches!(kind, ClickKind::Left) {
+                    let _ = invoke_uia_button_at(notify, src_x, src_y);
+                    spawned = relocate_spawned_popup(
+                        &shared,
+                        &slot_key,
+                        before,
+                        target_work,
+                        dst_rect,
+                        click_x,
+                        None,
+                    );
+                }
+            }
+            "TrayClockWClass" => match kind {
+                ClickKind::Left | ClickKind::LeftDouble => {
+                    // MSAA `accDoDefaultAction` on the secondary taskbar's hidden `ClockButton`
+                    // opens the Clock/Calendar flyout directly on the secondary monitor even when
+                    // `ClockButton` is hidden (0-width) and toggles cleanly without WM_CLOSE.
+                    let sec_clock = win32_api::find_child_by_class(sec_tray, "ClockButton");
+                    let invoked = sec_clock.is_some_and(invoke_msaa_default)
+                        || invoke_msaa_default(child);
+                    if !invoked {
+                        let target_clock = sec_clock.unwrap_or(child);
+                        let lp = if sec_clock.is_some() {
+                            LPARAM(pack_i16_pair(16, 16) as isize)
+                        } else {
+                            child_lp
+                        };
+                        // SAFETY: Fallback direct click messages to Clock control.
+                        unsafe {
+                            let _ = PostMessageW(Some(target_clock), WM_MOUSEMOVE, WPARAM(0), lp);
+                            let _ = PostMessageW(
+                                Some(target_clock),
+                                WM_LBUTTONDOWN,
+                                WPARAM(MK_LBUTTON_WP),
+                                lp,
+                            );
+                            thread::sleep(Duration::from_millis(12));
+                            let _ = PostMessageW(Some(target_clock), WM_LBUTTONUP, WPARAM(0), lp);
+                        }
+                    }
+                    spawned = relocate_spawned_popup(
+                        &shared,
+                        &slot_key,
+                        before,
+                        target_work,
+                        dst_rect,
+                        click_x,
+                        None,
+                    );
+                }
+                ClickKind::Right => {
+                    // SAFETY: Posts right-click + context menu to primary clock control.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(child),
+                            WM_RBUTTONDOWN,
+                            WPARAM(MK_RBUTTON_WP),
+                            child_lp,
+                        );
+                        thread::sleep(Duration::from_millis(12));
+                        let _ = PostMessageW(Some(child), WM_RBUTTONUP, WPARAM(0), child_lp);
+                        let _ = PostMessageW(
+                            Some(child),
+                            WM_CONTEXTMENU,
+                            WPARAM(child.0 as usize),
+                            LPARAM(pack_i16_pair(click_x, click_y) as isize),
+                        );
+                    }
+                    spawned = relocate_spawned_popup(
+                        &shared,
+                        &slot_key,
+                        before,
+                        target_work,
+                        dst_rect,
+                        click_x,
+                        None,
+                    );
+                }
+                ClickKind::Middle => {}
+            },
+            "InputIndicatorButton" | "TrayInputIndicatorWClass" => {
+                if matches!(kind, ClickKind::Left | ClickKind::LeftDouble) {
+                    // Opens the native Windows 10 language switcher flyout (`Shell_InputSwitchTopLevelWindow`)
+                    // instead of immediately cycling layout, matching primary taskbar behavior 1-to-1.
+                    let input_btn = find_input_indicator_button(notify).unwrap_or(child);
+                    if !invoke_msaa_default(input_btn) && !invoke_uia_button_at(notify, src_x, src_y)
+                    {
+                        // SAFETY: Fallback direct click on InputIndicatorButton.
                         unsafe {
                             let _ = PostMessageW(
                                 Some(child),
@@ -1660,14 +2023,56 @@ fn forward_click(
                             let _ = PostMessageW(Some(child), WM_LBUTTONUP, WPARAM(0), child_lp);
                         }
                     }
+                    spawned = relocate_spawned_popup(
+                        &shared,
+                        &slot_key,
+                        before,
+                        target_work,
+                        dst_rect,
+                        click_x,
+                        None,
+                    );
                 }
-                _ => {
-                    if matches!(kind, ClickKind::Left) {
-                        let _ = invoke_uia_button_at(notify, src_x, src_y);
-                        relocate_spawned_popup(before, target_work, dst_rect, click_x, None);
+            }
+            "TrayShowDesktopButtonWClass" => {
+                if matches!(kind, ClickKind::Left | ClickKind::LeftDouble)
+                    && !invoke_uia_button_at(notify, src_x, src_y)
+                {
+                    // SAFETY: Fallback direct click on Show Desktop strip.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(child),
+                            WM_LBUTTONDOWN,
+                            WPARAM(MK_LBUTTON_WP),
+                            child_lp,
+                        );
+                        thread::sleep(Duration::from_millis(12));
+                        let _ = PostMessageW(Some(child), WM_LBUTTONUP, WPARAM(0), child_lp);
                     }
                 }
             }
+            _ => {
+                if matches!(kind, ClickKind::Left) {
+                    let _ = invoke_uia_button_at(notify, src_x, src_y);
+                    spawned = relocate_spawned_popup(
+                        &shared,
+                        &slot_key,
+                        before,
+                        target_work,
+                        dst_rect,
+                        click_x,
+                        None,
+                    );
+                }
+            }
+        }
+
+        if let Ok(mut g) = shared.active_popup.lock() {
+            *g = spawned.map(|(popup_hwnd, popup_cls)| ActivePopup {
+                slot: slot_key,
+                popup_hwnd,
+                popup_cls,
+            });
         }
 
         for delay in [80u64, 240] {
@@ -1721,6 +2126,21 @@ unsafe extern "system" fn cmd_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn map_src_rect_to_dst_screen(child: RECT, src_rect: RECT, dst_rect: RECT) -> RECT {
+    let src_w = (src_rect.right - src_rect.left).max(1);
+    let src_h = (src_rect.bottom - src_rect.top).max(1);
+    let dst_w = (dst_rect.right - dst_rect.left).max(1);
+    let dst_h = (dst_rect.bottom - dst_rect.top).max(1);
+    let off_x = (dst_w - src_w).max(0);
+    let off_y = (dst_h - src_h).max(0) / 2;
+    RECT {
+        left: dst_rect.left + off_x + (child.left - src_rect.left),
+        top: dst_rect.top + off_y + (child.top - src_rect.top),
+        right: dst_rect.left + off_x + (child.right - src_rect.left),
+        bottom: dst_rect.top + off_y + (child.bottom - src_rect.top),
+    }
+}
+
 fn slot_at(slots: &[RECT], lx: i32, ly: i32) -> Option<RECT> {
     slots
         .iter()
@@ -1735,7 +2155,38 @@ unsafe extern "system" fn mirror_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            let mouse_msg = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if matches!(mouse_msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowClickCtx;
+                if !ptr.is_null() {
+                    let ctx = unsafe { &mut *ptr };
+                    let popups = snapshot_visible_popups_with_class();
+                    let active = ctx
+                        .shared
+                        .active_popup
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    ctx.mouse_down_popups = popups;
+                    ctx.mouse_down_active = active;
+                    ctx.mouse_down_captured_at = Some(Instant::now());
+                    let pos = unsafe { GetMessagePos() };
+                    let mx = (pos & 0xFFFF) as i16 as i32;
+                    let my = ((pos >> 16) & 0xFFFF) as i16 as i32;
+                    let on_clock = mouse_msg == WM_LBUTTONDOWN
+                        && ctx.clock_screen_rect.is_some_and(|r| {
+                            mx >= r.left && mx < r.right && my >= r.top && my < r.bottom
+                        });
+                    if !ctx.mouse_down_popups.is_empty() || on_clock {
+                        // Activate when a flyout is open (native CoreWindow deactivation without
+                        // WM_CLOSE) or on Clock click (grants foreground right for Clock flyout).
+                        return LRESULT(MA_ACTIVATE as isize);
+                    }
+                }
+            }
+            LRESULT(MA_NOACTIVATE as isize)
+        }
         WM_SETCURSOR => {
             // SAFETY: Standard arrow cursor on hover.
             unsafe {
@@ -1780,6 +2231,7 @@ unsafe extern "system" fn mirror_wnd_proc(
                 if ctx.hover_rect.is_some() || ctx.pressed {
                     ctx.hover_rect = None;
                     ctx.pressed = false;
+                    ctx.mouse_down_captured_at = None;
                     unsafe {
                         let _ = PostMessageW(Some(ctx.cmd_hwnd), WM_HOVER_REDRAW, WPARAM(0), LPARAM(0));
                     }
@@ -1795,6 +2247,20 @@ unsafe extern "system" fn mirror_wnd_proc(
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 ctx.hover_rect = slot_at(&ctx.slots, lx, ly);
                 ctx.pressed = true;
+                // Keep snapshot taken in `WM_MOUSEACTIVATE` (before win32k deactivation dismissed
+                // the flyout); snapshot here for synthetic PostMessage clicks or stale captures.
+                let fresh = ctx
+                    .mouse_down_captured_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                if !fresh {
+                    ctx.mouse_down_popups = snapshot_visible_popups_with_class();
+                    ctx.mouse_down_active = ctx
+                        .shared
+                        .active_popup
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                }
                 unsafe {
                     let _ = PostMessageW(Some(ctx.cmd_hwnd), WM_HOVER_REDRAW, WPARAM(0), LPARAM(0));
                 }
@@ -1820,7 +2286,12 @@ unsafe extern "system" fn mirror_wnd_proc(
                     WM_LBUTTONDBLCLK => ClickKind::LeftDouble,
                     _ => ClickKind::Left,
                 };
+                ctx.mouse_down_captured_at = None;
+                let down_popups = std::mem::take(&mut ctx.mouse_down_popups);
+                let down_active = ctx.mouse_down_active.take();
                 forward_click(
+                    Arc::clone(&ctx.shared),
+                    hwnd,
                     ctx.cmd_hwnd,
                     ctx.tray_id,
                     ctx.src_notify_hwnd,
@@ -1829,6 +2300,8 @@ unsafe extern "system" fn mirror_wnd_proc(
                     lx,
                     ly,
                     kind,
+                    down_popups,
+                    down_active,
                 );
             }
             LRESULT(0)
@@ -1863,5 +2336,51 @@ mod tests {
         // Dark text/icons on light taskbar -> use dark hover highlight.
         let dark_icons: Vec<u8> = [20u8, 20, 20, 255].repeat(32);
         assert!(!detect_light_highlight(&dark_icons));
+    }
+
+    #[test]
+    fn decide_click_action_toggles_same_slot_and_cross_dismisses_other_slot() {
+        let vol_slot = SlotKey::ToolbarIcon {
+            owner_hwnd: 100,
+            uid: 1,
+        };
+        let clock_slot = SlotKey::Clock;
+        let open_clock = vec![(500u64, "Windows.UI.Core.CoreWindow".to_string())];
+        let active_clock = ActivePopup {
+            slot: clock_slot.clone(),
+            popup_hwnd: 500,
+            popup_cls: "Windows.UI.Core.CoreWindow".to_string(),
+        };
+
+        // No popup open -> OpenOnly.
+        assert_eq!(decide_click_action(&clock_slot, &[], None), ClickDecision::OpenOnly);
+        // Repeat-click same slot (Clock -> Clock) -> CloseOnly (no reopen!).
+        assert_eq!(
+            decide_click_action(&clock_slot, &open_clock, Some(&active_clock)),
+            ClickDecision::CloseOnly(open_clock.clone())
+        );
+        // Cross-click different slot (Clock open -> click Volume) -> DismissThenOpen.
+        assert_eq!(
+            decide_click_action(&vol_slot, &open_clock, Some(&active_clock)),
+            ClickDecision::DismissThenOpen(open_clock)
+        );
+        // Overflow & InputIndicator toggle closed even if opened from Monitor 1 (no tracked state).
+        let open_input = vec![(777u64, "Shell_InputSwitchTopLevelWindow".to_string())];
+        assert_eq!(
+            decide_click_action(&SlotKey::InputIndicator, &open_input, None),
+            ClickDecision::CloseOnly(open_input)
+        );
+    }
+
+    #[test]
+    fn map_src_rect_to_dst_screen_aligns_right_and_centers_vertically() {
+        let src = RECT { left: 1669, top: 1040, right: 1920, bottom: 1080 };
+        let dst = RECT { left: 3589, top: 1040, right: 3840, bottom: 1080 };
+        let clk = RECT { left: 1849, top: 1040, right: 1915, bottom: 1080 };
+        let mapped = map_src_rect_to_dst_screen(clk, src, dst);
+        assert_eq!(
+            (mapped.left, mapped.top, mapped.right, mapped.bottom),
+            (3769, 1040, 3835, 1080)
+        );
     }
 }

@@ -52,11 +52,65 @@ jobs:
             "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
           }
           $hashes | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          $shaBlock = ($hashes -join "`n")
+
+          $body = @'
+          English | [Русский](#русский)
+
+          Portable Windows 10 (x64) build of TaskbarFlow: taskbar icon centering, flicker-free styling and Liquid Glass, clickable secondary-monitor tray mirror, and a built-in display manager.
+
+          ## Install and run
+
+          1. Download `__ZIP__` from Assets below.
+          2. Open the archive and drag the `TaskbarFlow` folder as a whole to a permanent spot (for example, your Desktop or `C:\Apps\`). The zip already contains that single folder: do not dump loose files into a shared folder and do not run the `.exe` from inside the archive preview.
+          3. Open the folder and double-click `TaskbarFlow.exe`. The engine starts and opens TaskbarFlow Studio.
+          4. For silent launch at sign-in, turn on Windows Startup in Studio settings (`--daemon`).
+
+          Requirements: Windows 10 (64-bit) and Microsoft Edge WebView2 Runtime (only needed for the `--ui` settings window).
+
+          CLI: `TaskbarFlow.exe` (engine + UI), `--daemon` (background only), `--ui` (open UI), `--stop` (stop and restore default taskbar). Settings live in `config.toml` next to `TaskbarFlow.exe`. To uninstall, run `--stop`, turn off Windows Startup, and delete the folder.
+
+          ## Checksums & SmartScreen
+          ```powershell
+          Get-FileHash .\__ZIP__ -Algorithm SHA256
+          ```
+          ```text
+          __SHA256__
+          ```
+          This is a free open-source build without a paid EV certificate, and it includes `TaskbarFlowHook.dll` to prevent taskbar flicker. On first launch, Windows SmartScreen may show a warning: click More info -> Run anyway.
+
+          ---
+
+          ## Русский
+
+          Портативная сборка TaskbarFlow для Windows 10 (x64): центрирование панели задач, стили без чёрных вспышек и Liquid Glass, кликабельное зеркало трея на доп. мониторах и управление экранами.
+
+          ### Установка и запуск
+
+          1. Скачайте `__ZIP__` из раздела Assets ниже.
+          2. Откройте архив и перетащите папку `TaskbarFlow` целиком туда, где она будет лежать (например, на Рабочий стол или в `C:\Apps\`). Папка уже внутри архива: не высыпайте файлы по одному в общую папку и не запускайте `.exe` прямо из окна архиватора.
+          3. Откройте папку и запустите `TaskbarFlow.exe`. Стартует движок и откроется окно настроек TaskbarFlow Studio.
+          4. Для тихого запуска вместе с системой включите Автозапуск Windows в настройках (`--daemon`).
+
+          Требования: Windows 10 (64-bit) и Microsoft Edge WebView2 Runtime (нужен только для окна настроек `--ui`).
+
+          Команды: `TaskbarFlow.exe` (движок + окно), `--daemon` (только фон), `--ui` (открыть окно), `--stop` (остановить и вернуть стандартную панель). Настройки хранятся в `config.toml` рядом с `.exe`. Для удаления выполните `--stop`, отключите автозапуск и удалите папку `TaskbarFlow`.
+
+          ### Проверка хэшей и SmartScreen
+          ```powershell
+          Get-FileHash .\__ZIP__ -Algorithm SHA256
+          ```
+          Сравните вывод с `SHA256SUMS.txt` выше. Сборка бесплатная и без платного EV-сертификата, а для работы без чёрных вспышек внутри лежит открытая библиотека `TaskbarFlowHook.dll`. Если Windows SmartScreen покажет предупреждение, нажмите «Подробнее» -> «Выполнить в любом случае».
+          '@
+          $body = $body.Replace('__ZIP__', $zipName).Replace('__SHA256__', $shaBlock)
+          Set-Content -Path "dist\release-body.md" -Value $body -Encoding utf8
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: TaskbarFlow ${{ github.ref_name }}
+          body_path: dist/release-body.md
           generate_release_notes: true
           files: |
             dist/TaskbarFlow-*.zip

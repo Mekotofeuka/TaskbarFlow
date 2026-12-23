@@ -16,7 +16,7 @@ English | [Русский](README.ru.md)
 
 ![TaskbarFlow Studio dark theme with Liquid Glass live preview](docs/images/studio-dark-en.png)
 
-TaskbarFlow replaces heavy Electron and C# taskbar utilities with a single native Rust engine. It centers taskbar icons on one or multiple monitors, styles the taskbar without black-flash flicker when opening Start or pressing `Win+D`, mirrors the full clickable system tray onto secondary monitors, and exposes resolution, refresh rate, DPI, HDR, and Night Light controls in one settings window.
+TaskbarFlow replaces heavy Electron and C# taskbar utilities with a single native Rust engine. It centers taskbar icons on one or more monitors, styles the taskbar without black-flash flicker when you open Start or press `Win+D`, mirrors the full clickable system tray onto secondary monitors, and lets you change resolution, refresh rate, DPI, HDR, and Night Light from one settings window.
 
 ![Live Liquid Glass taskbar with antialiased pill edge and clickable secondary tray mirror](docs/images/live-liquid-glass-mirror.png)
 
@@ -26,7 +26,7 @@ TaskbarFlow replaces heavy Electron and C# taskbar utilities with a single nativ
 TaskbarFlow centers pinned and running app icons independently on primary and secondary monitors, supports custom horizontal or vertical offsets, and syncs animation cadence to each display's refresh rate (tested at 240 Hz + 75 Hz). You can pick from 40+ easing presets or drag control points in the interactive Catmull-Rom curve editor, with a separate lighter curve when on battery.
 
 **Zero-flicker styling and Liquid Glass**
-Standard Windows 10 taskbar stylers fight `explorer.exe` in a polling loop, which causes a black flash whenever you open Start, Search, Action Center, or press `Win+D`. TaskbarFlow installs a small pinned IAT hook (`TaskbarFlowHook.dll`) on `SetWindowCompositionAttribute` backed by a lock-free double-buffered policy table and a heartbeat failsafe. The result is 0 black flash frames and an automatic fallback to native Windows styling if the daemon stops.
+Standard Windows 10 taskbar stylers fight `explorer.exe` in a polling loop, which causes a black flash whenever you open Start, Search, Action Center, or press `Win+D`. TaskbarFlow installs a small pinned IAT hook (`TaskbarFlowHook.dll`) on `SetWindowCompositionAttribute` backed by a lock-free double-buffered policy table and a heartbeat failsafe. You get zero black flash frames, and native Windows styling comes back automatically if the daemon stops.
 
 Seven taskbar materials are built in: `Liquid Glass` (optical edge refraction, RGB dispersion, separable core blur, 8-bit antialiased pill corners, Eco/Static/15/30/60 FPS modes), `Transparent`, `Blur`, `Acrylic`, `Tint`, `Solid`, and native `Windows`. Bottom-edge and screen-corner click targets `(0, H-1)` and `(W-1, H-1)` stay intact.
 
@@ -38,7 +38,7 @@ Change display topology, resolution, refresh rate, DPI scale, HDR, and native ga
 
 ## Studio UI
 
-TaskbarFlow ships with an embedded WebView2 Studio UI supporting dark and light themes, English and Russian locales, and full keyboard navigation. When the settings window is closed, WebView2 exits completely and only the small background daemon stays running.
+The built-in WebView2 Studio UI has dark and light themes, English and Russian locales, and full keyboard navigation. When you close the settings window, WebView2 exits completely and only the background daemon stays running.
 
 | Light theme | Interactive curve editor |
 | :---: | :---: |
@@ -63,11 +63,13 @@ Measured on Windows 10 (16 logical CPUs, dual 1080p monitors at 240 Hz and 75 Hz
 
 ### Download (portable, recommended)
 
-1. Download `TaskbarFlow-v*-win-x64.zip` from [**GitHub Releases**](https://github.com/Mekotofeuka/TaskbarFlow/releases/latest).
-2. Extract the `TaskbarFlow` folder to a permanent location (for example, `C:\Apps\TaskbarFlow\`) — keep `TaskbarFlow.exe` and `TaskbarFlowHook.dll` together in the same folder, and do not run directly from inside a zip preview.
-3. Double-click `TaskbarFlow.exe` to start the engine and open Studio UI. Enable **Windows Startup** in Settings if you want it to run silently (`--daemon`) at sign-in.
+1. Download `TaskbarFlow-v*-win-x64.zip` from [GitHub Releases](https://github.com/Mekotofeuka/TaskbarFlow/releases/latest).
+2. Open the archive and drag the `TaskbarFlow` folder as a whole to a permanent spot (for example, your Desktop or `C:\Apps\`). The archive already contains that single folder, so keep `TaskbarFlow.exe` and `TaskbarFlowHook.dll` inside it instead of dumping loose files into a shared folder or running from inside the zip preview.
+3. Open the folder and double-click `TaskbarFlow.exe` to start the engine and open Studio UI. Turn on Windows Startup in Settings if you want it to run silently (`--daemon`) at sign-in.
 
-> **SmartScreen & Antivirus note:** TaskbarFlow is free open-source software without a paid EV code-signing certificate, and uses a small open-source hook DLL (`TaskbarFlowHook.dll`) to prevent Windows 10 taskbar style flicker. On first launch, Windows SmartScreen may show a warning (*More info → Run anyway*). Release archives are built automatically from this repository via GitHub Actions and ship with `SHA256SUMS.txt` so you can verify every file—or build from source below.
+To uninstall, run `TaskbarFlow.exe --stop`, turn off Windows Startup if you enabled it, and delete the `TaskbarFlow` folder.
+
+> SmartScreen & Antivirus note: TaskbarFlow is free open-source software without a paid EV code-signing certificate, and uses an open-source hook DLL (`TaskbarFlowHook.dll`) to prevent Windows 10 taskbar style flicker. On first launch, Windows SmartScreen may show a warning (*More info* -> *Run anyway*). Release zips are built automatically from this repo in GitHub Actions and ship with `SHA256SUMS.txt` (`Get-FileHash .\TaskbarFlow-v*-win-x64.zip -Algorithm SHA256`), or you can build from source below.
 
 ### Build from source
 

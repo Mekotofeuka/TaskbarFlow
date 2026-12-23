@@ -1,0 +1,3780 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TaskbarFlow Studio</title>
+<style>
+  :root {
+    --font-sans: 'Segoe UI Variable', 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    --font-mono: 'Cascadia Mono', 'JetBrains Mono', 'Consolas', monospace;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --radius-pill: 999px;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --dur: 190ms;
+  }
+
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #090b10;
+    --titlebar: #0d1017;
+    --surface: #11151e;
+    --surface-2: #171d29;
+    --surface-hover: #1f2737;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --ink: #f3f6fc;
+    --ink-2: #9ba7be;
+    --ink-3: #6c7890;
+    --accent: #f59e0b;
+    --accent-hover: #fbbf24;
+    --accent-soft: rgba(245, 158, 11, 0.14);
+    --accent-ink: #090b10;
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.14);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.14);
+    --shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+    --ring: rgba(251, 191, 36, 0.42);
+    --ring-border: rgba(251, 191, 36, 0.72);
+  }
+
+  [data-theme="light"] {
+    color-scheme: light;
+    --bg: #f4f6fa;
+    --titlebar: #ebeff6;
+    --surface: #ffffff;
+    --surface-2: #eef2f8;
+    --surface-hover: #e3e9f3;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.18);
+    --ink: #0f172a;
+    --ink-2: #475569;
+    --ink-3: #64748b;
+    --accent: #ea580c;
+    --accent-hover: #fb923c;
+    --accent-soft: rgba(234, 88, 12, 0.11);
+    --accent-ink: #ffffff;
+    --ok: #059669;
+    --ok-soft: rgba(5, 150, 105, 0.12);
+    --danger: #dc2626;
+    --danger-soft: rgba(220, 38, 38, 0.11);
+    --shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+    --ring: rgba(234, 88, 12, 0.32);
+    --ring-border: rgba(234, 88, 12, 0.72);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  .theme-animating, .theme-animating * {
+    transition: background-color 240ms var(--ease), color 200ms var(--ease), border-color 240ms var(--ease), box-shadow 240ms var(--ease) !important;
+  }
+
+  :focus { outline: none; }
+  :focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px var(--ring);
+    border-color: var(--ring-border) !important;
+    transition: box-shadow 180ms var(--ease), border-color 180ms var(--ease);
+  }
+
+  /* Outer window shell with custom frameless titlebar */
+  .shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    overflow: hidden;
+  }
+
+  .titlebar {
+    height: 40px;
+    flex-shrink: 0;
+    background: var(--titlebar);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-left: 12px;
+    gap: 10px;
+  }
+  .tb-drag {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    cursor: default;
+  }
+  .tb-logo {
+    width: 22px;
+    height: 22px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .tb-title { font-size: 12.5px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+  .tb-badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 6px;
+    overflow: hidden;
+  }
+  .tb-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-pill);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    transition: opacity 220ms var(--ease), transform 220ms var(--ease), background 200ms var(--ease);
+  }
+  .tb-chip.ok { border-color: rgba(52, 211, 153, 0.28); color: var(--ink); }
+  .tb-chip.paused { border-color: rgba(245, 158, 11, 0.35); color: var(--accent); }
+
+  .tb-controls {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    flex-shrink: 0;
+  }
+  .lang-switch {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px;
+    margin-right: 8px;
+    gap: 2px;
+  }
+  .lang-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    font: 600 11px var(--font-sans);
+    padding: 3px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+  }
+  .lang-btn:hover { color: var(--ink); }
+  .lang-btn.active { background: var(--accent); color: var(--accent-ink); }
+
+  .win-btn {
+    width: 44px;
+    height: 100%;
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 140ms var(--ease), color 140ms var(--ease);
+  }
+  .win-btn:hover { background: var(--surface-hover); color: var(--ink); }
+  .win-btn.close:hover { background: #e11d48; color: #ffffff; }
+  .win-btn svg { width: 12px; height: 12px; }
+
+  .app {
+    display: grid;
+    grid-template-columns: 230px 1fr;
+    flex: 1;
+    min-height: 0;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 14px 12px;
+    gap: 12px;
+    min-height: 0;
+  }
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1;
+  }
+  .nav-btn {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 40px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-2);
+    font: 500 13.5px var(--font-sans);
+    cursor: pointer;
+    text-align: left;
+    transition: background var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease), transform 120ms var(--ease);
+  }
+  .nav-btn::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 9px;
+    bottom: 9px;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--accent);
+    transform: scaleY(0);
+    opacity: 0;
+    transition: transform 220ms var(--ease), opacity 180ms var(--ease);
+  }
+  .nav-btn:hover { background: var(--surface-2); color: var(--ink); }
+  .nav-btn:active { transform: scale(0.985); }
+  .nav-btn[aria-selected="true"] {
+    background: var(--accent-soft);
+    color: var(--ink);
+    border-color: rgba(245, 158, 11, 0.24);
+  }
+  .nav-btn[aria-selected="true"]::before { transform: scaleY(1); opacity: 1; }
+  .nav-btn[aria-selected="true"] svg { color: var(--accent); }
+  .nav-btn svg { width: 17px; height: 17px; flex-shrink: 0; transition: color var(--dur) var(--ease); }
+
+  .sidebar-footer {
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    display: inline-block;
+    flex-shrink: 0;
+    transition: background 220ms var(--ease);
+  }
+  .status-dot.paused { background: var(--accent); }
+  .status-dot.off { background: var(--danger); }
+
+  .daemon-card {
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .daemon-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .daemon-sub { font-size: 11px; color: var(--ink-3); }
+
+  .theme-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 3px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .theme-opt {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-2);
+    font: 500 12px var(--font-sans);
+    cursor: pointer;
+    transition: background var(--dur) var(--ease), color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+  }
+  .theme-opt:hover { color: var(--ink); }
+  .theme-opt.active {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.16);
+  }
+  .theme-opt svg { width: 13px; height: 13px; }
+
+  /* Main area */
+  .main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  /* Live Preview Stage */
+  .stage-wrap {
+    padding: 14px 22px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+    flex-shrink: 0;
+  }
+  .stage-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .stage-title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .stage-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  .bg-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .bg-pill {
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    font: 500 11.5px var(--font-sans);
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 160ms var(--ease), color 160ms var(--ease);
+    white-space: nowrap;
+  }
+  .bg-pill:hover { color: var(--ink); background: var(--surface-2); }
+  .bg-pill.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  .stage-actions { display: flex; align-items: center; gap: 8px; }
+  .mini-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink-2);
+    font: 500 12px var(--font-sans);
+    cursor: pointer;
+    transition: background var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+  }
+  .mini-toggle:hover { color: var(--ink); background: var(--surface-2); }
+  .mini-toggle.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .mini-toggle svg { width: 13px; height: 13px; }
+
+  .stage {
+    position: relative;
+    height: 108px;
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    background: #0d1526;
+  }
+  .stage-bg {
+    position: absolute;
+    inset: -16px -80px;
+    background-size: cover;
+    background-position: center;
+    transition: opacity 280ms var(--ease);
+    will-change: transform;
+  }
+  .stage-bg.preset-slate {
+    background:
+      radial-gradient(ellipse at 30% 35%, rgba(56, 189, 248, 0.30), transparent 55%),
+      radial-gradient(ellipse at 72% 65%, rgba(99, 102, 241, 0.28), transparent 55%),
+      linear-gradient(135deg, #0b1120 0%, #142038 50%, #0f172a 100%);
+  }
+  .stage-bg.preset-ocean {
+    background:
+      radial-gradient(circle at 25% 40%, rgba(14, 165, 233, 0.45), transparent 52%),
+      radial-gradient(circle at 75% 50%, rgba(45, 212, 191, 0.36), transparent 52%),
+      linear-gradient(125deg, #061826 0%, #0d3b52 55%, #072235 100%);
+  }
+  .stage-bg.preset-sunset {
+    background:
+      radial-gradient(circle at 30% 40%, rgba(251, 146, 60, 0.42), transparent 52%),
+      radial-gradient(circle at 72% 45%, rgba(236, 72, 153, 0.35), transparent 52%),
+      linear-gradient(135deg, #1b1026 0%, #3b1d36 52%, #1d1532 100%);
+  }
+  .stage-bg.preset-light {
+    background:
+      radial-gradient(circle at 25% 35%, rgba(147, 197, 253, 0.55), transparent 55%),
+      radial-gradient(circle at 78% 55%, rgba(196, 181, 253, 0.48), transparent 55%),
+      linear-gradient(135deg, #dbeafe 0%, #ede9fe 52%, #e0f2fe 100%);
+  }
+  .stage-bg.preset-wallpaper {
+    background-size: cover;
+    background-position: center bottom;
+    background-repeat: no-repeat;
+    inset: 0;
+  }
+  .stage-grid {
+    position: absolute;
+    inset: -16px -80px;
+    background-image:
+      repeating-linear-gradient(115deg, rgba(255,255,255,0.08) 0 1.5px, transparent 1.5px 28px),
+      repeating-linear-gradient(25deg, rgba(255,255,255,0.05) 0 1px, transparent 1px 34px);
+    pointer-events: none;
+    will-change: transform;
+  }
+  .stage.moving .stage-bg,
+  .stage.moving .stage-grid {
+    animation: stagePan 7s ease-in-out infinite alternate;
+  }
+  .stage.moving .stage-bg.preset-wallpaper {
+    inset: -12px -60px;
+    background-size: cover;
+  }
+  @keyframes stagePan {
+    0% { transform: translateX(-36px) scale(1.04); }
+    100% { transform: translateX(36px) scale(1.04); }
+  }
+
+  .stage-glass-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .mock-taskbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    padding: 0 10px;
+    z-index: 3;
+    transition: border-radius 220ms var(--ease), opacity 220ms var(--ease), background 220ms var(--ease);
+  }
+  .mock-taskbar.style-default { background: rgba(16, 20, 28, 0.92); border-top: 1px solid rgba(255,255,255,0.08); }
+  .mock-taskbar.style-transparent { background: transparent; }
+  .mock-taskbar.style-blur { background: var(--tb-tint, rgba(16,20,28,0.45)); backdrop-filter: blur(12px); }
+  .mock-taskbar.style-acrylic { background: var(--tb-tint, rgba(16,20,28,0.58)); backdrop-filter: blur(22px) saturate(1.4); }
+  .mock-taskbar.style-transparent_gradient { background: var(--tb-tint, rgba(16,20,28,0.38)); }
+  .mock-taskbar.style-opaque { background: var(--tb-tint-opaque, #11151e); }
+  .mock-taskbar.style-liquid_glass {
+    background: transparent !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    box-shadow: none !important;
+  }
+
+  .mock-taskbar.segmented {
+    background: transparent !important;
+    backdrop-filter: none !important;
+    box-shadow: none !important;
+    border-top: none !important;
+    padding: 4px 10px;
+  }
+  .mock-pill {
+    display: flex;
+    align-items: center;
+    height: 36px;
+    padding: 0 8px;
+    gap: 6px;
+    transition: transform 320ms var(--ease), background 220ms var(--ease), border-radius 200ms var(--ease);
+  }
+  .mock-taskbar.segmented .mock-pill {
+    border-radius: var(--seg-radius, 12px);
+    background: var(--pill-bg, rgba(18, 22, 32, 0.72));
+    backdrop-filter: var(--pill-backdrop, blur(14px));
+    box-shadow: var(--pill-shadow, inset 0 1px 0 rgba(255,255,255,0.22));
+  }
+  .mock-taskbar.style-liquid_glass.segmented .mock-pill {
+    background: transparent !important;
+    backdrop-filter: none !important;
+    box-shadow: none !important;
+  }
+  .mock-start { flex-shrink: 0; }
+  .mock-icons-track {
+    position: relative;
+    flex: 1;
+    height: 36px;
+    display: flex;
+    align-items: center;
+  }
+  .mock-icons {
+    position: absolute;
+    left: 0;
+    top: 0;
+    height: 36px;
+  }
+  .mock-tray {
+    flex-shrink: 0;
+    margin-left: auto;
+    color: #f3f6fc;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    gap: 8px;
+    overflow: hidden;
+  }
+  .mock-tray-img {
+    height: 30px;
+    width: auto;
+    max-width: 240px;
+    object-fit: contain;
+    display: block;
+    background: transparent;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+  }
+  .mock-app-dot {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    color: #fff;
+    flex-shrink: 0;
+  }
+  .mock-hidden { opacity: 0; pointer-events: none; width: 0 !important; padding: 0 !important; overflow: hidden; }
+
+  /* Scrollable content */
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    padding: 18px 22px 28px;
+  }
+  .content::-webkit-scrollbar { width: 8px; }
+  .content::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+
+  .panel { display: none; flex-direction: column; gap: 14px; max-width: 860px; }
+  .panel.active {
+    display: flex;
+    animation: panelIn 210ms var(--ease);
+  }
+  @keyframes panelIn {
+    from { opacity: 0; transform: translateY(7px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Smooth collapsible card wrapper (for Liquid Glass options) */
+  .collapsible {
+    display: grid;
+    grid-template-rows: 1fr;
+    opacity: 1;
+    transition: grid-template-rows 260ms var(--ease), opacity 220ms var(--ease), margin 260ms var(--ease);
+  }
+  .collapsible.collapsed {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    margin-top: -14px;
+    pointer-events: none;
+  }
+  .collapsible > div { overflow: hidden; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .card-title { font-size: 14.5px; font-weight: 600; }
+  .card-desc { font-size: 12.5px; color: var(--ink-2); }
+
+  /* Style grid */
+  .style-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 10px;
+  }
+  .style-tile {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--ink);
+    cursor: pointer;
+    text-align: left;
+    transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease), transform 130ms var(--ease), box-shadow var(--dur) var(--ease);
+  }
+  .style-tile:hover { border-color: var(--border-strong); background: var(--surface-hover); transform: translateY(-1px); }
+  .style-tile:active { transform: scale(0.985); }
+  .style-tile.selected {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+  .style-swatch {
+    height: 32px;
+    border-radius: 6px;
+    position: relative;
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+  }
+  .style-name { font-size: 13px; font-weight: 600; }
+  .style-sub { font-size: 11.5px; color: var(--ink-2); line-height: 1.3; }
+
+  /* Controls */
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    min-height: 36px;
+  }
+  .row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .row-label { font-size: 13.5px; font-weight: 500; }
+  .row-hint { font-size: 12px; color: var(--ink-2); }
+
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+
+  .slider-block { display: flex; flex-direction: column; gap: 6px; }
+  .slider-top { display: flex; justify-content: space-between; font-size: 13px; }
+  .slider-val { font-family: var(--font-mono); font-size: 12px; color: var(--accent); font-variant-numeric: tabular-nums; }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+    height: 6px;
+    transition: filter 150ms var(--ease);
+  }
+  input[type="range"]:hover { filter: brightness(1.12); }
+
+  /* Switch */
+  .switch {
+    position: relative;
+    width: 42px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+  .switch-track {
+    position: absolute;
+    inset: 0;
+    border-radius: var(--radius-pill);
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    cursor: pointer;
+    transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+  }
+  .switch-track::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--ink-2);
+    transition: transform var(--dur) var(--ease), background var(--dur) var(--ease);
+  }
+  .switch input:checked + .switch-track { background: var(--accent); border-color: var(--accent); }
+  .switch input:checked + .switch-track::after { transform: translateX(18px); background: var(--accent-ink); }
+  .switch input:focus-visible + .switch-track { box-shadow: 0 0 0 3px var(--ring); }
+
+  /* Buttons & text inputs */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 34px;
+    padding: 0 13px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--ink);
+    font: 500 13px var(--font-sans);
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), color var(--dur) var(--ease), transform 110ms var(--ease), opacity 180ms var(--ease);
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-hover); }
+  .btn:active:not(:disabled) { transform: scale(0.975); }
+  .btn:disabled { opacity: 0.65; cursor: progress; }
+  .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+  .btn-primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn-danger { background: var(--danger-soft); color: var(--danger); border-color: rgba(248, 113, 113, 0.35); }
+  .btn-danger:hover:not(:disabled) { background: var(--danger); color: #fff; }
+  .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
+
+  .spin { animation: spin 750ms linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  input[type="text"] {
+    height: 34px;
+    padding: 0 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--ink);
+    font: 500 13px var(--font-sans);
+    transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+  }
+  input[type="color"] {
+    width: 42px;
+    height: 34px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    padding: 2px;
+    cursor: pointer;
+  }
+
+  /* Custom animated rounded dropdown (.cselect) */
+  .cselect {
+    position: relative;
+    width: 100%;
+  }
+  .cselect-trigger {
+    width: 100%;
+    min-height: 38px;
+    padding: 6px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--ink);
+    font: 500 13px var(--font-sans);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+  }
+  .cselect-trigger:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+  .cselect.open .cselect-trigger { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+  .cselect-label { display: flex; flex-direction: column; min-width: 0; }
+  .cselect-name { font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cselect-desc { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cselect-chevron { width: 15px; height: 15px; color: var(--ink-2); flex-shrink: 0; transition: transform 200ms var(--ease); }
+  .cselect.open .cselect-chevron { transform: rotate(180deg); color: var(--accent); }
+
+  .cselect-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(100% + 6px);
+    max-height: 270px;
+    overflow-y: auto;
+    padding: 6px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow);
+    z-index: 80;
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+    pointer-events: none;
+    transition: opacity 160ms var(--ease), transform 180ms var(--ease);
+  }
+  .cselect.drop-up .cselect-menu { top: auto; bottom: calc(100% + 6px); transform: translateY(6px) scale(0.98); }
+  .cselect.open .cselect-menu { opacity: 1; transform: translateY(0) scale(1); pointer-events: auto; }
+  .cselect-menu::-webkit-scrollbar { width: 7px; }
+  .cselect-menu::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+
+  .cselect-opt {
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    padding: 7px 10px;
+    border-radius: 7px;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    transition: background 120ms var(--ease);
+  }
+  .cselect-opt:hover, .cselect-opt.hi { background: var(--surface-hover); }
+  .cselect-opt.active { background: var(--accent-soft); }
+  .cselect-opt-title { font-size: 12.5px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .cselect-opt.active .cselect-opt-title { color: var(--accent); }
+  .cselect-opt-sub { font-size: 11.5px; color: var(--ink-2); }
+
+  /* FPS & inline pill groups */
+  .fps-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .fps-pill {
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--ink-2);
+    font: 500 12px var(--font-sans);
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 150ms var(--ease), color 150ms var(--ease), border-color 150ms var(--ease);
+  }
+  .fps-pill:hover { color: var(--ink); background: var(--surface-hover); }
+  .fps-pill.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* Easing curve interactive graph */
+  .curve-box {
+    display: grid;
+    grid-template-columns: 244px 1fr;
+    gap: 16px;
+    align-items: start;
+  }
+  .curve-wrap { display: flex; flex-direction: column; gap: 8px; }
+  .curve-svg {
+    width: 244px;
+    height: 152px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    cursor: crosshair;
+    touch-action: none;
+  }
+  .curve-pt {
+    cursor: grab;
+    transition: r 120ms var(--ease);
+  }
+  .curve-pt:hover, .curve-pt.dragging { cursor: grabbing; }
+  .curve-pt:focus-visible { outline: none; stroke: #fff; stroke-width: 2.5px; }
+  .curve-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .curve-hint { font-size: 11px; color: var(--ink-3); line-height: 1.3; }
+
+  /* Monitors & Displays Hub */
+  .topo-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .topo-btn {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 11px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--ink);
+    font: 500 12px var(--font-sans);
+    cursor: pointer;
+    transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), transform 120ms var(--ease), box-shadow var(--dur) var(--ease);
+  }
+  .topo-btn:hover { background: var(--surface-hover); border-color: var(--border-strong); transform: translateY(-1px); }
+  .topo-btn:active { transform: scale(0.98); }
+  .topo-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+  .topo-badge {
+    position: absolute;
+    top: 5px;
+    right: 6px;
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--accent);
+    color: var(--accent-ink);
+    opacity: 0;
+    transform: scale(0.9);
+    transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+    pointer-events: none;
+  }
+  .topo-btn.active .topo-badge { opacity: 1; transform: scale(1); }
+  .topo-btn svg { width: 20px; height: 20px; color: var(--accent); }
+
+  .mon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
+  .mon-card {
+    padding: 14px 15px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  .mon-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .mon-name { font-size: 14px; font-weight: 600; }
+  .mon-sub { font-size: 11.5px; color: var(--ink-2); }
+  .mon-tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .mon-tag.muted { background: var(--surface); color: var(--ink-2); border: 1px solid var(--border); }
+  .mon-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; font-size: 11.5px; color: var(--ink-2); }
+  .mon-stat strong { display: block; color: var(--ink); font-family: var(--font-mono); font-size: 12.5px; margin-top: 1px; }
+  .mon-field { display: flex; flex-direction: column; gap: 5px; }
+  .mon-field-lbl { font-size: 11.5px; color: var(--ink-2); font-weight: 500; }
+  .mon-hz-row, .mon-scale-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .hz-pill {
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink-2);
+    font: 600 11.5px var(--font-mono);
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 150ms var(--ease), color 150ms var(--ease), border-color 150ms var(--ease);
+  }
+  .hz-pill:hover { color: var(--ink); background: var(--surface-hover); }
+  .hz-pill.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .mon-hdr-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .mon-hdr-meta { color: var(--ink-2); font-family: var(--font-mono); font-size: 11.5px; }
+  .mon-gpu {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--ink-2);
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .cselect.compact .cselect-trigger { min-height: 32px; padding: 4px 10px; font-size: 12.5px; }
+  .cselect.compact .cselect-name { font-size: 12.5px; font-family: var(--font-mono); }
+
+  /* Confirmation modal for temporary display changes */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 15, 0.62);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 200;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms var(--ease);
+  }
+  .modal-backdrop.open { opacity: 1; pointer-events: auto; }
+  .modal-card {
+    width: 100%;
+    max-width: 420px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    padding: 20px 22px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    transform: translateY(8px) scale(0.97);
+    transition: transform 200ms var(--ease);
+  }
+  .modal-backdrop.open .modal-card { transform: translateY(0) scale(1); }
+  .modal-title { font-size: 16px; font-weight: 600; }
+  .modal-desc { font-size: 13px; color: var(--ink-2); line-height: 1.45; }
+  .modal-summary {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+  .modal-bar {
+    height: 4px;
+    border-radius: 99px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+  .modal-bar-fill {
+    height: 100%;
+    width: 100%;
+    background: var(--accent);
+    transition: width 250ms linear;
+  }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: var(--radius-pill);
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    font: 500 12px var(--font-mono);
+  }
+  .chip button {
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+  }
+  .chip button:hover { color: var(--danger); }
+  .chip-add {
+    border: 1px dashed var(--border-strong);
+    background: transparent;
+    color: var(--ink-2);
+    padding: 3px 9px;
+    border-radius: var(--radius-pill);
+    font: 500 11.5px var(--font-mono);
+    cursor: pointer;
+    transition: border-color 150ms var(--ease), color 150ms var(--ease), background 150ms var(--ease);
+  }
+  .chip-add:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+  .alert {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    font-size: 13px;
+  }
+
+  .toast {
+    position: fixed;
+    right: 22px;
+    bottom: 20px;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px 9px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow);
+    font-size: 13px;
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: opacity 180ms var(--ease), transform 180ms var(--ease), border-color 150ms var(--ease);
+    z-index: 160;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); pointer-events: auto; cursor: pointer; }
+  .toast:hover { border-color: var(--accent); }
+  .toast-close {
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    font-size: 16px;
+    line-height: 1;
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .toast-close:hover { background: var(--surface-hover); color: var(--ink); }
+
+  .divider { height: 1px; background: var(--border); }
+  .nav-short { display: none; }
+
+  @media (max-width: 760px) {
+    .tb-badges { display: none; }
+    .app { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+    .sidebar {
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      padding: 8px 12px;
+      gap: 8px;
+    }
+    .sidebar-footer {
+      border-top: none;
+      padding-top: 0;
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      justify-content: space-between;
+    }
+    .daemon-card { flex-direction: row; align-items: center; padding: 5px 10px; gap: 10px; }
+    .daemon-sub { display: none; }
+    .nav {
+      flex: 1 0 100%;
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 4px;
+    }
+    .nav-btn { justify-content: center; min-height: 34px; padding: 5px 4px; gap: 5px; font-size: 12px; white-space: nowrap; }
+    .nav-btn::before { left: 12px; right: 12px; top: auto; bottom: 0; width: auto; height: 2.5px; border-radius: 3px 3px 0 0; }
+    .nav-full { display: none; }
+    .nav-short { display: inline; }
+    .stage-wrap { padding: 10px 14px 10px; }
+    .stage { height: 92px; }
+    .grid-2, .curve-box, .mon-grid { grid-template-columns: 1fr; }
+    .topo-grid { grid-template-columns: repeat(2, 1fr); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 1ms !important; animation-duration: 1ms !important; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Custom Frameless Titlebar -->
+  <div class="titlebar" id="titlebar">
+    <div class="tb-drag" id="tbDrag">
+      <div class="tb-logo" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+          <rect x="1.5" y="6" width="21" height="12" rx="4" fill="#182234" stroke="#94a3b8" stroke-opacity="0.7" stroke-width="1.4"/>
+          <rect x="4.5" y="9.5" width="3.8" height="5" rx="1.2" fill="#38bdf8"/>
+          <rect x="10.1" y="9.5" width="3.8" height="5" rx="1.2" fill="#f59e0b"/>
+          <rect x="15.7" y="9.5" width="3.8" height="5" rx="1.2" fill="#34d399"/>
+        </svg>
+      </div>
+      <span class="tb-title">TaskbarFlow Studio</span>
+      <div class="tb-badges" id="tbBadges">
+        <span class="tb-chip ok" id="chipState"><span class="status-dot" id="dotTop"></span><span id="txtTopState">—</span></span>
+        <span class="tb-chip" id="chipMonitors">—</span>
+        <span class="tb-chip" id="chipRam">—</span>
+        <span class="tb-chip" id="chipHook" style="display:none">—</span>
+      </div>
+    </div>
+    <div class="tb-controls">
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button class="lang-btn active" id="btnLangRu" type="button">RU</button>
+        <button class="lang-btn" id="btnLangEn" type="button">EN</button>
+      </div>
+      <button class="win-btn" id="btnWinMin" type="button" aria-label="Minimize">
+        <svg viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.3"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+      </button>
+      <button class="win-btn" id="btnWinMax" type="button" aria-label="Maximize">
+        <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
+      </button>
+      <button class="win-btn close" id="btnWinClose" type="button" aria-label="Close">
+        <svg viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="app">
+    <aside class="sidebar">
+      <nav class="nav" role="tablist" id="tabList" aria-orientation="vertical">
+        <button class="nav-btn" role="tab" aria-selected="true" data-tab="style" tabindex="0">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M19 3v4M21 5h-4"/></svg>
+          <span class="nav-full" data-i18n="nav_style"></span><span class="nav-short" data-i18n="nav_style_s"></span>
+        </button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="position" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M5 8l-3 4 3 4M19 8l3 4-3 4"/></svg>
+          <span class="nav-full" data-i18n="nav_position"></span><span class="nav-short" data-i18n="nav_position_s"></span>
+        </button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="animation" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 19c4 0 5-14 9-14s5 14 9 14"/></svg>
+          <span class="nav-full" data-i18n="nav_anim"></span><span class="nav-short" data-i18n="nav_anim_s"></span>
+        </button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="monitors" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+          <span class="nav-full" data-i18n="nav_monitors"></span><span class="nav-short" data-i18n="nav_monitors_s"></span>
+        </button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-tab="system" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg>
+          <span class="nav-full" data-i18n="nav_system"></span><span class="nav-short" data-i18n="nav_system_s"></span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="daemon-card">
+          <div class="daemon-row">
+            <span style="display:inline-flex;align-items:center;gap:6px"><span id="dotStatus" class="status-dot"></span><span id="txtStatus">—</span></span>
+            <span id="txtRam" style="font-family:var(--font-mono)">—</span>
+          </div>
+          <div class="daemon-sub" id="txtDaemonSub">—</div>
+        </div>
+        <div class="theme-row" role="group">
+          <button class="theme-opt active" id="btnThemeDark" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+            <span data-i18n="theme_dark"></span>
+          </button>
+          <button class="theme-opt" id="btnThemeLight" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <span data-i18n="theme_light"></span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="stage-wrap">
+        <div class="stage-header">
+          <div class="stage-title-group">
+            <span class="stage-title" data-i18n="preview_title"></span>
+            <div class="bg-pills" id="bgPills" role="group">
+              <button class="bg-pill active" data-bg="slate" type="button" data-i18n="bg_slate"></button>
+              <button class="bg-pill" data-bg="ocean" type="button" data-i18n="bg_ocean"></button>
+              <button class="bg-pill" data-bg="sunset" type="button" data-i18n="bg_sunset"></button>
+              <button class="bg-pill" data-bg="light" type="button" data-i18n="bg_light"></button>
+              <button class="bg-pill" data-bg="wallpaper" type="button" id="btnBgWallpaper" data-i18n="bg_wallpaper"></button>
+            </div>
+          </div>
+          <div class="stage-actions">
+            <button class="mini-toggle" id="btnMoveBg" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
+              <span data-i18n="bg_motion"></span>
+            </button>
+            <button class="btn" id="btnTestAnim" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <span data-i18n="btn_test_anim"></span>
+            </button>
+            <button class="btn" id="btnPauseTop" type="button"></button>
+          </div>
+        </div>
+        <div class="stage" id="previewStage">
+          <div class="stage-bg preset-slate" id="stageBg"></div>
+          <div class="stage-grid" id="stageGrid"></div>
+          <canvas class="stage-glass-canvas" id="stageGlassCanvas"></canvas>
+          <div class="mock-taskbar style-transparent" id="mockTaskbar">
+            <div class="mock-pill mock-start" id="mockStart">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="#f3f6fc"><rect x="1" y="1" width="6.2" height="6.2" rx="1"/><rect x="8.8" y="1" width="6.2" height="6.2" rx="1"/><rect x="1" y="8.8" width="6.2" height="6.2" rx="1"/><rect x="8.8" y="8.8" width="6.2" height="6.2" rx="1"/></svg>
+            </div>
+            <div class="mock-icons-track" id="mockTrack">
+              <div class="mock-pill mock-icons" id="mockIcons"></div>
+            </div>
+            <div class="mock-pill mock-tray" id="mockTray">
+              <img class="mock-tray-img" id="mockTrayImg" alt="" style="display:none" />
+              <span id="mockTrayFallback" style="display:inline-flex;align-items:center;gap:7px">
+                <span id="mockLangLabel">RU</span>
+                <span id="mockClock">12:00</span>
+              </span>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div class="content">
+        <div id="legacyAlert" class="alert" style="display:none; margin-bottom:14px">
+          <span data-i18n="legacy_alert"></span>
+          <button class="btn btn-primary" id="btnKillLegacy" type="button" data-i18n="legacy_stop"></button>
+        </div>
+
+        <!-- TAB 1: STYLE -->
+        <section class="panel active" id="tab-style" role="tabpanel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title" data-i18n="style_card_title"></div>
+                <div class="card-desc" data-i18n="style_card_desc"></div>
+              </div>
+            </div>
+            <div class="style-grid" id="styleGrid"></div>
+          </div>
+
+          <div class="collapsible collapsed" id="liquidGlassWrap">
+            <div>
+              <div class="card" id="liquidGlassCard">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title" data-i18n="glass_card_title"></div>
+                    <div class="card-desc" data-i18n="glass_card_desc"></div>
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="slider-block">
+                    <div class="slider-top"><span data-i18n="glass_refr"></span><span class="slider-val" id="vGlassRefr">24 px</span></div>
+                    <input type="range" id="glassRefr" min="0" max="40" value="24" />
+                  </div>
+                  <div class="slider-block">
+                    <div class="slider-top"><span data-i18n="glass_disp"></span><span class="slider-val" id="vGlassDisp">6</span></div>
+                    <input type="range" id="glassDisp" min="0" max="15" value="6" />
+                  </div>
+                  <div class="slider-block">
+                    <div class="slider-top"><span data-i18n="glass_blur"></span><span class="slider-val" id="vGlassBlur">2 px</span></div>
+                    <input type="range" id="glassBlur" min="0" max="12" value="2" />
+                  </div>
+                  <div class="slider-block">
+                    <div class="slider-top"><span data-i18n="glass_spec"></span><span class="slider-val" id="vGlassSpec">75 %</span></div>
+                    <input type="range" id="glassSpec" min="0" max="100" value="75" />
+                  </div>
+                </div>
+                <div class="divider"></div>
+                <div class="row" style="flex-wrap:wrap">
+                  <div class="row-info">
+                    <span class="row-label" data-i18n="glass_fps_label"></span>
+                    <span class="row-hint" data-i18n="glass_fps_hint"></span>
+                  </div>
+                  <div class="fps-pills" id="glassFpsPills" role="group">
+                    <button class="fps-pill active" data-fps="0" type="button" data-i18n="glass_fps_eco"></button>
+                    <button class="fps-pill" data-fps="1" type="button" data-i18n="glass_fps_static"></button>
+                    <button class="fps-pill" data-fps="15" type="button">15 FPS</button>
+                    <button class="fps-pill" data-fps="30" type="button">30 FPS</button>
+                    <button class="fps-pill" data-fps="60" type="button">60 FPS</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title" data-i18n="tint_card_title"></div>
+                <div class="card-desc" data-i18n="tint_card_desc"></div>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="tint_color"></span>
+                <span class="row-hint" data-i18n="tint_color_hint"></span>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px">
+                <input type="color" id="styleHex" value="#101826" />
+                <div style="width:140px" class="slider-block">
+                  <div class="slider-top"><span data-i18n="tint_density"></span><span class="slider-val" id="vTintAlpha">0 %</span></div>
+                  <input type="range" id="tintAlpha" min="0" max="100" value="0" />
+                </div>
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="grid-2">
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="rounding"></span><span class="slider-val" id="vRounding">0 px</span></div>
+                <input type="range" id="taskbarRounding" min="0" max="24" value="0" />
+              </div>
+              <div class="row" style="align-self:end">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="segments"></span>
+                  <span class="row-hint" data-i18n="segments_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="taskbarSegments" /><span class="switch-track"></span></label>
+              </div>
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="opacity_prim"></span><span class="slider-val" id="vPrimOp">100 %</span></div>
+                <input type="range" id="primaryOpacity" min="10" max="100" value="100" />
+              </div>
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="opacity_sec"></span><span class="slider-val" id="vSecOp">100 %</span></div>
+                <input type="range" id="secondaryOpacity" min="10" max="100" value="100" />
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="max_style_label"></span>
+                <span class="row-hint" data-i18n="max_style_hint"></span>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px">
+                <div style="width:210px" id="maxStyleSelectMount"></div>
+                <label class="switch"><input type="checkbox" id="defaultOnMax" /><span class="switch-track"></span></label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: POSITION & ELEMENTS -->
+        <section class="panel" id="tab-position" role="tabpanel">
+          <div class="card">
+            <div class="card-title" data-i18n="pos_card_title"></div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="dont_center"></span>
+                <span class="row-hint" data-i18n="dont_center_hint"></span>
+              </div>
+              <label class="switch"><input type="checkbox" id="dontCenter" /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="center_between"></span>
+                <span class="row-hint" data-i18n="center_between_hint"></span>
+              </div>
+              <label class="switch"><input type="checkbox" id="centerInBetween" /><span class="switch-track"></span></label>
+            </div>
+            <div class="grid-2">
+              <div class="row">
+                <span class="row-label" data-i18n="center_prim_only"></span>
+                <label class="switch"><input type="checkbox" id="centerPrimaryOnly" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <span class="row-label" data-i18n="center_sec_only"></span>
+                <label class="switch"><input type="checkbox" id="centerSecondaryOnly" /><span class="switch-track"></span></label>
+              </div>
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="offset_prim"></span><span class="slider-val" id="vPrimOff">0 px</span></div>
+                <input type="range" id="primaryOffset" min="-400" max="400" value="0" />
+              </div>
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="offset_sec"></span><span class="slider-val" id="vSecOff">0 px</span></div>
+                <input type="range" id="secondaryOffset" min="-400" max="400" value="0" />
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="revert_tray"></span>
+                <span class="row-hint" data-i18n="revert_tray_hint"></span>
+              </div>
+              <label class="switch"><input type="checkbox" id="revertBeyondTray" /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="fix_toolbars"></span>
+                <span class="row-hint" data-i18n="fix_toolbars_hint"></span>
+              </div>
+              <label class="switch"><input type="checkbox" id="fixToolbars" /><span class="switch-track"></span></label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title" data-i18n="hide_card_title"></div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="mirror_tray_label"></span>
+                <span class="row-hint" data-i18n="mirror_tray_hint"></span>
+              </div>
+              <label class="switch"><input type="checkbox" id="mirrorTraySecondary" /><span class="switch-track"></span></label>
+            </div>
+            <div class="divider"></div>
+            <div class="grid-2">
+              <div class="row"><span class="row-label" data-i18n="hide_prim_start"></span><label class="switch"><input type="checkbox" id="hidePrimStart" /><span class="switch-track"></span></label></div>
+              <div class="row"><span class="row-label" data-i18n="hide_sec_start"></span><label class="switch"><input type="checkbox" id="hideSecStart" /><span class="switch-track"></span></label></div>
+              <div class="row"><span class="row-label" data-i18n="hide_prim_tray"></span><label class="switch"><input type="checkbox" id="hidePrimTray" /><span class="switch-track"></span></label></div>
+              <div class="row"><span class="row-label" data-i18n="hide_sec_tray"></span><label class="switch"><input type="checkbox" id="hideSecTray" /><span class="switch-track"></span></label></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: ANIMATION -->
+        <section class="panel" id="tab-animation" role="tabpanel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title" data-i18n="anim_card_title"></div>
+                <div class="card-desc" id="animRefreshDesc"></div>
+              </div>
+            </div>
+            <div class="curve-box">
+              <div class="curve-wrap">
+                <svg class="curve-svg" id="curveSvg" viewBox="0 0 244 152"></svg>
+                <div class="curve-actions">
+                  <button class="btn btn-sm" id="btnUseCustomCurve" type="button" data-i18n="curve_btn_custom"></button>
+                  <button class="btn btn-sm" id="btnResetCurve" type="button" data-i18n="curve_btn_reset"></button>
+                </div>
+                <div class="curve-hint" data-i18n="curve_edit_hint"></div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:12px">
+                <div class="slider-block">
+                  <div class="slider-top"><span data-i18n="anim_curve_ac"></span></div>
+                  <div id="animSelectMount"></div>
+                </div>
+                <div class="slider-block">
+                  <div class="slider-top"><span data-i18n="anim_duration"></span><span class="slider-val" id="vAnimSpeed">300 мс</span></div>
+                  <input type="range" id="animSpeed" min="1" max="1200" step="10" value="300" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title" data-i18n="bat_card_title"></div>
+            <div class="grid-2">
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="poll_ac"></span><span class="slider-val" id="vRefresh">250 мс</span></div>
+                <input type="range" id="refreshRate" min="50" max="1500" step="25" value="250" />
+              </div>
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="poll_bat"></span><span class="slider-val" id="vBatRefresh">400 мс</span></div>
+                <input type="range" id="batteryRefreshRate" min="50" max="2000" step="25" value="400" />
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="anim_curve_bat"></span>
+                <span class="row-hint" data-i18n="anim_curve_bat_hint"></span>
+              </div>
+              <div style="width:270px" id="batAnimSelectMount"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: MONITORS & DISPLAYS HUB -->
+        <section class="panel" id="tab-monitors" role="tabpanel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title" data-i18n="mon_card_title"></div>
+                <div class="card-desc" data-i18n="mon_card_desc"></div>
+              </div>
+              <button class="btn" id="btnRescan" type="button" data-i18n="btn_rescan"></button>
+            </div>
+            <div class="mon-grid" id="monGrid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title" data-i18n="topo_card_title"></div>
+                <div class="card-desc" data-i18n="topo_card_desc"></div>
+              </div>
+            </div>
+            <div class="topo-grid" id="topoGrid">
+              <button class="topo-btn" data-topo="extend" type="button">
+                <span class="topo-badge" data-i18n="topo_active"></span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="9" height="12" rx="1.5"/><rect x="13" y="5" width="9" height="12" rx="1.5"/></svg>
+                <span data-i18n="topo_extend"></span>
+              </button>
+              <button class="topo-btn" data-topo="clone" type="button">
+                <span class="topo-badge" data-i18n="topo_active"></span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="12" height="11" rx="1.5"/><rect x="8" y="9" width="12" height="11" rx="1.5"/></svg>
+                <span data-i18n="topo_clone"></span>
+              </button>
+              <button class="topo-btn" data-topo="internal" type="button">
+                <span class="topo-badge" data-i18n="topo_active"></span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="5" width="16" height="12" rx="2"/><text x="12" y="13.5" text-anchor="middle" font-size="8" fill="currentColor" stroke="none" font-weight="700">1</text></svg>
+                <span data-i18n="topo_only1"></span>
+              </button>
+              <button class="topo-btn" data-topo="external" type="button">
+                <span class="topo-badge" data-i18n="topo_active"></span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="5" width="16" height="12" rx="2"/><text x="12" y="13.5" text-anchor="middle" font-size="8" fill="currentColor" stroke="none" font-weight="700">2</text></svg>
+                <span data-i18n="topo_only2"></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title" data-i18n="night_card_title"></div>
+                <div class="card-desc" data-i18n="night_card_desc"></div>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px">
+                <button class="btn btn-sm" id="btnResetNightLight" type="button" data-i18n="night_reset"></button>
+                <label class="switch"><input type="checkbox" id="nightLightToggle" /><span class="switch-track"></span></label>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="night_warmth"></span><span class="slider-val" id="vNightWarmth">45 % · 4650K</span></div>
+                <input type="range" id="nightLightWarmth" min="0" max="100" value="45" />
+              </div>
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="night_brightness"></span><span class="slider-val" id="vNightBright">100 %</span></div>
+                <input type="range" id="nightLightBrightness" min="40" max="100" value="100" />
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title" data-i18n="rules_card_title"></div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="pause_fullscreen"></span>
+                <span class="row-hint" data-i18n="pause_fullscreen_hint"></span>
+              </div>
+              <label class="switch"><input type="checkbox" id="pauseFullscreen" /><span class="switch-track"></span></label>
+            </div>
+            <div class="divider"></div>
+            <div class="row-info">
+              <span class="row-label" data-i18n="skip_res_label"></span>
+              <span class="row-hint" data-i18n="skip_res_hint"></span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input type="text" inputmode="numeric" id="skipResInput" style="width:170px" />
+              <button class="btn" id="btnAddSkipRes" type="button" data-i18n="btn_add"></button>
+              <button class="chip-add" data-quick-res="1280" type="button">+ 1280</button>
+              <button class="chip-add" data-quick-res="1366" type="button">+ 1366</button>
+              <button class="chip-add" data-quick-res="1600" type="button">+ 1600</button>
+            </div>
+            <div class="chips" id="skipChips"></div>
+          </div>
+        </section>
+
+        <!-- TAB 5: SYSTEM -->
+        <section class="panel" id="tab-system" role="tabpanel">
+          <div class="card">
+            <div class="card-title" data-i18n="autostart_card_title"></div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="autostart_label"></span>
+                <span class="row-hint" data-i18n="autostart_hint"></span>
+              </div>
+              <label class="switch"><input type="checkbox" id="autostartToggle" /><span class="switch-track"></span></label>
+            </div>
+            <div class="slider-block">
+              <div class="slider-top"><span data-i18n="startup_delay"></span><span class="slider-val" id="vStartDelay">3 с</span></div>
+              <input type="range" id="startupDelay" min="0" max="30" value="3" />
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title" data-i18n="tray_card_title"></div>
+            <div class="row">
+              <div class="row-info">
+                <span class="row-label" data-i18n="show_tray_label"></span>
+                <span class="row-hint" data-i18n="show_tray_hint"></span>
+              </div>
+              <label class="switch"><input type="checkbox" id="showTrayIcon" /><span class="switch-track"></span></label>
+            </div>
+            <div class="divider"></div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px">
+              <button class="btn" id="btnResetDefaults" type="button" data-i18n="btn_reset"></button>
+              <button class="btn btn-danger" id="btnStopDaemon" type="button" data-i18n="btn_stop_daemon"></button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite">
+  <span id="toastText"></span>
+  <button class="toast-close" id="toastClose" type="button" aria-label="Close">×</button>
+</div>
+
+<div class="modal-backdrop" id="displayConfirmModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="modal-card">
+    <div class="modal-title" id="modalTitle" data-i18n="confirm_disp_title"></div>
+    <div class="modal-desc" id="modalDesc"></div>
+    <div class="modal-summary" id="modalSummary"></div>
+    <div class="modal-bar"><div class="modal-bar-fill" id="modalBarFill"></div></div>
+    <div class="modal-actions">
+      <button class="btn" id="btnRevertDisp" type="button" data-i18n="confirm_disp_revert"></button>
+      <button class="btn btn-primary" id="btnKeepDisp" type="button" data-i18n="confirm_disp_keep"></button>
+    </div>
+  </div>
+</div>
+
+<script>
+const I18N = {
+  ru: {
+    nav_style: 'Внешний вид', nav_style_s: 'Вид',
+    nav_position: 'Расположение', nav_position_s: 'Позиция',
+    nav_anim: 'Анимация', nav_anim_s: 'Анимация',
+    nav_monitors: 'Экраны', nav_monitors_s: 'Экраны',
+    nav_system: 'Система', nav_system_s: 'Система',
+    theme_dark: 'Тёмная', theme_light: 'Светлая',
+    status_active: 'Активен', status_paused: 'На паузе', status_off: 'Остановлен',
+    status_pausing: 'Ставится на паузу…', status_resuming: 'Возобновляется…',
+    btn_pause: 'Пауза', btn_resume: 'Возобновить', btn_test_anim: 'Тест движения',
+    chip_monitors: 'Экраны: {n}', chip_hook_on: 'Без мерцания ({n})', chip_hook_wait: 'Подключение…',
+    daemon_sub: 'PID {pid} · {n} экр.',
+    preview_title: 'Предпросмотр',
+    bg_slate: 'Графит', bg_ocean: 'Океан', bg_sunset: 'Закат', bg_light: 'Светлый', bg_wallpaper: 'Мои обои',
+    bg_motion: 'Движение',
+    legacy_alert: 'Запущен старый TaskbarX.exe — он может мешать работе TaskbarFlow.',
+    legacy_stop: 'Остановить TaskbarX',
+    style_card_title: 'Внешний вид панели задач',
+    style_card_desc: 'Выберите материал фона: жидкое стекло, размытие, цвет или полная прозрачность',
+    s_liquid_glass_name: 'Liquid Glass', s_liquid_glass_sub: 'Стекло с преломлением краёв',
+    s_transparent_name: 'Прозрачная', s_transparent_sub: 'Только иконки, без фона',
+    s_blur_name: 'Размытие', s_blur_sub: 'Мягкое размытие обоев',
+    s_acrylic_name: 'Акрил', s_acrylic_sub: 'Матовое стекло с оттенком',
+    s_tint_name: 'Тинт', s_tint_sub: 'Полупрозрачная цветная полоса',
+    s_opaque_name: 'Заливка', s_opaque_sub: 'Сплошной выбранный цвет',
+    s_default_name: 'Windows', s_default_sub: 'Стандартный вид системы',
+    glass_card_title: 'Настройки Liquid Glass',
+    glass_card_desc: 'Глубина преломления, цветовой сдвиг краёв, мягкость размытия и частота обновления фона',
+    glass_refr: 'Преломление краёв', glass_disp: 'Дисперсия краёв', glass_blur: 'Размытие ядра', glass_spec: 'Блик по кромке',
+    glass_fps_label: 'Частота обновления фона',
+    glass_fps_hint: 'Для живых обоев (Wallpaper Engine / Lively). В простое и на статичных обоях — 0% CPU',
+    glass_fps_eco: 'Рекомендуемая (Эко)', glass_fps_static: 'Статика (0% CPU)',
+    tint_card_title: 'Цвет, форма и прозрачность',
+    tint_card_desc: 'Оттенок фона, скругление углов и раздельные островки',
+    tint_color: 'Цвет оттенка', tint_color_hint: 'Используется в режимах стекла, акрила, тинта и заливки',
+    tint_density: 'Плотность',
+    rounding: 'Скругление углов', segments: 'Раздельные островки', segments_hint: 'Пуск, иконки и трей как отдельные капсулы',
+    opacity_prim: 'Прозрачность (основной)', opacity_sec: 'Прозрачность (доп.)',
+    max_style_label: 'Менять стиль при развёрнутом окне', max_style_hint: 'Подменяет материал панели, когда на мониторе открыто окно на весь экран',
+    pos_card_title: 'Центрирование и смещение',
+    dont_center: 'Отключить центрирование', dont_center_hint: 'Иконки остаются слева, работает только оформление панели',
+    center_between: 'Центрировать между Пуском и треем', center_between_hint: 'Учитывает ширину области уведомлений справа',
+    center_prim_only: 'Только основной монитор', center_sec_only: 'Только дополнительные',
+    offset_prim: 'Смещение (основной)', offset_sec: 'Смещение (дополнительный)',
+    revert_tray: 'Возвращать влево при наезде на трей', revert_tray_hint: 'Не даёт иконкам перекрывать часы, когда открыто много окон',
+    fix_toolbars: 'Поправлять панель при изменении трея', fix_toolbars_hint: 'Пересчитывает ширину, когда в трее появляются новые значки',
+    hide_card_title: 'Элементы панели и трей',
+    mirror_tray_label: 'Дублировать системный трей на доп. экраны',
+    mirror_tray_hint: 'Показывает кликабельную 1-в-1 копию значков, громкости, сети, языка и часов на всех мониторах',
+    hide_prim_start: 'Скрыть «Пуск» (основной)', hide_sec_start: 'Скрыть «Пуск» (доп.)',
+    hide_prim_tray: 'Скрыть трей (основной)', hide_sec_tray: 'Скрыть часы / трей (доп.)',
+    anim_card_title: 'Плавность движения иконок',
+    anim_desc_auto: 'Анимация автоматически подстраивается под частоту ваших мониторов ({hz}).',
+    anim_desc_generic: 'Анимация автоматически подстраивается под частоту обновления каждого подключённого монитора.',
+    anim_curve_ac: 'Характер движения (от сети)',
+    anim_duration: 'Длительность перехода',
+    curve_btn_custom: 'Кастомная', curve_btn_reset: 'Сбросить кривую',
+    curve_edit_hint: 'Тяните точки, клик — добавить, ПКМ / 2× клик — удалить',
+    bat_card_title: 'Частота проверки и работа от батареи',
+    poll_ac: 'Интервал проверки (от сети)', poll_bat: 'Интервал проверки (от батареи)',
+    anim_curve_bat: 'Движение от батареи', anim_curve_bat_hint: 'Можно выбрать «Мгновенно» для экономии заряда',
+    mon_card_title: 'Подключённые дисплеи',
+    mon_card_desc: 'Разрешение, герцовка, масштаб DPI, HDR и видеокарта прямо внутри TaskbarFlow',
+    btn_rescan: 'Обновить',
+    mon_primary: 'Основной', mon_secondary: 'Дополнительный',
+    mon_res: 'Разрешение', mon_scale: 'Масштаб DPI', mon_color: 'Цвет и HDR', mon_hz: 'Частота обновления',
+    mon_icons: 'Иконки', mon_pos: 'Позиция', mon_vram: 'Видеопамять',
+    mon_hdr_label: 'HDR', mon_hdr_unavail: 'SDR (HDR не поддерживается)',
+    mon_empty: 'Идёт опрос подключённых мониторов…',
+    topo_card_title: 'Режим нескольких экранов',
+    topo_card_desc: 'Переключение схемы отображения с безопасным откатом за 10 с',
+    topo_extend: 'Расширить', topo_clone: 'Дублировать', topo_only1: 'Только 1', topo_only2: 'Только 2',
+    topo_active: 'Активно',
+    night_card_title: 'Ночной свет и яркость',
+    night_card_desc: 'Нативный цветовой фильтр и программная яркость для всех экранов',
+    night_warmth: 'Теплота (Кельвины)', night_brightness: 'Яркость экрана', night_reset: 'Сбросить',
+    confirm_disp_title: 'Сохранить новые параметры экрана?',
+    confirm_disp_desc: 'Изменения будут автоматически отменены через {s} с, если не подтвердить.',
+    confirm_disp_keep: 'Сохранить', confirm_disp_revert: 'Отменить',
+    rules_card_title: 'Правила паузы и узких экранов',
+    pause_fullscreen: 'Пауза в полноэкранных играх и видео',
+    pause_fullscreen_hint: 'Отключает эффекты и центрирование на мониторе, где запущена игра или видео',
+    skip_res_label: 'Не центрировать при ширине экрана (px)',
+    skip_res_hint: 'На узких ноутбуках (например 1366 px) иконки удобнее оставить слева',
+    skip_placeholder: 'Ширина, напр. 1366', btn_add: 'Добавить',
+    skip_empty: 'Список пуст — центрирование работает на всех экранах',
+    autostart_card_title: 'Автозапуск Windows',
+    autostart_label: 'Запускать TaskbarFlow при входе в систему',
+    autostart_hint: 'Фоновый процесс без окна настроек — минимум памяти и 0% CPU в простое',
+    startup_delay: 'Задержка после входа',
+    tray_card_title: 'Иконка в трее и процесс',
+    show_tray_label: 'Показывать иконку в системном трее',
+    show_tray_hint: 'ЛКМ открывает настройки, ПКМ открывает меню паузы и выхода',
+    btn_reset: 'Сбросить настройки', btn_stop_daemon: 'Остановить и вернуть панель',
+    unit_ms: 'мс', unit_sec: 'с', unit_mb: 'МБ', unit_gb: 'ГБ', unit_hz: 'Гц',
+    toast_paused: 'Панель поставлена на паузу',
+    toast_resumed: 'TaskbarFlow возобновлён',
+    toast_rescan: 'Список мониторов обновлён',
+    toast_legacy: 'Старый TaskbarX остановлен',
+    toast_reset: 'Настройки сброшены по умолчанию',
+    toast_auto_on: 'Автозапуск включён (задержка {s} с)',
+    toast_auto_off: 'Автозапуск отключён',
+    toast_disp_confirmed: 'Параметры экрана сохранены',
+    toast_disp_reverted: 'Прежние параметры экрана восстановлены',
+    toast_scale_ok: 'Масштаб экрана изменён на {pct}%',
+    toast_hdr_on: 'HDR включён', toast_hdr_off: 'HDR отключён',
+    toast_curve_reset: 'Кастомная кривая сброшена',
+    toast_err: 'Не удалось применить: {msg}',
+    toast_wp_loading: 'Захват текущих обоев…',
+  },
+  en: {
+    nav_style: 'Appearance', nav_style_s: 'Style',
+    nav_position: 'Layout', nav_position_s: 'Layout',
+    nav_anim: 'Animation', nav_anim_s: 'Motion',
+    nav_monitors: 'Displays', nav_monitors_s: 'Displays',
+    nav_system: 'System', nav_system_s: 'System',
+    theme_dark: 'Dark', theme_light: 'Light',
+    status_active: 'Active', status_paused: 'Paused', status_off: 'Stopped',
+    status_pausing: 'Pausing…', status_resuming: 'Resuming…',
+    btn_pause: 'Pause', btn_resume: 'Resume', btn_test_anim: 'Test motion',
+    chip_monitors: 'Displays: {n}', chip_hook_on: 'Flicker-free ({n})', chip_hook_wait: 'Attaching…',
+    daemon_sub: 'PID {pid} · {n} disp.',
+    preview_title: 'Live preview',
+    bg_slate: 'Slate', bg_ocean: 'Ocean', bg_sunset: 'Sunset', bg_light: 'Light', bg_wallpaper: 'My wallpaper',
+    bg_motion: 'Motion',
+    legacy_alert: 'Legacy TaskbarX.exe is running and may conflict with TaskbarFlow.',
+    legacy_stop: 'Stop TaskbarX',
+    style_card_title: 'Taskbar material',
+    style_card_desc: 'Choose between optical glass, blur, acrylic, solid color, or full transparency',
+    s_liquid_glass_name: 'Liquid Glass', s_liquid_glass_sub: 'Optical glass with edge refraction',
+    s_transparent_name: 'Transparent', s_transparent_sub: 'Icons only, no background bar',
+    s_blur_name: 'Blur', s_blur_sub: 'Soft wallpaper blur',
+    s_acrylic_name: 'Acrylic', s_acrylic_sub: 'Frosted glass with tint',
+    s_tint_name: 'Tint', s_tint_sub: 'Semi-transparent color bar',
+    s_opaque_name: 'Solid', s_opaque_sub: 'Flat custom color',
+    s_default_name: 'Windows', s_default_sub: 'Default system style',
+    glass_card_title: 'Liquid Glass optics',
+    glass_card_desc: 'Edge refraction strength, RGB dispersion, core blur, specular highlight, and backdrop refresh rate',
+    glass_refr: 'Edge refraction', glass_disp: 'RGB dispersion', glass_blur: 'Core blur', glass_spec: 'Edge highlight',
+    glass_fps_label: 'Backdrop refresh rate',
+    glass_fps_hint: 'For animated wallpapers (Wallpaper Engine / Lively). Static wallpapers always use 0% CPU',
+    glass_fps_eco: 'Recommended (Eco)', glass_fps_static: 'Static (0% CPU)',
+    tint_card_title: 'Color, shape & opacity',
+    tint_card_desc: 'Background tint, corner rounding, and floating dock islands',
+    tint_color: 'Tint color', tint_color_hint: 'Used for glass, acrylic, blur, tint, and solid styles',
+    tint_density: 'Density',
+    rounding: 'Corner radius', segments: 'Floating islands', segments_hint: 'Separate capsules for Start, icons, and tray',
+    opacity_prim: 'Primary opacity', opacity_sec: 'Secondary opacity',
+    max_style_label: 'Override style on maximized window', max_style_hint: 'Switches taskbar material when a window is maximized on that screen',
+    pos_card_title: 'Centering & offset',
+    dont_center: 'Disable centering', dont_center_hint: 'Keep icons left-aligned and apply styling only',
+    center_between: 'Center between Start and tray', center_between_hint: 'Accounts for notification area width on the right',
+    center_prim_only: 'Primary monitor only', center_sec_only: 'Secondary monitors only',
+    offset_prim: 'Primary offset', offset_sec: 'Secondary offset',
+    revert_tray: 'Revert left when reaching tray', revert_tray_hint: 'Prevents icons from overlapping the clock when many apps are open',
+    fix_toolbars: 'Re-align when tray changes', fix_toolbars_hint: 'Recalculates geometry when system tray icons appear or hide',
+    hide_card_title: 'Taskbar items & system tray',
+    mirror_tray_label: 'Mirror system tray to secondary displays',
+    mirror_tray_hint: 'Shows a clickable 1-to-1 copy of tray icons, volume, network, language, and clock on all monitors',
+    hide_prim_start: 'Hide Start (primary)', hide_sec_start: 'Hide Start (secondary)',
+    hide_prim_tray: 'Hide tray (primary)', hide_sec_tray: 'Hide clock / tray (secondary)',
+    anim_card_title: 'Icon motion smoothness',
+    anim_desc_auto: 'Motion automatically syncs to your displays ({hz}).',
+    anim_desc_generic: 'Motion automatically adapts to each connected monitor’s refresh rate.',
+    anim_curve_ac: 'Motion curve (plugged in)',
+    anim_duration: 'Transition duration',
+    curve_btn_custom: 'Custom', curve_btn_reset: 'Reset curve',
+    curve_edit_hint: 'Drag points, click to add, right-click / dbl-click to remove',
+    bat_card_title: 'Polling & battery mode',
+    poll_ac: 'Fallback check (plugged in)', poll_bat: 'Fallback check (on battery)',
+    anim_curve_bat: 'Motion curve (on battery)', anim_curve_bat_hint: 'Set to Instant to save laptop battery',
+    mon_card_title: 'Connected displays',
+    mon_card_desc: 'Resolution, refresh rate, DPI scaling, HDR, and GPU info natively inside TaskbarFlow',
+    btn_rescan: 'Refresh',
+    mon_primary: 'Primary', mon_secondary: 'Secondary',
+    mon_res: 'Resolution', mon_scale: 'DPI scale', mon_color: 'Color & HDR', mon_hz: 'Refresh rate',
+    mon_icons: 'Icons', mon_pos: 'Position', mon_vram: 'VRAM',
+    mon_hdr_label: 'HDR', mon_hdr_unavail: 'SDR (HDR unsupported)',
+    mon_empty: 'Querying connected displays…',
+    topo_card_title: 'Multi-display layout',
+    topo_card_desc: 'Switch display topology safely with a 10s revert guard',
+    topo_extend: 'Extend', topo_clone: 'Duplicate', topo_only1: 'Display 1 only', topo_only2: 'Display 2 only',
+    topo_active: 'Active',
+    night_card_title: 'Night light & brightness',
+    night_card_desc: 'Native color temperature and brightness gamma ramp across all displays',
+    night_warmth: 'Warmth (Kelvin)', night_brightness: 'Brightness', night_reset: 'Reset',
+    confirm_disp_title: 'Keep these display settings?',
+    confirm_disp_desc: 'Reverting automatically in {s}s unless confirmed.',
+    confirm_disp_keep: 'Keep changes', confirm_disp_revert: 'Revert',
+    rules_card_title: 'Fullscreen & compact screen rules',
+    pause_fullscreen: 'Pause in fullscreen games & video',
+    pause_fullscreen_hint: 'Pauses centering and effects on the monitor running a fullscreen app',
+    skip_res_label: 'Skip centering at screen width (px)',
+    skip_res_hint: 'Keep icons left-aligned on compact screens (e.g. 1366 px)',
+    skip_placeholder: 'Width, e.g. 1366', btn_add: 'Add',
+    skip_empty: 'List is empty — centering is active on all screens',
+    autostart_card_title: 'Windows Startup',
+    autostart_label: 'Launch TaskbarFlow at sign-in',
+    autostart_hint: 'Runs as a silent background engine with minimal RAM and 0% idle CPU',
+    startup_delay: 'Startup delay',
+    tray_card_title: 'System tray & engine',
+    show_tray_label: 'Show system tray icon',
+    show_tray_hint: 'Left-click opens Studio, right-click opens pause & exit menu',
+    btn_reset: 'Reset defaults', btn_stop_daemon: 'Stop engine & restore taskbar',
+    unit_ms: 'ms', unit_sec: 's', unit_mb: 'MB', unit_gb: 'GB', unit_hz: 'Hz',
+    toast_paused: 'Taskbar paused',
+    toast_resumed: 'TaskbarFlow resumed',
+    toast_rescan: 'Displays refreshed',
+    toast_legacy: 'Legacy TaskbarX stopped',
+    toast_reset: 'Settings reset to defaults',
+    toast_auto_on: 'Startup enabled ({s}s delay)',
+    toast_auto_off: 'Startup disabled',
+    toast_disp_confirmed: 'Display settings saved',
+    toast_disp_reverted: 'Previous display settings restored',
+    toast_scale_ok: 'Display scale set to {pct}%',
+    toast_hdr_on: 'HDR enabled', toast_hdr_off: 'HDR disabled',
+    toast_curve_reset: 'Custom curve reset',
+    toast_err: 'Failed: {msg}',
+    toast_wp_loading: 'Capturing current wallpaper…',
+  }
+};
+
+function describeEasing(id, lang) {
+  const ru = lang === 'ru';
+  if (id === 'custom') return ru ? 'Собственная кривая по контрольным точкам на графике' : 'User-drawn spline curve on the interactive graph';
+  if (id === 'none') return ru ? 'Мгновенно, без плавного перехода' : 'Instant jump with no animation';
+  if (id === 'linear') return ru ? 'Равномерное движение без ускорения' : 'Constant speed from start to end';
+
+  const fam = {
+    quad:    ru ? 'Мягкая' : 'Gentle',
+    cubic:   ru ? 'Плавная' : 'Smooth',
+    quart:   ru ? 'Энергичная' : 'Snappy',
+    quint:   ru ? 'Резкая' : 'Punchy',
+    sine:    ru ? 'Очень мягкая' : 'Very soft',
+    expo:    ru ? 'Стремительная' : 'Fast exponential',
+    circ:    ru ? 'Округлая' : 'Circular',
+    back:    ru ? 'С лёгким перелётом' : 'With slight overshoot',
+    elastic: ru ? 'Упругая пружина' : 'Springy elastic',
+    bounce:  ru ? 'С отскоком' : 'Bouncing landing',
+  };
+  const fKey = Object.keys(fam).find(k => id.startsWith(k)) || 'cubic';
+  let phase = '';
+  if (id.endsWith('easeinout')) phase = ru ? 'разгон в начале и торможение в конце' : 'accelerates then eases to a stop';
+  else if (id.endsWith('easeoutin')) phase = ru ? 'пауза в середине, быстро по краям' : 'slows in the middle, fast at edges';
+  else if (id.endsWith('easeout')) phase = ru ? 'быстрый старт и мягкая остановка' : 'fast start, smooth settle';
+  else if (id.endsWith('easein')) phase = ru ? 'плавный разгон к концу' : 'slow start, accelerates to end';
+
+  const rec = id === 'cubiceaseinout' ? (ru ? ' · рекомендуется' : ' · recommended') : '';
+  return `${fam[fKey]}: ${phase}${rec}`;
+}
+
+const APP_COLORS = ['#3b82f6', '#f59e0b', '#10b981', '#ef4444', '#06b6d4', '#ec4899'];
+const DEFAULT_CUSTOM_CURVE = [[0.25, 0.1], [0.75, 0.9]];
+const CURVE_PAD_X = 20, CURVE_PAD_Y = 24, CURVE_W = 204, CURVE_H = 104;
+
+let cfg = null;
+let telemetry = null;
+let displays = [];
+let displayTopology = 'extend';
+let previewAssets = { tray_data_url: null, wallpaper_data_url: null };
+let easings = [];
+let sendTimer = null;
+let mockIconCount = 5;
+let autostartLockUntil = 0;
+let pauseBusy = false;
+let currentBgPreset = 'slate';
+let bgMoving = false;
+let wallpaperImg = null;
+let glassAnimUntil = 0;
+let glassRafId = 0;
+let lastGlassFrameTs = 0;
+let pendingDisplay = null;
+let pendingCountdownTimer = null;
+let pendingRemaining = 0;
+let draggingCurveIdx = -1;
+const cselects = {};
+
+const offBgCanvas = document.createElement('canvas');
+const offBlurCanvas = document.createElement('canvas');
+
+function lang() { return (cfg && cfg.ui_lang === 'en') ? 'en' : 'ru'; }
+function t(key, vars) {
+  const dict = I18N[lang()] || I18N.ru;
+  let s = dict[key] || I18N.ru[key] || key;
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) s = s.replace(`{${k}}`, v);
+  }
+  return s;
+}
+
+function post(msg) {
+  if (window.ipc && window.ipc.postMessage) window.ipc.postMessage(JSON.stringify(msg));
+}
+
+function hideToast() {
+  clearTimeout(showToast._t);
+  document.getElementById('toast').classList.remove('show');
+}
+function showToast(text) {
+  const el = document.getElementById('toast');
+  document.getElementById('toastText').textContent = text;
+  el.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(hideToast, 2600);
+}
+
+function pushConfigDebounced() {
+  renderPreview();
+  clearTimeout(sendTimer);
+  sendTimer = setTimeout(() => post({ type: 'apply_config', config: cfg }), 35);
+}
+
+function rgbToHex(r, g, b) {
+  return '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
+}
+function hexToRgb(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+function warmthToKelvin(w) {
+  return Math.round((6500 - (Math.max(0, Math.min(100, w)) / 100) * 4100) / 50) * 50;
+}
+
+/* 2D Grid & 1D Pill Keyboard Navigation */
+function bindGridArrowNav(container, itemSelector) {
+  if (!container || container._gridNavBound) return;
+  container._gridNavBound = true;
+  container.addEventListener('keydown', e => {
+    const keys = ['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Home', 'End'];
+    if (!keys.includes(e.key)) return;
+    const items = [...container.querySelectorAll(itemSelector)].filter(el => !el.disabled && el.offsetParent !== null);
+    const cur = items.indexOf(document.activeElement);
+    if (cur < 0 || !items.length) return;
+    e.preventDefault();
+    if (e.key === 'Home') { items[0].focus(); return; }
+    if (e.key === 'End') { items[items.length - 1].focus(); return; }
+    if (e.key === 'ArrowRight') { items[(cur + 1) % items.length].focus(); return; }
+    if (e.key === 'ArrowLeft') { items[(cur - 1 + items.length) % items.length].focus(); return; }
+
+    // 2D vertical movement using live element rects so any responsive column count works cleanly.
+    const cr = items[cur].getBoundingClientRect();
+    const cx = cr.left + cr.width / 2;
+    const cy = cr.top + cr.height / 2;
+    const wantDown = e.key === 'ArrowDown';
+    let best = -1, bestScore = Infinity;
+    for (let i = 0; i < items.length; i++) {
+      if (i === cur) continue;
+      const r = items[i].getBoundingClientRect();
+      const dy = (r.top + r.height / 2) - cy;
+      if (wantDown ? dy <= 10 : dy >= -10) continue;
+      const dx = Math.abs((r.left + r.width / 2) - cx);
+      const score = Math.abs(dy) * 1.4 + dx * 2.5;
+      if (score < bestScore) { bestScore = score; best = i; }
+    }
+    if (best >= 0) items[best].focus();
+  });
+}
+
+function bindPillArrowNav(container, itemSelector) {
+  if (!container || container._pillNavBound) return;
+  container._pillNavBound = true;
+  container.addEventListener('keydown', e => {
+    if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
+    const items = [...container.querySelectorAll(itemSelector)].filter(el => !el.disabled && el.offsetParent !== null);
+    const cur = items.indexOf(document.activeElement);
+    if (cur < 0 || !items.length) return;
+    e.preventDefault();
+    if (e.key === 'Home') items[0].focus();
+    else if (e.key === 'End') items[items.length - 1].focus();
+    else if (e.key === 'ArrowRight') items[(cur + 1) % items.length].focus();
+    else if (e.key === 'ArrowLeft') items[(cur - 1 + items.length) % items.length].focus();
+  });
+}
+
+function applyTranslations() {
+  document.documentElement.lang = lang();
+  document.getElementById('btnLangRu').classList.toggle('active', lang() === 'ru');
+  document.getElementById('btnLangEn').classList.toggle('active', lang() === 'en');
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    el.textContent = t(el.dataset.i18n);
+  });
+  const skipInp = document.getElementById('skipResInput');
+  if (skipInp) skipInp.placeholder = t('skip_placeholder');
+  const mockLang = document.getElementById('mockLangLabel');
+  if (mockLang) mockLang.textContent = lang().toUpperCase();
+
+  renderStyleGrid();
+  rebuildCustomSelects();
+  renderSkipChips();
+  renderDisplays();
+  updateTopologyHighlight();
+  if (telemetry) renderTelemetry(telemetry);
+  updateSliderLabels();
+  updatePauseButton();
+  updateAnimRefreshDesc();
+  if (pendingDisplay) updatePendingModalText();
+}
+
+function getStyleDefs() {
+  const { r, g, b } = (cfg && cfg.style_color) || { r: 24, g: 38, b: 64 };
+  const tintCss = (r + g + b > 18)
+    ? `linear-gradient(135deg, rgba(${r},${g},${b},0.72), rgba(${r},${g},${b},0.35))`
+    : 'linear-gradient(135deg, rgba(59,130,246,0.45), rgba(37,99,235,0.22))';
+  return [
+    { id: 'liquid_glass', name: t('s_liquid_glass_name'), sub: t('s_liquid_glass_sub'), swatch: 'linear-gradient(135deg, rgba(56,189,248,0.55), rgba(99,102,241,0.45), rgba(255,255,255,0.22))' },
+    { id: 'transparent', name: t('s_transparent_name'), sub: t('s_transparent_sub'), swatch: 'repeating-conic-gradient(rgba(148,163,184,0.22) 0% 25%, transparent 0% 50%) 50% / 12px 12px' },
+    { id: 'blur', name: t('s_blur_name'), sub: t('s_blur_sub'), swatch: 'linear-gradient(135deg, rgba(148,163,184,0.34), rgba(71,85,105,0.52))' },
+    { id: 'acrylic', name: t('s_acrylic_name'), sub: t('s_acrylic_sub'), swatch: 'linear-gradient(135deg, rgba(30,41,59,0.72), rgba(15,23,42,0.88))' },
+    { id: 'transparent_gradient', name: t('s_tint_name'), sub: t('s_tint_sub'), swatch: tintCss },
+    { id: 'opaque', name: t('s_opaque_name'), sub: t('s_opaque_sub'), swatch: '#141923' },
+    { id: 'default', name: t('s_default_name'), sub: t('s_default_sub'), swatch: '#242c3a' },
+  ];
+}
+
+function renderStyleGrid() {
+  if (!cfg) return;
+  const grid = document.getElementById('styleGrid');
+  const activeId = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.styleId;
+  grid.innerHTML = '';
+  for (const s of getStyleDefs()) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.styleId = s.id;
+    btn.className = 'style-tile' + (cfg.taskbar_style === s.id ? ' selected' : '');
+    btn.setAttribute('aria-pressed', cfg.taskbar_style === s.id ? 'true' : 'false');
+    btn.innerHTML = `
+      <div class="style-swatch" style="background:${s.swatch}"></div>
+      <div class="style-name">${s.name}</div>
+      <div class="style-sub">${s.sub}</div>`;
+    btn.addEventListener('click', () => {
+      cfg.taskbar_style = s.id;
+      renderStyleGrid();
+      syncGlassCardVisibility();
+      pushConfigDebounced();
+    });
+    grid.appendChild(btn);
+    if (activeId && activeId === s.id) btn.focus();
+  }
+  bindGridArrowNav(grid, '.style-tile');
+}
+
+function syncGlassCardVisibility() {
+  const active = cfg && (cfg.taskbar_style === 'liquid_glass' || (cfg.default_style_on_maximized && cfg.maximized_style === 'liquid_glass'));
+  document.getElementById('liquidGlassWrap').classList.toggle('collapsed', !active);
+}
+
+function syncGlassFpsPills() {
+  if (!cfg) return;
+  const fps = Number(cfg.glass_fps || 0);
+  document.querySelectorAll('#glassFpsPills .fps-pill').forEach(b => {
+    const on = Number(b.dataset.fps) === fps;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+/* Custom Rounded Animated Select Component with full Keyboard Navigation */
+function createCustomSelect(mountOrId, options, currentVal, onChange, onHover, dropUp = false, compact = false) {
+  const mount = typeof mountOrId === 'string' ? document.getElementById(mountOrId) : mountOrId;
+  if (!mount) return null;
+  mount.innerHTML = '';
+  const root = document.createElement('div');
+  root.className = 'cselect' + (dropUp ? ' drop-up' : '') + (compact ? ' compact' : '');
+  root.innerHTML = `
+    <button type="button" class="cselect-trigger" aria-haspopup="listbox" aria-expanded="false">
+      <span class="cselect-label">
+        <span class="cselect-name"></span>
+        <span class="cselect-desc"></span>
+      </span>
+      <svg class="cselect-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+    </button>
+    <div class="cselect-menu" role="listbox"></div>`;
+  mount.appendChild(root);
+
+  const trigger = root.querySelector('.cselect-trigger');
+  const menu = root.querySelector('.cselect-menu');
+  const nameEl = root.querySelector('.cselect-name');
+  const descEl = root.querySelector('.cselect-desc');
+  let val = currentVal;
+  let hiIdx = Math.max(0, options.findIndex(o => o.value === val));
+
+  function renderTrigger() {
+    const found = options.find(o => o.value === val) || options[0];
+    if (!found) return;
+    nameEl.textContent = found.label;
+    descEl.textContent = found.desc || '';
+    descEl.style.display = found.desc ? 'block' : 'none';
+  }
+
+  function highlightOption(idx) {
+    const btns = [...menu.querySelectorAll('.cselect-opt')];
+    if (!btns.length) return;
+    hiIdx = (idx + btns.length) % btns.length;
+    btns.forEach((b, i) => b.classList.toggle('hi', i === hiIdx));
+    btns[hiIdx].scrollIntoView({ block: 'nearest' });
+    btns[hiIdx].focus({ preventScroll: true });
+    if (onHover && options[hiIdx]) onHover(options[hiIdx].value);
+  }
+
+  function selectValue(nextVal) {
+    val = nextVal;
+    renderTrigger();
+    renderOptions();
+    closeAllSelects();
+    trigger.focus();
+    onChange(val);
+  }
+
+  function renderOptions() {
+    menu.innerHTML = '';
+    options.forEach((o, i) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.role = 'option';
+      btn.className = 'cselect-opt' + (o.value === val ? ' active' : '');
+      btn.dataset.val = o.value;
+      btn.innerHTML = `<span class="cselect-opt-title"><span>${o.label}</span>${o.value === val ? '<span>✓</span>' : ''}</span>${o.desc ? `<span class="cselect-opt-sub">${o.desc}</span>` : ''}`;
+      btn.addEventListener('mouseenter', () => { hiIdx = i; if (onHover) onHover(o.value); });
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        selectValue(o.value);
+      });
+      menu.appendChild(btn);
+    });
+  }
+
+  function openMenu(focusActive) {
+    closeAllSelects();
+    root.classList.add('open');
+    trigger.setAttribute('aria-expanded', 'true');
+    hiIdx = Math.max(0, options.findIndex(o => o.value === val));
+    const btns = [...menu.querySelectorAll('.cselect-opt')];
+    btns.forEach((b, i) => b.classList.toggle('hi', i === hiIdx));
+    if (btns[hiIdx]) {
+      btns[hiIdx].scrollIntoView({ block: 'nearest' });
+      if (focusActive) btns[hiIdx].focus({ preventScroll: true });
+    }
+  }
+
+  trigger.addEventListener('click', e => {
+    e.stopPropagation();
+    if (root.classList.contains('open')) closeAllSelects();
+    else openMenu(false);
+  });
+
+  trigger.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!root.classList.contains('open')) openMenu(true);
+      else highlightOption(hiIdx + (e.key === 'ArrowDown' ? 1 : -1));
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (root.classList.contains('open')) closeAllSelects();
+      else openMenu(true);
+    }
+  });
+
+  menu.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); highlightOption(hiIdx + 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); highlightOption(hiIdx - 1); }
+    else if (e.key === 'Home') { e.preventDefault(); highlightOption(0); }
+    else if (e.key === 'End') { e.preventDefault(); highlightOption(options.length - 1); }
+    else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (options[hiIdx]) selectValue(options[hiIdx].value);
+    } else if (e.key === 'Escape' || e.key === 'Tab') {
+      closeAllSelects();
+      if (onHover) onHover(val);
+      if (e.key === 'Escape') { e.preventDefault(); trigger.focus(); }
+    }
+  });
+
+  menu.addEventListener('mouseleave', () => { if (onHover) onHover(val); });
+
+  renderTrigger();
+  renderOptions();
+  const api = {
+    root,
+    trigger,
+    setValue(next) { val = next; renderTrigger(); renderOptions(); }
+  };
+  if (typeof mountOrId === 'string') cselects[mountOrId] = api;
+  return api;
+}
+
+function closeAllSelects() {
+  document.querySelectorAll('.cselect.open').forEach(root => {
+    root.classList.remove('open');
+    const tr = root.querySelector('.cselect-trigger');
+    if (tr) tr.setAttribute('aria-expanded', 'false');
+  });
+}
+document.addEventListener('click', closeAllSelects);
+
+function rebuildCustomSelects() {
+  if (!cfg) return;
+  const maxOpts = [
+    { value: 'default', label: t('s_default_name'), desc: t('s_default_sub') },
+    { value: 'opaque', label: t('s_opaque_name'), desc: t('s_opaque_sub') },
+    { value: 'acrylic', label: t('s_acrylic_name'), desc: t('s_acrylic_sub') },
+    { value: 'blur', label: t('s_blur_name'), desc: t('s_blur_sub') },
+    { value: 'liquid_glass', label: t('s_liquid_glass_name'), desc: t('s_liquid_glass_sub') },
+    { value: 'transparent', label: t('s_transparent_name'), desc: t('s_transparent_sub') },
+  ];
+  createCustomSelect('maxStyleSelectMount', maxOpts, cfg.maximized_style, v => {
+    cfg.maximized_style = v;
+    syncGlassCardVisibility();
+    pushConfigDebounced();
+  }, null, true);
+
+  const hasCustom = easings.some(([id]) => id === 'custom');
+  const fullEasings = hasCustom ? easings : [['custom', lang() === 'ru' ? 'Кастомная кривая' : 'Custom curve'], ...easings];
+  const easeOpts = fullEasings.map(([id, label]) => ({
+    value: id,
+    label: id === 'custom' ? (lang() === 'ru' ? 'Кастомная кривая' : 'Custom curve') : label,
+    desc: describeEasing(id, lang()),
+  }));
+  createCustomSelect('animSelectMount', easeOpts, cfg.animation_style, v => {
+    cfg.animation_style = v;
+    renderCurveGraph(v);
+    animateCurveDot(v);
+    pushConfigDebounced();
+  }, hoverId => renderCurveGraph(hoverId), false);
+
+  createCustomSelect('batAnimSelectMount', easeOpts, cfg.on_battery_animation_style, v => {
+    cfg.on_battery_animation_style = v;
+    pushConfigDebounced();
+  }, null, true);
+}
+
+/* Real Optical Liquid Glass Preview Engine (1-to-1 math from src/liquid_glass.rs) */
+function drawStageBackdropToCanvas(ctx, w, h, panX) {
+  ctx.save();
+  ctx.clearRect(0, 0, w, h);
+  if (currentBgPreset === 'wallpaper' && wallpaperImg && wallpaperImg.naturalWidth > 0) {
+    const scaleX = bgMoving ? 1.06 : 1.0;
+    const iw = wallpaperImg.naturalWidth;
+    const ih = wallpaperImg.naturalHeight;
+    const drawW = w * scaleX;
+    const drawH = Math.max(h * scaleX, (drawW * ih) / iw);
+    const dx = (w - drawW) / 2 + panX;
+    const dy = h - drawH; // align bottom strip exactly like CSS background-position: center bottom
+    ctx.drawImage(wallpaperImg, dx, dy, drawW, drawH);
+    ctx.restore();
+    return;
+  }
+
+  const presets = {
+    slate:  { bg: ['#0b1120', '#142038', '#0f172a'], r1: [0.30, 0.35, 'rgba(56,189,248,0.34)'], r2: [0.72, 0.65, 'rgba(99,102,241,0.32)'] },
+    ocean:  { bg: ['#061826', '#0d3b52', '#072235'], r1: [0.25, 0.40, 'rgba(14,165,233,0.48)'], r2: [0.75, 0.50, 'rgba(45,212,191,0.38)'] },
+    sunset: { bg: ['#1b1026', '#3b1d36', '#1d1532'], r1: [0.30, 0.40, 'rgba(251,146,60,0.45)'], r2: [0.72, 0.45, 'rgba(236,72,153,0.38)'] },
+    light:  { bg: ['#dbeafe', '#ede9fe', '#e0f2fe'], r1: [0.25, 0.35, 'rgba(147,197,253,0.58)'], r2: [0.78, 0.55, 'rgba(196,181,253,0.50)'] },
+  };
+  const p = presets[currentBgPreset] || presets.slate;
+  const lg = ctx.createLinearGradient(0, 0, w, h);
+  lg.addColorStop(0, p.bg[0]);
+  lg.addColorStop(0.52, p.bg[1]);
+  lg.addColorStop(1, p.bg[2]);
+  ctx.fillStyle = lg;
+  ctx.fillRect(0, 0, w, h);
+
+  const g1 = ctx.createRadialGradient(w * p.r1[0] + panX, h * p.r1[1], 0, w * p.r1[0] + panX, h * p.r1[1], w * 0.42);
+  g1.addColorStop(0, p.r1[2]);
+  g1.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g1;
+  ctx.fillRect(0, 0, w, h);
+
+  const g2 = ctx.createRadialGradient(w * p.r2[0] + panX, h * p.r2[1], 0, w * p.r2[0] + panX, h * p.r2[1], w * 0.42);
+  g2.addColorStop(0, p.r2[2]);
+  g2.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g2;
+  ctx.fillRect(0, 0, w, h);
+
+  // Crisp diagonal stripes so refraction & chromatic dispersion are unmistakably visible.
+  ctx.strokeStyle = currentBgPreset === 'light' ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.12)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let x = -h * 2 + (panX % 28); x < w + h * 2; x += 28) {
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x - h * 0.46, h);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function sampleBilinearCh(buf, w, maxY, fx, fy, ch) {
+  const x0 = fx | 0;
+  const y0 = fy | 0;
+  const x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+  const y1 = y0 + 1 <= maxY ? y0 + 1 : maxY;
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const i00 = (y0 * w + x0) * 4 + ch;
+  const i10 = (y0 * w + x1) * 4 + ch;
+  const i01 = (y1 * w + x0) * 4 + ch;
+  const i11 = (y1 * w + x1) * 4 + ch;
+  const top = buf[i00] * (1 - tx) + buf[i10] * tx;
+  const bot = buf[i01] * (1 - tx) + buf[i11] * tx;
+  return top * (1 - ty) + bot * ty;
+}
+
+function renderStageGlassCanvas() {
+  const canvas = document.getElementById('stageGlassCanvas');
+  const stage = document.getElementById('previewStage');
+  if (!canvas || !stage || !cfg) return;
+  const w = Math.max(1, Math.round(stage.clientWidth));
+  const h = Math.max(1, Math.round(stage.clientHeight));
+
+  if (cfg.taskbar_style !== 'liquid_glass') {
+    if (canvas.width !== 1 || canvas.height !== 1) {
+      canvas.width = 1;
+      canvas.height = 1;
+    }
+    return;
+  }
+
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    offBgCanvas.width = w;
+    offBgCanvas.height = h;
+    offBlurCanvas.width = w;
+    offBlurCanvas.height = h;
+  }
+
+  const stageRect = stage.getBoundingClientRect();
+  const pills = [];
+  const baseRadius = Math.max(cfg.taskbar_rounding || 0, cfg.taskbar_segments ? 12 : 0);
+
+  if (cfg.taskbar_segments) {
+    for (const id of ['mockStart', 'mockIcons', 'mockTray']) {
+      const el = document.getElementById(id);
+      if (!el || el.classList.contains('mock-hidden')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 6 || r.height < 6) continue;
+      pills.push({
+        x1: Math.max(1, Math.round(r.left - stageRect.left)),
+        y1: Math.max(1, Math.round(r.top - stageRect.top)),
+        x2: Math.min(w - 1, Math.round(r.right - stageRect.left)),
+        y2: Math.min(h - 1, Math.round(r.bottom - stageRect.top)),
+        radius: baseRadius,
+      });
+    }
+  } else {
+    const tb = document.getElementById('mockTaskbar');
+    const r = tb.getBoundingClientRect();
+    pills.push({
+      x1: 0,
+      y1: Math.max(0, Math.round(r.top - stageRect.top)),
+      x2: w,
+      y2: h,
+      radius: cfg.taskbar_rounding || 0,
+    });
+  }
+
+  const panX = bgMoving ? Math.sin(performance.now() * 0.0009) * 32 : 0;
+  const bgCtx = offBgCanvas.getContext('2d', { willReadFrequently: true });
+  drawStageBackdropToCanvas(bgCtx, w, h, panX);
+
+  const blurPx = Math.max(0, cfg.glass_blur || 0) * 1.15;
+  const blurCtx = offBlurCanvas.getContext('2d', { willReadFrequently: true });
+  blurCtx.clearRect(0, 0, w, h);
+  blurCtx.filter = blurPx > 0.2 ? `blur(${blurPx.toFixed(1)}px)` : 'none';
+  blurCtx.drawImage(offBgCanvas, 0, 0);
+  blurCtx.filter = 'none';
+
+  const srcData = blurCtx.getImageData(0, 0, w, h).data;
+  const outCtx = canvas.getContext('2d');
+  const outImg = outCtx.createImageData(w, h);
+  const out = outImg.data;
+
+  const refr = (cfg.glass_refraction || 0) * 0.85;
+  const disp = (cfg.glass_dispersion || 0) * 0.024;
+  const scaleR = Math.max(0, refr * (1 - disp));
+  const scaleG = refr;
+  const scaleB = refr * (1 + disp);
+
+  const tintA = ((cfg.style_color.a || 0) / 255) * 0.45;
+  const tintR = cfg.style_color.r || 0;
+  const tintG = cfg.style_color.g || 0;
+  const tintB = cfg.style_color.b || 0;
+  const specStr = (cfg.glass_specular || 0) / 100;
+  const globalAlpha = (cfg.primary_opacity || 100) / 100;
+  const maxX = w - 1;
+  const maxY = h - 1;
+  const fullRibbon = !cfg.taskbar_segments;
+
+  for (const pill of pills) {
+    const px1 = pill.x1, py1 = pill.y1, px2 = pill.x2, py2 = pill.y2;
+    if (px2 <= px1 || py2 <= py1) continue;
+    const cx = (px1 + px2) * 0.5;
+    const cy = (py1 + py2) * 0.5;
+    const halfW = (px2 - px1) * 0.5;
+    const halfH = (py2 - py1) * 0.5;
+    const r = Math.max(0, Math.min(pill.radius, halfW, halfH));
+    const bezel = Math.max(7, Math.min(20, Math.min(halfW, halfH) * 0.68));
+    const flatRibbon = fullRibbon && pill.radius === 0;
+    const rGrad = Math.min(halfW, halfH, Math.max(6, r));
+
+    for (let y = py1; y < py2; y++) {
+      const fy = y + 0.5 - cy;
+      const rowOff = y * w * 4;
+      const relY = (y - py1) / (py2 - py1);
+      for (let x = px1; x < px2; x++) {
+        const fx = x + 0.5 - cx;
+        let dist, nx, ny;
+        if (flatRibbon) {
+          dist = Math.abs(fy) - halfH;
+          nx = 0;
+          ny = fy < 0 ? -1 : 1;
+        } else {
+          const qx = Math.abs(fx) - (halfW - r);
+          const qy = Math.abs(fy) - (halfH - r);
+          const ox = qx > 0 ? qx : 0;
+          const oy = qy > 0 ? qy : 0;
+          dist = Math.hypot(ox, oy) + Math.min(Math.max(qx, qy), 0) - r;
+
+          const gx = Math.max(0, Math.abs(fx) - (halfW - rGrad));
+          const gy = Math.max(0, Math.abs(fy) - (halfH - rGrad));
+          const glen = Math.hypot(gx, gy);
+          if (glen > 1e-4) {
+            nx = gx / glen;
+            ny = gy / glen;
+          } else {
+            const dx = Math.max(0.001, halfW - Math.abs(fx));
+            const dy = Math.max(0.001, halfH - Math.abs(fy));
+            const wx = 1 / (dx * dx);
+            const wy = 1 / (dy * dy);
+            const inv = 1 / Math.hypot(wx, wy);
+            nx = wx * inv;
+            ny = wy * inv;
+          }
+          if (fx < 0) nx = -nx;
+          if (fy < 0) ny = -ny;
+        }
+
+        if (dist >= 0.75) continue;
+        const aaT = Math.max(0, Math.min(1, (0.75 - dist) / 1.5));
+        const cov = aaT * aaT * (3 - 2 * aaT);
+        const innerD = dist < 0 ? -dist : 0;
+        const depth = Math.min(1, innerD / bezel);
+        const bend = (1 - depth) * (1 - depth);
+
+        const rx = Math.max(0, Math.min(maxX, x - nx * bend * scaleR));
+        const ry = Math.max(0, Math.min(maxY, y - ny * bend * scaleR));
+        const gx2 = Math.max(0, Math.min(maxX, x - nx * bend * scaleG));
+        const gy2 = Math.max(0, Math.min(maxY, y - ny * bend * scaleG));
+        const bx = Math.max(0, Math.min(maxX, x - nx * bend * scaleB));
+        const by = Math.max(0, Math.min(maxY, y - ny * bend * scaleB));
+
+        const rr = sampleBilinearCh(srcData, w, maxY, rx, ry, 0);
+        const gg = sampleBilinearCh(srcData, w, maxY, gx2, gy2, 1);
+        const bb = sampleBilinearCh(srcData, w, maxY, bx, by, 2);
+
+        const luma = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+        let rCol = luma + (rr - luma) * 1.15;
+        let gCol = luma + (gg - luma) * 1.15;
+        let bCol = luma + (bb - luma) * 1.15;
+
+        rCol = rCol * (1 - tintA) + tintR * tintA;
+        gCol = gCol * (1 - tintA) + tintG * tintA;
+        bCol = bCol * (1 - tintA) + tintB * tintA;
+
+        if (tintA < 0.05 && luma > 185) {
+          const dim = Math.min(1, (luma - 185) / 70) * 0.16;
+          rCol *= (1 - dim); gCol *= (1 - dim); bCol *= (1 - dim);
+        }
+
+        const rimIn = Math.pow(1 - Math.min(1, innerD / 2.4), 2);
+        const rim = rimIn * cov;
+        const specDamp = 1 - Math.max(0, Math.min(0.55, (luma - 200) / 80));
+        const topSheen = (Math.max(0, -ny) * 0.72 + Math.max(0, -nx) * 0.28 + 0.15) * rim * 115 * specStr * specDamp;
+        const botCaustic = (Math.max(0, ny) * 0.72 + Math.max(0, nx) * 0.28) * rim * 40 * specStr * specDamp;
+        const bodyGloss = Math.pow(1 - relY, 2) * 14 * specStr * specDamp;
+        const hi = topSheen + botCaustic + bodyGloss;
+
+        const idx = rowOff + x * 4;
+        out[idx] = Math.max(0, Math.min(255, rCol + hi));
+        out[idx + 1] = Math.max(0, Math.min(255, gCol + hi));
+        out[idx + 2] = Math.max(0, Math.min(255, bCol + hi * 1.06));
+        out[idx + 3] = Math.round(Math.max(0, Math.min(1, cov * globalAlpha)) * 255);
+      }
+    }
+  }
+  outCtx.putImageData(outImg, 0, 0);
+}
+
+function scheduleGlassCanvasFrames(durationMs) {
+  glassAnimUntil = Math.max(glassAnimUntil, performance.now() + durationMs);
+  ensureGlassLoop();
+}
+
+function ensureGlassLoop() {
+  if (glassRafId) return;
+  const tick = ts => {
+    glassRafId = 0;
+    if (!cfg || cfg.taskbar_style !== 'liquid_glass') return;
+    if (ts - lastGlassFrameTs >= 30) {
+      lastGlassFrameTs = ts;
+      renderStageGlassCanvas();
+    }
+    if (bgMoving || ts < glassAnimUntil) {
+      glassRafId = requestAnimationFrame(tick);
+    }
+  };
+  glassRafId = requestAnimationFrame(tick);
+}
+
+function renderPreview() {
+  if (!cfg) return;
+  const tb = document.getElementById('mockTaskbar');
+  tb.className = 'mock-taskbar style-' + cfg.taskbar_style + (cfg.taskbar_segments ? ' segmented' : '');
+  tb.style.opacity = (cfg.primary_opacity / 100).toFixed(2);
+  tb.style.borderRadius = (!cfg.taskbar_segments && cfg.taskbar_rounding > 0) ? `${cfg.taskbar_rounding}px` : '0px';
+
+  const { r, g, b, a } = cfg.style_color;
+  tb.style.setProperty('--tb-tint', `rgba(${r},${g},${b},${Math.max(0.28, a / 255).toFixed(2)})`);
+  tb.style.setProperty('--tb-tint-opaque', `rgb(${r},${g},${b})`);
+  tb.style.setProperty('--seg-radius', `${Math.max(cfg.taskbar_rounding, 12)}px`);
+
+  if (cfg.taskbar_segments && cfg.taskbar_style !== 'liquid_glass') {
+    if (cfg.taskbar_style === 'transparent') {
+      tb.style.setProperty('--pill-bg', 'rgba(15, 23, 42, 0.25)');
+      tb.style.setProperty('--pill-backdrop', 'blur(4px)');
+      tb.style.setProperty('--pill-shadow', 'inset 0 1px 0 rgba(255,255,255,0.12)');
+    } else {
+      tb.style.setProperty('--pill-bg', `rgba(${r},${g},${b},${Math.max(0.52, a / 255).toFixed(2)})`);
+      tb.style.setProperty('--pill-backdrop', 'blur(16px)');
+      tb.style.setProperty('--pill-shadow', 'inset 0 1px 0 rgba(255,255,255,0.16), 0 4px 14px rgba(0,0,0,0.28)');
+    }
+  }
+
+  document.getElementById('mockStart').classList.toggle('mock-hidden', cfg.hide_primary_start);
+  document.getElementById('mockTray').classList.toggle('mock-hidden', cfg.hide_primary_tray);
+
+  const iconsEl = document.getElementById('mockIcons');
+  if (iconsEl.childElementCount !== mockIconCount) {
+    iconsEl.innerHTML = '';
+    for (let i = 0; i < mockIconCount; i++) {
+      const dot = document.createElement('div');
+      dot.className = 'mock-app-dot';
+      dot.style.background = APP_COLORS[i % APP_COLORS.length];
+      dot.innerHTML = '<svg width="12" height="12" viewBox="0 0 12 12" fill="#fff"><rect x="2" y="2" width="8" height="8" rx="2"/></svg>';
+      iconsEl.appendChild(dot);
+    }
+  }
+
+  const track = document.getElementById('mockTrack');
+  const stageW = tb.clientWidth || 720;
+  const trackRect = track.getBoundingClientRect();
+  const tbRect = tb.getBoundingClientRect();
+  const iconsW = iconsEl.offsetWidth || (mockIconCount * 30 + 16);
+
+  let targetX = 8;
+  if (!cfg.paused && !cfg.dont_center) {
+    if (cfg.center_in_between) {
+      targetX = (track.clientWidth - iconsW) / 2;
+    } else {
+      const trackOffset = trackRect.left - tbRect.left;
+      targetX = (stageW - iconsW) / 2 - trackOffset;
+    }
+    targetX += cfg.primary_offset * 0.25;
+    targetX = Math.max(4, Math.min(targetX, Math.max(4, track.clientWidth - iconsW - 4)));
+  }
+  const durMs = cfg.animation_style === 'none' ? 0 : Math.min(cfg.animation_speed_ms, 800);
+  iconsEl.style.transitionDuration = `${durMs}ms`;
+  iconsEl.style.transform = `translateX(${Math.round(targetX)}px)`;
+
+  renderStageGlassCanvas();
+  if (cfg.taskbar_style === 'liquid_glass') {
+    scheduleGlassCanvasFrames(durMs + 90);
+  }
+}
+
+/* Custom spline evaluator (1-to-1 with Rust src/easings.rs::eval_custom) */
+function evalCustomCurveJS(t, pts) {
+  const x = Math.max(0, Math.min(1, t));
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  if (!Array.isArray(pts) || !pts.length) return x;
+  const knots = [[0, 0]];
+  for (const p of pts) {
+    if (Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[0] > 0.005 && p[0] < 0.995) {
+      knots.push([p[0], Math.max(-0.35, Math.min(1.35, p[1]))]);
+    }
+  }
+  knots.sort((a, b) => a[0] - b[0]);
+  knots.push([1, 1]);
+
+  const n = knots.length;
+  let seg = 0;
+  while (seg + 2 < n && x > knots[seg + 1][0]) seg++;
+  const p0 = knots[seg], p1 = knots[seg + 1];
+  const dx = Math.max(1e-6, p1[0] - p0[0]);
+  const u = Math.max(0, Math.min(1, (x - p0[0]) / dx));
+
+  const tangent = idx => {
+    if (idx === 0) return (knots[1][1] - knots[0][1]) / Math.max(1e-6, knots[1][0] - knots[0][0]);
+    if (idx + 1 >= n) return (knots[n - 1][1] - knots[n - 2][1]) / Math.max(1e-6, knots[n - 1][0] - knots[n - 2][0]);
+    return (knots[idx + 1][1] - knots[idx - 1][1]) / Math.max(1e-6, knots[idx + 1][0] - knots[idx - 1][0]);
+  };
+  const m0 = tangent(seg) * dx;
+  const m1 = tangent(seg + 1) * dx;
+  const u2 = u * u, u3 = u2 * u;
+  const h00 = 2 * u3 - 3 * u2 + 1;
+  const h10 = u3 - 2 * u2 + u;
+  const h01 = -2 * u3 + 3 * u2;
+  const h11 = u3 - u2;
+  return Math.max(-0.5, Math.min(1.5, h00 * p0[1] + h10 * m0 + h01 * p1[1] + h11 * m1));
+}
+
+function evalEasingJS(name, t) {
+  if (name === 'custom') return evalCustomCurveJS(t, (cfg && cfg.custom_curve) || DEFAULT_CUSTOM_CURVE);
+  t = Math.max(0, Math.min(1, t));
+  const pi = Math.PI;
+  const map = {
+    none: () => 1,
+    linear: x => x,
+    quadeasein: x => x * x,
+    quadeaseout: x => 1 - (1 - x) ** 2,
+    quadeaseinout: x => x < 0.5 ? 2 * x * x : 1 - (-2 * x + 2) ** 2 / 2,
+    cubiceasein: x => x ** 3,
+    cubiceaseout: x => 1 - (1 - x) ** 3,
+    cubiceaseinout: x => x < 0.5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2,
+    quarteasein: x => x ** 4,
+    quarteaseout: x => 1 - (1 - x) ** 4,
+    quarteaseinout: x => x < 0.5 ? 8 * x ** 4 : 1 - (-2 * x + 2) ** 4 / 2,
+    quinteasein: x => x ** 5,
+    quinteaseout: x => 1 - (1 - x) ** 5,
+    quinteaseinout: x => x < 0.5 ? 16 * x ** 5 : 1 - (-2 * x + 2) ** 5 / 2,
+    sineeasein: x => 1 - Math.cos(x * pi / 2),
+    sineeaseout: x => Math.sin(x * pi / 2),
+    sineeaseinout: x => -(Math.cos(pi * x) - 1) / 2,
+    expoeasein: x => x === 0 ? 0 : 2 ** (10 * x - 10),
+    expoeaseout: x => x === 1 ? 1 : 1 - 2 ** (-10 * x),
+    expoeaseinout: x => x === 0 ? 0 : x === 1 ? 1 : x < 0.5 ? 2 ** (20 * x - 10) / 2 : (2 - 2 ** (-20 * x + 10)) / 2,
+    circeasein: x => 1 - Math.sqrt(1 - x * x),
+    circeaseout: x => Math.sqrt(1 - (x - 1) ** 2),
+    circeaseinout: x => x < 0.5 ? (1 - Math.sqrt(1 - (2 * x) ** 2)) / 2 : (Math.sqrt(1 - (-2 * x + 2) ** 2) + 1) / 2,
+    backeasein: x => 2.70158 * x ** 3 - 1.70158 * x ** 2,
+    backeaseout: x => 1 + 2.70158 * (x - 1) ** 3 + 1.70158 * (x - 1) ** 2,
+    backeaseinout: x => x < 0.5 ? ((2 * x) ** 2 * (3.5949095 * 2 * x - 2.5949095)) / 2 : ((2 * x - 2) ** 2 * (3.5949095 * (2 * x - 2) + 2.5949095) + 2) / 2,
+    elasticeaseout: x => x === 0 || x === 1 ? x : 2 ** (-10 * x) * Math.sin((x * 10 - 0.75) * (2 * pi / 3)) + 1,
+    bounceeaseout: x => x < 1 / 2.75 ? 7.5625 * x * x : x < 2 / 2.75 ? 7.5625 * (x -= 1.5 / 2.75) * x + 0.75 : x < 2.5 / 2.75 ? 7.5625 * (x -= 2.25 / 2.75) * x + 0.9375 : 7.5625 * (x -= 2.625 / 2.75) * x + 0.984375,
+  };
+  return (map[name] || map.cubiceaseinout)(t);
+}
+
+function curveToSvg(x, y) {
+  return [CURVE_PAD_X + x * CURVE_W, CURVE_PAD_Y + (1 - y) * CURVE_H];
+}
+function svgToCurve(svg, clientX, clientY) {
+  const r = svg.getBoundingClientRect();
+  const vx = ((clientX - r.left) / r.width) * 244;
+  const vy = ((clientY - r.top) / r.height) * 152;
+  const x = Math.max(0.04, Math.min(0.96, (vx - CURVE_PAD_X) / CURVE_W));
+  const y = Math.max(-0.22, Math.min(1.22, 1 - (vy - CURVE_PAD_Y) / CURVE_H));
+  return [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000];
+}
+
+function ensureCustomCurveArray() {
+  if (!Array.isArray(cfg.custom_curve) || !cfg.custom_curve.length) {
+    cfg.custom_curve = DEFAULT_CUSTOM_CURVE.map(p => [...p]);
+  }
+}
+
+function activateCustomCurveMode() {
+  ensureCustomCurveArray();
+  if (cfg.animation_style !== 'custom') {
+    cfg.animation_style = 'custom';
+    if (cselects.animSelectMount) cselects.animSelectMount.setValue('custom');
+  }
+}
+
+function renderCurveGraph(overrideId) {
+  const svg = document.getElementById('curveSvg');
+  if (!svg || !cfg) return;
+  const style = overrideId || cfg.animation_style;
+  const isCustom = style === 'custom';
+  const pts = [];
+  for (let i = 0; i <= 72; i++) {
+    const t0 = i / 72;
+    const [sx, sy] = curveToSvg(t0, evalEasingJS(style, t0));
+    pts.push(`${sx.toFixed(1)},${sy.toFixed(1)}`);
+  }
+
+  let handlesSvg = '';
+  const ctrl = (cfg.custom_curve && cfg.custom_curve.length) ? cfg.custom_curve : DEFAULT_CUSTOM_CURVE;
+  if (isCustom) {
+    ctrl.forEach((p, idx) => {
+      const [cx, cy] = curveToSvg(p[0], p[1]);
+      handlesSvg += `<circle class="curve-pt${idx === draggingCurveIdx ? ' dragging' : ''}" data-pt-idx="${idx}" tabindex="0" role="slider" aria-label="Point ${idx + 1}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${idx === draggingCurveIdx ? 6.5 : 5.5}" fill="var(--accent)" stroke="var(--surface)" stroke-width="2"/>`;
+    });
+  }
+
+  const [x0, y0] = curveToSvg(0, 0);
+  const [x1, y1] = curveToSvg(1, 1);
+  svg.innerHTML = `
+    <line x1="${x0}" y1="${y0}" x2="${x1}" y2="${y0}" stroke="rgba(148,163,184,0.22)" stroke-width="1"/>
+    <line x1="${x0}" y1="${y1}" x2="${x1}" y2="${y1}" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3 3" stroke-width="1"/>
+    <line x1="${x0}" y1="${y0}" x2="${x1}" y2="${y1}" stroke="rgba(148,163,184,0.10)" stroke-dasharray="2 4" stroke-width="1"/>
+    <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${pts.join(' ')}"/>
+    <circle cx="${x0}" cy="${y0}" r="3" fill="var(--ink-3)"/>
+    <circle cx="${x1}" cy="${y1}" r="3" fill="var(--ink-3)"/>
+    <circle id="curveDot" cx="${x0}" cy="${y0}" r="4.5" fill="var(--accent)"/>
+    ${handlesSvg}`;
+
+  const customBtn = document.getElementById('btnUseCustomCurve');
+  if (customBtn) customBtn.classList.toggle('btn-primary', cfg.animation_style === 'custom');
+}
+
+function animateCurveDot(overrideId) {
+  const dot = document.getElementById('curveDot');
+  if (!dot || !cfg) return;
+  const style = overrideId || cfg.animation_style;
+  const dur = Math.max(120, Math.min(cfg.animation_speed_ms, 1000));
+  const start = performance.now();
+  function frame(now) {
+    const p = Math.min(1, (now - start) / dur);
+    const [sx, sy] = curveToSvg(p, evalEasingJS(style, p));
+    dot.setAttribute('cx', sx.toFixed(1));
+    dot.setAttribute('cy', sy.toFixed(1));
+    if (p < 1) requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+function bindCurveEditor() {
+  const svg = document.getElementById('curveSvg');
+  if (!svg) return;
+
+  svg.addEventListener('pointerdown', e => {
+    if (!cfg || e.button !== 0) return;
+    const ptEl = e.target.closest('.curve-pt');
+    if (ptEl) {
+      activateCustomCurveMode();
+      draggingCurveIdx = Number(ptEl.dataset.ptIdx);
+      svg.setPointerCapture(e.pointerId);
+      renderCurveGraph('custom');
+      return;
+    }
+    // Click on empty graph area adds a new control point and enters custom mode.
+    activateCustomCurveMode();
+    if (cfg.custom_curve.length >= 12) return;
+    const [nx, ny] = svgToCurve(svg, e.clientX, e.clientY);
+    if (cfg.custom_curve.some(p => Math.abs(p[0] - nx) < 0.035)) return;
+    cfg.custom_curve.push([nx, ny]);
+    cfg.custom_curve.sort((a, b) => a[0] - b[0]);
+    draggingCurveIdx = cfg.custom_curve.findIndex(p => p[0] === nx && p[1] === ny);
+    svg.setPointerCapture(e.pointerId);
+    renderCurveGraph('custom');
+    pushConfigDebounced();
+  });
+
+  svg.addEventListener('pointermove', e => {
+    if (draggingCurveIdx < 0 || !cfg) return;
+    const [nx, ny] = svgToCurve(svg, e.clientX, e.clientY);
+    const pts = cfg.custom_curve;
+    const minX = draggingCurveIdx > 0 ? pts[draggingCurveIdx - 1][0] + 0.03 : 0.04;
+    const maxX = draggingCurveIdx + 1 < pts.length ? pts[draggingCurveIdx + 1][0] - 0.03 : 0.96;
+    pts[draggingCurveIdx] = [Math.max(minX, Math.min(maxX, nx)), ny];
+    renderCurveGraph('custom');
+    pushConfigDebounced();
+  });
+
+  const endDrag = () => {
+    if (draggingCurveIdx >= 0) {
+      draggingCurveIdx = -1;
+      renderCurveGraph('custom');
+      animateCurveDot('custom');
+    }
+  };
+  svg.addEventListener('pointerup', endDrag);
+  svg.addEventListener('pointercancel', endDrag);
+
+  const removePoint = idx => {
+    if (!cfg || cfg.custom_curve.length <= 1) return;
+    cfg.custom_curve.splice(idx, 1);
+    renderCurveGraph('custom');
+    pushConfigDebounced();
+  };
+  svg.addEventListener('contextmenu', e => {
+    const ptEl = e.target.closest('.curve-pt');
+    if (ptEl) {
+      e.preventDefault();
+      removePoint(Number(ptEl.dataset.ptIdx));
+    }
+  });
+  svg.addEventListener('dblclick', e => {
+    const ptEl = e.target.closest('.curve-pt');
+    if (ptEl) {
+      e.preventDefault();
+      removePoint(Number(ptEl.dataset.ptIdx));
+    }
+  });
+
+  svg.addEventListener('keydown', e => {
+    const ptEl = e.target.closest('.curve-pt');
+    if (!ptEl || !cfg) return;
+    const idx = Number(ptEl.dataset.ptIdx);
+    const pts = cfg.custom_curve;
+    if (!pts[idx]) return;
+    const step = e.shiftKey ? 0.05 : 0.02;
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      removePoint(idx);
+      return;
+    }
+    let [px, py] = pts[idx];
+    if (e.key === 'ArrowLeft') px -= step;
+    else if (e.key === 'ArrowRight') px += step;
+    else if (e.key === 'ArrowUp') py += step;
+    else if (e.key === 'ArrowDown') py -= step;
+    else return;
+    e.preventDefault();
+    const minX = idx > 0 ? pts[idx - 1][0] + 0.03 : 0.04;
+    const maxX = idx + 1 < pts.length ? pts[idx + 1][0] - 0.03 : 0.96;
+    pts[idx] = [Math.max(minX, Math.min(maxX, px)), Math.max(-0.22, Math.min(1.22, py))];
+    renderCurveGraph('custom');
+    const nextPt = svg.querySelector(`.curve-pt[data-pt-idx="${idx}"]`);
+    if (nextPt) nextPt.focus();
+    pushConfigDebounced();
+  });
+
+  document.getElementById('btnUseCustomCurve').addEventListener('click', () => {
+    activateCustomCurveMode();
+    renderCurveGraph('custom');
+    animateCurveDot('custom');
+    pushConfigDebounced();
+  });
+  document.getElementById('btnResetCurve').addEventListener('click', () => {
+    cfg.custom_curve = DEFAULT_CUSTOM_CURVE.map(p => [...p]);
+    activateCustomCurveMode();
+    renderCurveGraph('custom');
+    animateCurveDot('custom');
+    pushConfigDebounced();
+    showToast(t('toast_curve_reset'));
+  });
+}
+
+function renderSkipChips() {
+  if (!cfg) return;
+  const box = document.getElementById('skipChips');
+  box.innerHTML = '';
+  if (!cfg.skip_resolutions.length) {
+    box.innerHTML = `<span class="row-hint">${t('skip_empty')}</span>`;
+    return;
+  }
+  for (const w of cfg.skip_resolutions) {
+    const el = document.createElement('span');
+    el.className = 'chip';
+    el.innerHTML = `${w} px <button type="button" aria-label="Remove">×</button>`;
+    el.querySelector('button').addEventListener('click', () => {
+      cfg.skip_resolutions = cfg.skip_resolutions.filter(x => x !== w);
+      renderSkipChips();
+      pushConfigDebounced();
+    });
+    box.appendChild(el);
+  }
+}
+
+function updateAnimRefreshDesc() {
+  const el = document.getElementById('animRefreshDesc');
+  if (!el) return;
+  if (displays.length > 0) {
+    const hzs = [...new Set(displays.map(d => d.refresh_hz).filter(Boolean))].sort((a, b) => b - a);
+    if (hzs.length) {
+      el.textContent = t('anim_desc_auto', { hz: hzs.map(h => `${h} ${t('unit_hz')}`).join(' / ') });
+      return;
+    }
+  }
+  el.textContent = t('anim_desc_generic');
+}
+
+function updateTopologyHighlight() {
+  document.querySelectorAll('#topoGrid .topo-btn').forEach(btn => {
+    const act = btn.dataset.topo === displayTopology;
+    btn.classList.toggle('active', act);
+    btn.setAttribute('aria-pressed', act ? 'true' : 'false');
+  });
+}
+
+function renderDisplays() {
+  const grid = document.getElementById('monGrid');
+  if (!grid) return;
+  const telemMap = new Map((telemetry && telemetry.monitors || []).map(m => [m.name, m]));
+
+  if (!displays.length && !(telemetry && telemetry.monitors && telemetry.monitors.length)) {
+    grid.innerHTML = `<span class="row-hint">${t('mon_empty')}</span>`;
+    return;
+  }
+
+  const list = displays.length ? displays : (telemetry.monitors || []).map(m => ({
+    device_name: m.name,
+    friendly_name: m.name.replace('\\\\.\\', ''),
+    connector: '',
+    is_primary: m.is_primary,
+    width: m.screen_width,
+    height: m.screen_height,
+    refresh_hz: 0,
+    available_hz: [],
+    available_resolutions: [],
+    scale_pct: 100,
+    available_scales: [],
+    bits_per_channel: 8,
+    color_encoding: 'RGB',
+    hdr_supported: false,
+    hdr_enabled: false,
+    gpu_name: '',
+    vram_mb: 0,
+    shared_ram_mb: 0,
+  }));
+
+  grid.innerHTML = '';
+  for (const d of list) {
+    const tm = telemMap.get(d.device_name);
+    const shortDev = d.device_name.replace('\\\\.\\', '');
+    const colorEnc = d.color_encoding || 'RGB';
+    const colorMeta = `${colorEnc} · ${d.bits_per_channel || 8}-bit · ${d.hdr_enabled ? 'HDR' : 'SDR'}`;
+    const vramText = d.vram_mb >= 1024
+      ? `${(d.vram_mb / 1024).toFixed(1).replace(/\.0$/, '')} ${t('unit_gb')}`
+      : (d.vram_mb > 0 ? `${d.vram_mb} ${t('unit_mb')}` : '');
+
+    const card = document.createElement('div');
+    card.className = 'mon-card';
+    card.innerHTML = `
+      <div class="mon-top">
+        <div>
+          <div class="mon-name">${d.friendly_name || shortDev}</div>
+          <div class="mon-sub">${shortDev}${d.connector ? ' · ' + d.connector : ''}</div>
+        </div>
+        <span class="mon-tag ${d.is_primary ? '' : 'muted'}">${d.is_primary ? t('mon_primary') : t('mon_secondary')}</span>
+      </div>
+      <div class="mon-stats">
+        <div class="mon-stat">${t('mon_res')}<strong>${d.width}×${d.height}</strong></div>
+        <div class="mon-stat">${t('mon_scale')}<strong>${d.scale_pct || 100} %</strong></div>
+        <div class="mon-stat">${t('mon_hz')}<strong>${d.refresh_hz ? `${d.refresh_hz} ${t('unit_hz')}` : '—'}</strong></div>
+        ${tm ? `<div class="mon-stat">${t('mon_icons')}<strong>${tm.icons_span} px</strong></div>
+                <div class="mon-stat">${t('mon_pos')}<strong>${tm.current_pos} px</strong></div>` : ''}
+      </div>`;
+
+    // Resolution selector (.cselect)
+    const resList = Array.isArray(d.available_resolutions) ? d.available_resolutions : [];
+    const curResKey = `${d.width}x${d.height}`;
+    if (resList.length > 1) {
+      const resWrap = document.createElement('div');
+      resWrap.className = 'mon-field';
+      resWrap.innerHTML = `<span class="mon-field-lbl">${t('mon_res')}</span>`;
+      const mount = document.createElement('div');
+      resWrap.appendChild(mount);
+      card.appendChild(resWrap);
+
+      const resOpts = resList.map(r => {
+        const maxHz = r.hz_list && r.hz_list.length ? Math.max(...r.hz_list) : 0;
+        return {
+          value: `${r.width}x${r.height}`,
+          label: `${r.width} × ${r.height}${maxHz ? ` (до ${maxHz} ${t('unit_hz')})` : ''}`.replace('до ', lang() === 'ru' ? 'до ' : 'up to '),
+          desc: '',
+          raw: r,
+        };
+      });
+      createCustomSelect(mount, resOpts, curResKey, nextKey => {
+        if (pendingDisplay || nextKey === curResKey) return;
+        const found = resList.find(r => `${r.width}x${r.height}` === nextKey);
+        if (!found) return;
+        const hzs = found.hz_list && found.hz_list.length ? found.hz_list : [d.refresh_hz || 60];
+        const targetHz = hzs.includes(d.refresh_hz) ? d.refresh_hz : Math.max(...hzs);
+        post({
+          type: 'set_display_mode',
+          device_name: d.device_name,
+          friendly_name: d.friendly_name || shortDev,
+          width: found.width,
+          height: found.height,
+          hz: targetHz,
+        });
+      }, null, false, true);
+    }
+
+    // Refresh rate pills for the current resolution
+    const curResObj = resList.find(r => r.width === d.width && r.height === d.height);
+    const hzList = (curResObj && curResObj.hz_list && curResObj.hz_list.length)
+      ? curResObj.hz_list
+      : (d.available_hz || []);
+    if (hzList.length > 1) {
+      const hzField = document.createElement('div');
+      hzField.className = 'mon-field';
+      hzField.innerHTML = `<span class="mon-field-lbl">${t('mon_hz')}</span>`;
+      const hzRow = document.createElement('div');
+      hzRow.className = 'mon-hz-row';
+      for (const hz of hzList.slice(-7)) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'hz-pill' + (hz === d.refresh_hz ? ' active' : '');
+        b.textContent = `${hz} ${t('unit_hz')}`;
+        b.addEventListener('click', () => {
+          if (pendingDisplay || hz === d.refresh_hz) return;
+          post({
+            type: 'set_display_mode',
+            device_name: d.device_name,
+            friendly_name: d.friendly_name || shortDev,
+            width: d.width,
+            height: d.height,
+            hz,
+          });
+        });
+        hzRow.appendChild(b);
+      }
+      bindPillArrowNav(hzRow, '.hz-pill');
+      hzField.appendChild(hzRow);
+      card.appendChild(hzField);
+    }
+
+    // Native DPI scaling pills
+    const scales = Array.isArray(d.available_scales) ? d.available_scales : [];
+    if (scales.length > 1) {
+      const scField = document.createElement('div');
+      scField.className = 'mon-field';
+      scField.innerHTML = `<span class="mon-field-lbl">${t('mon_scale')}</span>`;
+      const scRow = document.createElement('div');
+      scRow.className = 'mon-scale-row';
+      for (const pct of scales) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'hz-pill' + (pct === d.scale_pct ? ' active' : '');
+        b.textContent = `${pct}%`;
+        b.addEventListener('click', () => {
+          if (pct === d.scale_pct) return;
+          post({ type: 'set_display_scale', device_name: d.device_name, scale_pct: pct });
+        });
+        scRow.appendChild(b);
+      }
+      bindPillArrowNav(scRow, '.hz-pill');
+      scField.appendChild(scRow);
+      card.appendChild(scField);
+    }
+
+    // Color depth & native HDR toggle
+    const hdrRow = document.createElement('div');
+    hdrRow.className = 'mon-hdr-row';
+    if (d.hdr_supported) {
+      hdrRow.innerHTML = `
+        <div><div style="font-weight:600">${t('mon_hdr_label')}</div><div class="mon-hdr-meta">${colorMeta}</div></div>
+        <label class="switch"><input type="checkbox" ${d.hdr_enabled ? 'checked' : ''} /><span class="switch-track"></span></label>`;
+      hdrRow.querySelector('input').addEventListener('change', e => {
+        post({ type: 'set_display_hdr', device_name: d.device_name, enabled: e.target.checked });
+      });
+    } else {
+      hdrRow.innerHTML = `
+        <div><div style="font-weight:500">${t('mon_color')}</div><div class="mon-hdr-meta">${colorEnc} · ${d.bits_per_channel || 8}-bit</div></div>
+        <span class="mon-tag muted">${t('mon_hdr_unavail')}</span>`;
+    }
+    card.appendChild(hdrRow);
+
+    if (d.gpu_name) {
+      const gpuEl = document.createElement('div');
+      gpuEl.className = 'mon-gpu';
+      gpuEl.innerHTML = `<span>${d.gpu_name}</span>${vramText ? `<span>${t('mon_vram')}: <strong>${vramText}</strong></span>` : ''}`;
+      card.appendChild(gpuEl);
+    }
+
+    grid.appendChild(card);
+  }
+}
+
+/* Pending Display Change Confirmation Modal (10s countdown) */
+function updatePendingModalText() {
+  if (!pendingDisplay) return;
+  document.getElementById('modalDesc').textContent = t('confirm_disp_desc', { s: pendingRemaining });
+  document.getElementById('modalSummary').textContent = pendingDisplay.summary || '';
+  const total = Math.max(1, pendingDisplay.timeout_sec || 10);
+  document.getElementById('modalBarFill').style.width = `${Math.max(0, (pendingRemaining / total) * 100)}%`;
+}
+
+function closePendingModal() {
+  clearInterval(pendingCountdownTimer);
+  pendingCountdownTimer = null;
+  pendingDisplay = null;
+  document.getElementById('displayConfirmModal').classList.remove('open');
+}
+
+function openPendingModal(prompt) {
+  closePendingModal();
+  pendingDisplay = prompt;
+  pendingRemaining = Math.max(1, prompt.timeout_sec || 10);
+  updatePendingModalText();
+  document.getElementById('displayConfirmModal').classList.add('open');
+  setTimeout(() => document.getElementById('btnKeepDisp').focus(), 40);
+
+  pendingCountdownTimer = setInterval(() => {
+    pendingRemaining -= 1;
+    if (pendingRemaining <= 0) {
+      closePendingModal();
+      post({ type: 'revert_display_change' });
+      return;
+    }
+    updatePendingModalText();
+  }, 1000);
+}
+
+function updatePauseButton() {
+  const btn = document.getElementById('btnPauseTop');
+  if (!btn || !cfg) return;
+  if (pauseBusy) {
+    btn.disabled = true;
+    const lbl = cfg.paused ? t('status_pausing') : t('status_resuming');
+    btn.innerHTML = `<svg class="spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.2-8.56"/></svg><span>${lbl}</span>`;
+  } else {
+    btn.disabled = false;
+    btn.textContent = cfg.paused ? t('btn_resume') : t('btn_pause');
+  }
+}
+
+function updateSliderLabels() {
+  if (!cfg) return;
+  const ms = t('unit_ms');
+  const sc = t('unit_sec');
+  document.getElementById('vGlassRefr').textContent = `${cfg.glass_refraction} px`;
+  document.getElementById('vGlassDisp').textContent = `${cfg.glass_dispersion}`;
+  document.getElementById('vGlassBlur').textContent = `${cfg.glass_blur} px`;
+  document.getElementById('vGlassSpec').textContent = `${cfg.glass_specular} %`;
+  document.getElementById('vTintAlpha').textContent = `${Math.round(cfg.style_color.a / 2.55)} %`;
+  document.getElementById('vRounding').textContent = `${cfg.taskbar_rounding} px`;
+  document.getElementById('vPrimOp').textContent = `${cfg.primary_opacity} %`;
+  document.getElementById('vSecOp').textContent = `${cfg.secondary_opacity} %`;
+  document.getElementById('vPrimOff').textContent = `${cfg.primary_offset} px`;
+  document.getElementById('vSecOff').textContent = `${cfg.secondary_offset} px`;
+  document.getElementById('vAnimSpeed').textContent = `${cfg.animation_speed_ms} ${ms}`;
+  document.getElementById('vRefresh').textContent = `${cfg.refresh_rate_ms} ${ms}`;
+  document.getElementById('vBatRefresh').textContent = `${cfg.on_battery_refresh_ms} ${ms}`;
+  document.getElementById('vStartDelay').textContent = `${cfg.startup_delay_sec} ${sc}`;
+  const warmth = cfg.night_light_warmth ?? 45;
+  const bright = cfg.night_light_brightness ?? 100;
+  document.getElementById('vNightWarmth').textContent = `${warmth} % · ${warmthToKelvin(warmth)}K`;
+  document.getElementById('vNightBright').textContent = `${bright} %`;
+}
+
+function renderTelemetry(tm) {
+  telemetry = tm;
+  const running = tm && tm.running;
+  const paused = tm && tm.paused;
+  const ramMb = tm && tm.daemon_ram_kb ? `${(tm.daemon_ram_kb / 1024).toFixed(1)} ${t('unit_mb')}` : '—';
+  const monCount = (tm && tm.monitors && tm.monitors.length) || 0;
+
+  const statusText = !running ? t('status_off') : (paused ? t('status_paused') : t('status_active'));
+  const dotCls = 'status-dot' + (!running ? ' off' : (paused ? ' paused' : ''));
+
+  document.getElementById('dotStatus').className = dotCls;
+  document.getElementById('dotTop').className = dotCls;
+  document.getElementById('txtStatus').textContent = statusText;
+  document.getElementById('txtTopState').textContent = statusText;
+  document.getElementById('chipState').className = 'tb-chip ' + (!running ? '' : (paused ? 'paused' : 'ok'));
+  document.getElementById('txtRam').textContent = ramMb;
+  document.getElementById('chipRam').textContent = ramMb;
+  document.getElementById('chipMonitors').textContent = t('chip_monitors', { n: monCount });
+  document.getElementById('txtDaemonSub').textContent = running ? t('daemon_sub', { pid: tm.daemon_pid || 0, n: monCount }) : t('status_off');
+
+  const hookChip = document.getElementById('chipHook');
+  if (running && tm.hook_status === 'active') {
+    hookChip.style.display = 'inline-flex';
+    hookChip.textContent = t('chip_hook_on', { n: tm.hook_override_count || 0 });
+  } else if (running && tm.hook_status === 'attaching') {
+    hookChip.style.display = 'inline-flex';
+    hookChip.textContent = t('chip_hook_wait');
+  } else {
+    hookChip.style.display = 'none';
+  }
+
+  document.getElementById('legacyAlert').style.display = (tm && tm.legacy_taskbarx_running) ? 'flex' : 'none';
+
+  if (Date.now() > autostartLockUntil && tm) {
+    document.getElementById('autostartToggle').checked = !!tm.autostart_enabled;
+    if (tm.autostart_enabled && tm.autostart_delay_sec > 0) {
+      document.getElementById('startupDelay').value = tm.autostart_delay_sec;
+      document.getElementById('vStartDelay').textContent = `${tm.autostart_delay_sec} ${t('unit_sec')}`;
+    }
+  }
+
+  if (cfg && running && !pauseBusy) {
+    cfg.paused = paused;
+    updatePauseButton();
+  }
+  renderDisplays();
+}
+
+function hydrateControls() {
+  if (!cfg) return;
+  document.documentElement.setAttribute('data-theme', cfg.ui_theme || 'dark');
+  document.getElementById('btnThemeDark').classList.toggle('active', cfg.ui_theme !== 'light');
+  document.getElementById('btnThemeLight').classList.toggle('active', cfg.ui_theme === 'light');
+
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+
+  setVal('glassRefr', cfg.glass_refraction);
+  setVal('glassDisp', cfg.glass_dispersion);
+  setVal('glassBlur', cfg.glass_blur);
+  setVal('glassSpec', cfg.glass_specular);
+  setVal('styleHex', rgbToHex(cfg.style_color.r, cfg.style_color.g, cfg.style_color.b));
+  setVal('tintAlpha', Math.round(cfg.style_color.a / 2.55));
+  setVal('taskbarRounding', cfg.taskbar_rounding);
+  setChk('taskbarSegments', cfg.taskbar_segments);
+  setVal('primaryOpacity', cfg.primary_opacity);
+  setVal('secondaryOpacity', cfg.secondary_opacity);
+  setChk('defaultOnMax', cfg.default_style_on_maximized);
+
+  setChk('dontCenter', cfg.dont_center);
+  setChk('centerInBetween', cfg.center_in_between);
+  setChk('centerPrimaryOnly', cfg.center_primary_only);
+  setChk('centerSecondaryOnly', cfg.center_secondary_only);
+  setVal('primaryOffset', cfg.primary_offset);
+  setVal('secondaryOffset', cfg.secondary_offset);
+  setChk('revertBeyondTray', cfg.revert_beyond_tray);
+  setChk('fixToolbars', cfg.fix_toolbars_on_tray_change);
+  setChk('mirrorTraySecondary', cfg.mirror_tray_to_secondary);
+  setChk('hidePrimStart', cfg.hide_primary_start);
+  setChk('hideSecStart', cfg.hide_secondary_start);
+  setChk('hidePrimTray', cfg.hide_primary_tray);
+  setChk('hideSecTray', cfg.hide_secondary_tray);
+
+  setVal('animSpeed', cfg.animation_speed_ms);
+  setVal('refreshRate', cfg.refresh_rate_ms);
+  setVal('batteryRefreshRate', cfg.on_battery_refresh_ms);
+  setChk('pauseFullscreen', cfg.pause_on_fullscreen);
+  setChk('showTrayIcon', cfg.show_tray_icon);
+  setVal('startupDelay', cfg.startup_delay_sec);
+  setChk('nightLightToggle', cfg.night_light_enabled);
+  setVal('nightLightWarmth', cfg.night_light_warmth ?? 45);
+  setVal('nightLightBrightness', cfg.night_light_brightness ?? 100);
+
+  ensureCustomCurveArray();
+  applyTranslations();
+  syncGlassCardVisibility();
+  syncGlassFpsPills();
+  renderCurveGraph();
+  renderPreview();
+}
+
+function activateTab(tabId, focusBtn = false) {
+  const btns = [...document.querySelectorAll('.nav-btn')];
+  btns.forEach(b => {
+    const isAct = b.dataset.tab === tabId;
+    b.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    b.tabIndex = isAct ? 0 : -1;
+    if (isAct && focusBtn) b.focus();
+  });
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  const target = document.getElementById('tab-' + tabId);
+  if (target) target.classList.add('active');
+}
+
+function setStageBackground(preset) {
+  currentBgPreset = preset;
+  document.querySelectorAll('.bg-pill').forEach(b => b.classList.toggle('active', b.dataset.bg === preset));
+  const bgEl = document.getElementById('stageBg');
+  const gridEl = document.getElementById('stageGrid');
+  bgEl.className = 'stage-bg preset-' + preset;
+  if (preset === 'wallpaper') {
+    gridEl.style.opacity = '0';
+    if (previewAssets.wallpaper_data_url) {
+      bgEl.style.backgroundImage = `url("${previewAssets.wallpaper_data_url}")`;
+    } else {
+      bgEl.style.backgroundImage = '';
+      showToast(t('toast_wp_loading'));
+      post({ type: 'refresh_preview_assets' });
+    }
+  } else {
+    bgEl.style.backgroundImage = '';
+    gridEl.style.opacity = '1';
+  }
+  renderStageGlassCanvas();
+}
+
+function bindEvents() {
+  // Clickable toast dismiss
+  document.getElementById('toast').addEventListener('click', hideToast);
+  document.getElementById('toastClose').addEventListener('click', e => { e.stopPropagation(); hideToast(); });
+
+  // Global Escape handler (modal -> cselect -> toast) + Enter toggles checkboxes
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      if (pendingDisplay) {
+        e.preventDefault();
+        closePendingModal();
+        post({ type: 'revert_display_change' });
+      } else if (document.querySelector('.cselect.open')) {
+        closeAllSelects();
+      } else if (document.getElementById('toast').classList.contains('show')) {
+        hideToast();
+      }
+    } else if (e.key === 'Enter' && document.activeElement && document.activeElement.type === 'checkbox') {
+      e.preventDefault();
+      document.activeElement.click();
+    }
+  });
+
+  // Custom titlebar drag & window controls
+  const dragArea = document.getElementById('tbDrag');
+  dragArea.addEventListener('mousedown', e => {
+    if (e.button === 0 && !e.target.closest('button')) post({ type: 'drag_window' });
+  });
+  dragArea.addEventListener('dblclick', e => {
+    if (!e.target.closest('button')) post({ type: 'toggle_maximize' });
+  });
+  document.getElementById('btnWinMin').addEventListener('click', () => post({ type: 'minimize_window' }));
+  document.getElementById('btnWinMax').addEventListener('click', () => post({ type: 'toggle_maximize' }));
+  document.getElementById('btnWinClose').addEventListener('click', () => post({ type: 'close_window' }));
+
+  // Language switcher + pill arrows
+  const setLang = code => {
+    if (!cfg || cfg.ui_lang === code) return;
+    cfg.ui_lang = code;
+    applyTranslations();
+    post({ type: 'set_lang', lang: code });
+  };
+  document.getElementById('btnLangRu').addEventListener('click', () => setLang('ru'));
+  document.getElementById('btnLangEn').addEventListener('click', () => setLang('en'));
+  bindPillArrowNav(document.querySelector('.lang-switch'), '.lang-btn');
+
+  // Tabs click + ArrowUp / ArrowDown switch tabs, ArrowRight enters panel content
+  const navBtns = [...document.querySelectorAll('.nav-btn')];
+  navBtns.forEach(btn => btn.addEventListener('click', () => activateTab(btn.dataset.tab)));
+  document.getElementById('tabList').addEventListener('keydown', e => {
+    const idx = navBtns.findIndex(b => b.getAttribute('aria-selected') === 'true');
+    if (idx < 0) return;
+    const compactNav = window.innerWidth <= 760;
+    if (e.key === 'ArrowDown' || (compactNav && e.key === 'ArrowRight')) {
+      e.preventDefault();
+      activateTab(navBtns[(idx + 1) % navBtns.length].dataset.tab, true);
+    } else if (e.key === 'ArrowUp' || (compactNav && e.key === 'ArrowLeft')) {
+      e.preventDefault();
+      activateTab(navBtns[(idx - 1 + navBtns.length) % navBtns.length].dataset.tab, true);
+    } else if (!compactNav && e.key === 'ArrowRight') {
+      e.preventDefault();
+      const panel = document.querySelector('.panel.active');
+      const first = panel && panel.querySelector('button:not(:disabled), input:not(:disabled), [tabindex="0"]');
+      if (first) first.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      activateTab(navBtns[0].dataset.tab, true);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      activateTab(navBtns[navBtns.length - 1].dataset.tab, true);
+    }
+  });
+
+  // Smooth animated theme switch
+  const setTheme = theme => {
+    if (!cfg) return;
+    cfg.ui_theme = theme;
+    document.documentElement.classList.add('theme-animating');
+    document.documentElement.setAttribute('data-theme', theme);
+    document.getElementById('btnThemeDark').classList.toggle('active', theme === 'dark');
+    document.getElementById('btnThemeLight').classList.toggle('active', theme === 'light');
+    clearTimeout(setTheme._t);
+    setTheme._t = setTimeout(() => document.documentElement.classList.remove('theme-animating'), 280);
+    post({ type: 'set_theme', theme });
+  };
+  document.getElementById('btnThemeDark').addEventListener('click', () => setTheme('dark'));
+  document.getElementById('btnThemeLight').addEventListener('click', () => setTheme('light'));
+  bindPillArrowNav(document.querySelector('.theme-row'), '.theme-opt');
+
+  // Preview background presets & motion toggle
+  document.querySelectorAll('.bg-pill').forEach(btn => {
+    btn.addEventListener('click', () => setStageBackground(btn.dataset.bg));
+  });
+  bindPillArrowNav(document.getElementById('bgPills'), '.bg-pill');
+
+  document.getElementById('btnMoveBg').addEventListener('click', () => {
+    bgMoving = !bgMoving;
+    document.getElementById('btnMoveBg').classList.toggle('active', bgMoving);
+    document.getElementById('previewStage').classList.toggle('moving', bgMoving);
+    if (bgMoving) ensureGlassLoop();
+    else renderStageGlassCanvas();
+  });
+
+  // Liquid Glass backdrop refresh FPS pills
+  document.querySelectorAll('#glassFpsPills .fps-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!cfg) return;
+      cfg.glass_fps = Number(btn.dataset.fps);
+      syncGlassFpsPills();
+      pushConfigDebounced();
+    });
+  });
+  bindPillArrowNav(document.getElementById('glassFpsPills'), '.fps-pill');
+
+  // Sliders
+  const bindRange = (id, key) => {
+    document.getElementById(id).addEventListener('input', e => {
+      cfg[key] = Number(e.target.value);
+      updateSliderLabels();
+      pushConfigDebounced();
+    });
+  };
+  bindRange('glassRefr', 'glass_refraction');
+  bindRange('glassDisp', 'glass_dispersion');
+  bindRange('glassBlur', 'glass_blur');
+  bindRange('glassSpec', 'glass_specular');
+  bindRange('taskbarRounding', 'taskbar_rounding');
+  bindRange('primaryOpacity', 'primary_opacity');
+  bindRange('secondaryOpacity', 'secondary_opacity');
+  bindRange('primaryOffset', 'primary_offset');
+  bindRange('secondaryOffset', 'secondary_offset');
+  bindRange('animSpeed', 'animation_speed_ms');
+  bindRange('refreshRate', 'refresh_rate_ms');
+  bindRange('batteryRefreshRate', 'on_battery_refresh_ms');
+
+  // Tint color
+  document.getElementById('styleHex').addEventListener('input', e => {
+    const { r, g, b } = hexToRgb(e.target.value);
+    cfg.style_color.r = r; cfg.style_color.g = g; cfg.style_color.b = b;
+    renderStyleGrid();
+    pushConfigDebounced();
+  });
+  document.getElementById('tintAlpha').addEventListener('input', e => {
+    cfg.style_color.a = Math.round(Number(e.target.value) * 2.55);
+    updateSliderLabels();
+    pushConfigDebounced();
+  });
+
+  // Checkboxes
+  const bindCheck = (id, key, after) => {
+    document.getElementById(id).addEventListener('change', e => {
+      cfg[key] = e.target.checked;
+      if (after) after(e.target.checked);
+      pushConfigDebounced();
+    });
+  };
+  bindCheck('taskbarSegments', 'taskbar_segments');
+  bindCheck('defaultOnMax', 'default_style_on_maximized', () => syncGlassCardVisibility());
+  bindCheck('dontCenter', 'dont_center');
+  bindCheck('centerInBetween', 'center_in_between');
+  bindCheck('centerPrimaryOnly', 'center_primary_only', v => { if (v) { cfg.center_secondary_only = false; document.getElementById('centerSecondaryOnly').checked = false; } });
+  bindCheck('centerSecondaryOnly', 'center_secondary_only', v => { if (v) { cfg.center_primary_only = false; document.getElementById('centerPrimaryOnly').checked = false; } });
+  bindCheck('revertBeyondTray', 'revert_beyond_tray');
+  bindCheck('fixToolbars', 'fix_toolbars_on_tray_change');
+  bindCheck('mirrorTraySecondary', 'mirror_tray_to_secondary');
+  bindCheck('hidePrimStart', 'hide_primary_start');
+  bindCheck('hideSecStart', 'hide_secondary_start');
+  bindCheck('hidePrimTray', 'hide_primary_tray');
+  bindCheck('hideSecTray', 'hide_secondary_tray');
+  bindCheck('pauseFullscreen', 'pause_on_fullscreen');
+  bindCheck('showTrayIcon', 'show_tray_icon');
+
+  // Interactive custom curve editor
+  bindCurveEditor();
+
+  // Test motion button
+  document.getElementById('btnTestAnim').addEventListener('click', () => {
+    mockIconCount = mockIconCount >= 7 ? 3 : mockIconCount + 2;
+    renderPreview();
+    animateCurveDot();
+  });
+
+  // Pause / Resume with visual busy transition & double-click lock
+  document.getElementById('btnPauseTop').addEventListener('click', () => {
+    if (pauseBusy || !cfg) return;
+    pauseBusy = true;
+    cfg.paused = !cfg.paused;
+    updatePauseButton();
+    renderPreview();
+    post({ type: 'toggle_pause' });
+    setTimeout(() => {
+      pauseBusy = false;
+      updatePauseButton();
+      showToast(cfg.paused ? t('toast_paused') : t('toast_resumed'));
+    }, 520);
+  });
+
+  // Skip resolutions
+  const addSkipRes = raw => {
+    const val = parseInt(String(raw).replace(/\D/g, ''), 10);
+    if (val >= 320 && val <= 10000 && !cfg.skip_resolutions.includes(val)) {
+      cfg.skip_resolutions.push(val);
+      cfg.skip_resolutions.sort((a, b) => a - b);
+      renderSkipChips();
+      pushConfigDebounced();
+    }
+  };
+  document.getElementById('btnAddSkipRes').addEventListener('click', () => {
+    const inp = document.getElementById('skipResInput');
+    addSkipRes(inp.value);
+    inp.value = '';
+  });
+  document.getElementById('skipResInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      addSkipRes(e.target.value);
+      e.target.value = '';
+    }
+  });
+  document.querySelectorAll('[data-quick-res]').forEach(btn => {
+    btn.addEventListener('click', () => addSkipRes(btn.dataset.quickRes));
+  });
+
+  // Display topology buttons + 2D keyboard navigation
+  document.querySelectorAll('#topoGrid [data-topo]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (pendingDisplay || btn.dataset.topo === displayTopology) return;
+      post({ type: 'set_display_topology', mode: btn.dataset.topo });
+    });
+  });
+  bindGridArrowNav(document.getElementById('topoGrid'), '.topo-btn');
+
+  // Native Night Light & Brightness controls
+  const syncNightLight = () => {
+    if (!cfg) return;
+    cfg.night_light_enabled = document.getElementById('nightLightToggle').checked;
+    cfg.night_light_warmth = Number(document.getElementById('nightLightWarmth').value);
+    cfg.night_light_brightness = Number(document.getElementById('nightLightBrightness').value);
+    updateSliderLabels();
+    post({
+      type: 'apply_night_light',
+      enabled: cfg.night_light_enabled,
+      warmth: cfg.night_light_warmth,
+      brightness: cfg.night_light_brightness,
+    });
+    pushConfigDebounced();
+  };
+  document.getElementById('nightLightToggle').addEventListener('change', syncNightLight);
+  document.getElementById('nightLightWarmth').addEventListener('input', syncNightLight);
+  document.getElementById('nightLightBrightness').addEventListener('input', syncNightLight);
+  document.getElementById('btnResetNightLight').addEventListener('click', () => {
+    document.getElementById('nightLightToggle').checked = false;
+    document.getElementById('nightLightWarmth').value = 45;
+    document.getElementById('nightLightBrightness').value = 100;
+    syncNightLight();
+  });
+
+  // Display confirmation modal buttons
+  document.getElementById('btnKeepDisp').addEventListener('click', () => {
+    closePendingModal();
+    post({ type: 'confirm_display_change' });
+  });
+  document.getElementById('btnRevertDisp').addEventListener('click', () => {
+    closePendingModal();
+    post({ type: 'revert_display_change' });
+  });
+
+  // Autostart
+  const syncAutostart = () => {
+    const enabled = document.getElementById('autostartToggle').checked;
+    const delay_sec = Number(document.getElementById('startupDelay').value);
+    cfg.startup_delay_sec = delay_sec;
+    autostartLockUntil = Date.now() + 2500;
+    updateSliderLabels();
+    post({ type: 'set_autostart', enabled, delay_sec });
+    showToast(enabled ? t('toast_auto_on', { s: delay_sec }) : t('toast_auto_off'));
+  };
+  document.getElementById('autostartToggle').addEventListener('change', syncAutostart);
+  document.getElementById('startupDelay').addEventListener('change', syncAutostart);
+  document.getElementById('startupDelay').addEventListener('input', e => {
+    cfg.startup_delay_sec = Number(e.target.value);
+    updateSliderLabels();
+  });
+
+  // System actions
+  document.getElementById('btnRescan').addEventListener('click', () => {
+    post({ type: 'restart_engine' });
+    post({ type: 'refresh_displays' });
+    showToast(t('toast_rescan'));
+  });
+  document.getElementById('btnKillLegacy').addEventListener('click', () => {
+    post({ type: 'stop_legacy_taskbarx' });
+    showToast(t('toast_legacy'));
+  });
+  document.getElementById('btnResetDefaults').addEventListener('click', () => {
+    post({ type: 'reset_defaults' });
+    showToast(t('toast_reset'));
+  });
+  document.getElementById('btnStopDaemon').addEventListener('click', () => {
+    post({ type: 'stop_daemon' });
+  });
+  window.addEventListener('resize', renderPreview);
+}
+
+window.__tfInit = function(payload) {
+  cfg = payload.config;
+  easings = payload.easings || [];
+  hydrateControls();
+  renderTelemetry(payload.telemetry);
+};
+
+window.__tfOnTelemetry = function(tm) { renderTelemetry(tm); };
+window.__tfOnConfigReset = function(nextCfg) { cfg = nextCfg; hydrateControls(); };
+
+window.__tfOnDisplays = function(snapshot) {
+  if (Array.isArray(snapshot)) {
+    displays = snapshot;
+  } else if (snapshot && typeof snapshot === 'object') {
+    if (snapshot.topology) displayTopology = snapshot.topology;
+    displays = Array.isArray(snapshot.displays) ? snapshot.displays : [];
+  }
+  updateTopologyHighlight();
+  renderDisplays();
+  updateAnimRefreshDesc();
+};
+
+window.__tfOnPendingDisplay = function(prompt) {
+  if (prompt) openPendingModal(prompt);
+};
+
+window.__tfOnPreviewAssets = function(assets) {
+  previewAssets = assets || {};
+  const trayImg = document.getElementById('mockTrayImg');
+  const trayFb = document.getElementById('mockTrayFallback');
+  if (previewAssets.tray_data_url) {
+    trayImg.src = previewAssets.tray_data_url;
+    trayImg.style.display = 'block';
+    trayFb.style.display = 'none';
+  }
+  if (previewAssets.wallpaper_data_url) {
+    const img = new Image();
+    img.onload = () => {
+      wallpaperImg = img;
+      renderStageGlassCanvas();
+    };
+    img.src = previewAssets.wallpaper_data_url;
+    if (currentBgPreset === 'wallpaper') {
+      document.getElementById('stageBg').style.backgroundImage = `url("${previewAssets.wallpaper_data_url}")`;
+    }
+  }
+};
+
+window.__tfOnWindowState = function(st) {
+  const btn = document.getElementById('btnWinMax');
+  if (!btn || !st) return;
+  btn.innerHTML = st.maximized
+    ? '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="3.5" width="6.5" height="6.5" rx="0.8"/><path d="M3.8 3.5V2h6.2v6.2H8.5"/></svg>'
+    : '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>';
+};
+
+window.__tfOnActionResult = function(res) {
+  if (!res) return;
+  if (res.ok && res.message === 'display_confirmed') showToast(t('toast_disp_confirmed'));
+  else if (res.ok && res.message === 'display_reverted') { closePendingModal(); showToast(t('toast_disp_reverted')); }
+  else if (res.ok && res.message.startsWith('scale:')) showToast(t('toast_scale_ok', { pct: res.message.slice(6) }));
+  else if (res.ok && res.message === 'hdr:on') showToast(t('toast_hdr_on'));
+  else if (res.ok && res.message === 'hdr:off') showToast(t('toast_hdr_off'));
+  else if (!res.ok) showToast(t('toast_err', { msg: res.message }));
+};
+
+bindEvents();
+const updateMockClock = () => {
+  const el = document.getElementById('mockClock');
+  if (el) el.textContent = new Date().toTimeString().slice(0, 5);
+};
+updateMockClock();
+setInterval(updateMockClock, 30000);
+
+const __TF_BOOTSTRAP__ = /*__TF_BOOTSTRAP__*/null;
+if (__TF_BOOTSTRAP__) {
+  window.__tfInit(__TF_BOOTSTRAP__);
+  requestAnimationFrame(() => requestAnimationFrame(() => post({ type: 'shown' })));
+} else {
+  post({ type: 'ready' });
+  requestAnimationFrame(() => requestAnimationFrame(() => post({ type: 'shown' })));
+}
+</script>
+</body>
+</html>

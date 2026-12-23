@@ -1,0 +1,1343 @@
+use crate::config::{Config, RgbaColor};
+use crate::win32_api;
+use std::collections::HashMap;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
+    HDC, HGDIOBJ, PaintDesktop, ReleaseDC, SelectObject, SetViewportOrgEx,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, FindWindowExW,
+    GWL_EXSTYLE, GetWindowLongPtrW, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{BOOL, PCWSTR};
+
+const GLASS_CLASS_NAME: PCWSTR = windows::core::w!("TaskbarFlow_LiquidGlass");
+static REGISTER_ONCE: Once = Once::new();
+
+const LIVE_ECO_INTERVAL_AC: Duration = Duration::from_millis(100); // 10 FPS recommended eco mode
+const LIVE_ECO_INTERVAL_BAT: Duration = Duration::from_millis(200); // 5 FPS on battery
+const LIVE_IDLE_PROBE_INTERVAL: Duration = Duration::from_millis(750); // low-CPU probe when paused/static
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlassPill {
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+    pub radius: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlassRenderKey {
+    pub rect: (i32, i32, i32, i32),
+    pub pills: Vec<GlassPill>,
+    pub segmented: bool,
+    pub refraction: u8,
+    pub dispersion: u8,
+    pub blur: u8,
+    pub specular: u8,
+    pub tint: RgbaColor,
+    pub opacity: u8,
+}
+
+/// Captures `hwnd` via `PrintWindow(PW_RENDERFULLCONTENT)` into a transient DIB sized to the
+/// window up to the bottom of the intersecting strip, copies ONLY the exact intersecting rectangle
+/// into `dst`, and frees the temporary DIB immediately so steady-state daemon RAM stays minimal.
+fn capture_window_slice(
+    hwnd: HWND,
+    win_rect: RECT,
+    clip_rect: RECT,
+    dst_rect: RECT,
+    dst: &mut [u8],
+) -> bool {
+    if win32_api::is_hung_window(hwnd) {
+        return false;
+    }
+    let ww = win_rect.right - win_rect.left;
+    let wh = win_rect.bottom - win_rect.top;
+    if ww <= 0 || wh <= 0 {
+        return false;
+    }
+    let ix1 = dst_rect.left.max(clip_rect.left).max(win_rect.left);
+    let iy1 = dst_rect.top.max(clip_rect.top).max(win_rect.top);
+    let ix2 = dst_rect.right.min(clip_rect.right).min(win_rect.right);
+    let iy2 = dst_rect.bottom.min(clip_rect.bottom).min(win_rect.bottom);
+    let cw = ix2 - ix1;
+    let ch = iy2 - iy1;
+    if cw <= 0 || ch <= 0 {
+        return false;
+    }
+
+    // DWM PW_RENDERFULLCONTENT ignores SetViewportOrgEx and always blits starting at (0, 0)
+    // of the target window. Allocate up to `iy2 - win_rect.top` rows transiently, extract the
+    // exact intersecting strip, and release the DIB immediately (0 B persistent overhead).
+    let cap_w = ww;
+    let cap_h = (iy2 - win_rect.top).clamp(1, wh);
+
+    // SAFETY: Allocates and frees one transient top-down 32-bit DIB scoped to this call.
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return false;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let _ = ReleaseDC(None, screen_dc);
+        if mem_dc.is_invalid() {
+            return false;
+        }
+        let (dib, bits) = create_top_down_dib(mem_dc, cap_w, cap_h);
+        if dib.is_invalid() || bits.is_null() {
+            if !dib.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(dib.0));
+            }
+            let _ = DeleteDC(mem_dc);
+            return false;
+        }
+        let old = SelectObject(mem_dc, HGDIOBJ(dib.0));
+
+        let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+            || PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+
+        let mut copied = false;
+        if ok {
+            let cap_w_u = cap_w as usize;
+            let cap_h_u = cap_h as usize;
+            let pixels = std::slice::from_raw_parts(bits as *const u8, cap_w_u * cap_h_u * 4);
+            let sx0 = (ix1 - win_rect.left) as usize;
+            let sy0 = (iy1 - win_rect.top) as usize;
+            let copy_w = cw as usize;
+            let copy_h = ch as usize;
+
+            // Reject completely black blank captures from DRM/unrendered surfaces.
+            let mid_row = (sy0 + copy_h / 2) * cap_w_u;
+            let sample_start = (mid_row + sx0) * 4;
+            let sample_end = (sample_start + copy_w * 4).min(pixels.len());
+            let has_content = pixels[sample_start..sample_end]
+                .chunks_exact(4)
+                .step_by(8)
+                .any(|p| p[0] > 2 || p[1] > 2 || p[2] > 2);
+
+            if has_content {
+                let dst_w = (dst_rect.right - dst_rect.left) as usize;
+                let dx0 = (ix1 - dst_rect.left) as usize;
+                let dy0 = (iy1 - dst_rect.top) as usize;
+                for row in 0..copy_h {
+                    let src_off = ((sy0 + row) * cap_w_u + sx0) * 4;
+                    let dst_off = ((dy0 + row) * dst_w + dx0) * 4;
+                    dst[dst_off..dst_off + copy_w * 4]
+                        .copy_from_slice(&pixels[src_off..src_off + copy_w * 4]);
+                }
+                copied = true;
+            }
+        }
+
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem_dc);
+        copied
+    }
+}
+
+struct BackdropOverlay {
+    hwnd: HWND,
+    visible: bool,
+    last_key: Option<GlassRenderKey>,
+    last_bg_hash: u64,
+    blurred_valid: bool,
+    last_blur: u8,
+    last_rect: (i32, i32, i32, i32),
+
+    // Per-monitor taskbar-strip wallpaper cache (~300 KB, never a 16 MB full-screen snapshot).
+    wp_strip_buf: Vec<u8>,
+    wp_valid: bool,
+    wp_is_live: bool,
+    wp_live_animating: bool,
+    wp_static_streak: u8,
+    wp_strip_hash: u64,
+    last_wp_capture: Instant,
+
+    src_buf: Vec<u8>,
+    tmp_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+    present_dc: HDC,
+    present_dib: HBITMAP,
+    present_old: HGDIOBJ,
+    present_bits: *mut u8,
+    present_dims: (i32, i32),
+}
+
+impl BackdropOverlay {
+    fn free_present_surface(&mut self) {
+        // SAFETY: Frees cached GDI surface owned exclusively by this overlay.
+        unsafe {
+            if !self.present_dc.is_invalid() {
+                if !self.present_old.is_invalid() {
+                    let _ = SelectObject(self.present_dc, self.present_old);
+                    self.present_old = HGDIOBJ::default();
+                }
+                if !self.present_dib.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.present_dib.0));
+                    self.present_dib = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.present_dc);
+                self.present_dc = HDC::default();
+            }
+        }
+        self.present_bits = std::ptr::null_mut();
+        self.present_dims = (0, 0);
+    }
+
+    fn present(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        // SAFETY: Reuses a persistent top-down DIB across 240Hz frames, recreating only on resize.
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return;
+            }
+            if self.present_dims != (w, h) || self.present_dc.is_invalid() || self.present_bits.is_null() {
+                self.free_present_surface();
+                let mem_dc = CreateCompatibleDC(Some(screen_dc));
+                let (dib, bits) = create_top_down_dib(mem_dc, w, h);
+                if !dib.is_invalid() && !bits.is_null() {
+                    let old = SelectObject(mem_dc, HGDIOBJ(dib.0));
+                    self.present_dc = mem_dc;
+                    self.present_dib = dib;
+                    self.present_old = old;
+                    self.present_bits = bits as *mut u8;
+                    self.present_dims = (w, h);
+                } else {
+                    if !dib.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(dib.0));
+                    }
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                    return;
+                }
+            }
+            std::ptr::copy_nonoverlapping(self.out_buf.as_ptr(), self.present_bits, self.out_buf.len());
+            let dst_pt = POINT { x, y };
+            let size = SIZE { cx: w, cy: h };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                Some(screen_dc),
+                Some(&dst_pt),
+                Some(&size),
+                Some(self.present_dc),
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            let _ = ReleaseDC(None, screen_dc);
+        }
+    }
+}
+
+impl Drop for BackdropOverlay {
+    fn drop(&mut self) {
+        self.free_present_surface();
+        if win32_api::is_valid_window(self.hwnd) {
+            // SAFETY: Destroys our own overlay window created on this thread.
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+pub struct LiquidGlassManager {
+    overlays: HashMap<u64, BackdropOverlay>,
+}
+
+pub struct GlassUpdate<'a> {
+    pub tray_id: u64,
+    pub tray_hwnd: HWND,
+    pub tray_rect: RECT,
+    pub pills: Vec<GlassPill>,
+    pub cfg: &'a Config,
+    pub opacity: u8,
+    pub force_redraw: bool,
+    pub animating: bool,
+    pub on_battery: bool,
+}
+
+impl LiquidGlassManager {
+    pub fn new() -> Self {
+        Self {
+            overlays: HashMap::new(),
+        }
+    }
+
+    pub fn invalidate_wallpaper(&mut self) {
+        for ov in self.overlays.values_mut() {
+            ov.wp_valid = false;
+            ov.last_key = None;
+            ov.blurred_valid = false;
+        }
+    }
+
+    pub fn hide_for(&mut self, tray_id: u64) {
+        if let Some(ov) = self.overlays.get_mut(&tray_id)
+            && ov.visible
+        {
+            // SAFETY: Hide our own overlay window.
+            unsafe {
+                let _ = ShowWindow(ov.hwnd, SW_HIDE);
+            }
+            ov.visible = false;
+            ov.wp_live_animating = false;
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.overlays.clear();
+    }
+
+    pub fn retain_live(&mut self, live_ids: &[u64]) {
+        self.overlays.retain(|id, _| live_ids.contains(id));
+    }
+
+    /// Returns the poll interval (ms) for live wallpaper backdrop updates according to `glass_fps`.
+    /// `0` = Recommended eco adaptive (10 FPS AC / 5 FPS battery while animating, idle otherwise);
+    /// `1` = Static / on-change only (0% idle CPU); `15`/`30`/`60` = fixed target FPS.
+    pub fn next_live_poll_ms(&self, glass_fps: u32, on_battery: bool) -> Option<u64> {
+        if glass_fps == 1 {
+            return None;
+        }
+        let any_live = self.overlays.values().any(|ov| ov.visible && ov.wp_is_live);
+        if !any_live {
+            return None;
+        }
+        if glass_fps >= 15 {
+            let hz = if on_battery { glass_fps.min(15) } else { glass_fps };
+            return Some((1000 / u64::from(hz)).max(16));
+        }
+        let any_anim = self
+            .overlays
+            .values()
+            .any(|ov| ov.visible && ov.wp_is_live && ov.wp_live_animating);
+        if any_anim {
+            Some(if on_battery {
+                LIVE_ECO_INTERVAL_BAT.as_millis() as u64
+            } else {
+                LIVE_ECO_INTERVAL_AC.as_millis() as u64
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Updates or renders the liquid-glass backdrop sitting directly behind `tray_hwnd`.
+    pub fn update(&mut self, req: GlassUpdate<'_>) {
+        let GlassUpdate {
+            tray_id,
+            tray_hwnd,
+            tray_rect,
+            pills,
+            cfg,
+            opacity,
+            force_redraw,
+            animating,
+            on_battery,
+        } = req;
+        let w = (tray_rect.right - tray_rect.left).max(0);
+        let h = (tray_rect.bottom - tray_rect.top).max(0);
+        if w <= 0 || h <= 0 {
+            self.hide_for(tray_id);
+            return;
+        }
+
+        let ov = self.overlays.entry(tray_id).or_insert_with(|| {
+            let hwnd = create_overlay_window();
+            BackdropOverlay {
+                hwnd,
+                visible: false,
+                last_key: None,
+                last_bg_hash: 0,
+                blurred_valid: false,
+                last_blur: u8::MAX,
+                last_rect: (0, 0, 0, 0),
+                wp_strip_buf: Vec::new(),
+                wp_valid: false,
+                wp_is_live: false,
+                wp_live_animating: false,
+                wp_static_streak: 0,
+                wp_strip_hash: 0,
+                last_wp_capture: Instant::now() - Duration::from_secs(10),
+                src_buf: Vec::new(),
+                tmp_buf: Vec::new(),
+                out_buf: Vec::new(),
+                present_dc: HDC::default(),
+                present_dib: HBITMAP::default(),
+                present_old: HGDIOBJ::default(),
+                present_bits: std::ptr::null_mut(),
+                present_dims: (0, 0),
+            }
+        });
+
+        if !win32_api::is_valid_window(ov.hwnd) {
+            ov.hwnd = create_overlay_window();
+            ov.visible = false;
+            ov.last_key = None;
+            ov.blurred_valid = false;
+            ov.wp_valid = false;
+        }
+        if ov.hwnd.is_invalid() {
+            return;
+        }
+
+        let rect_key = (tray_rect.left, tray_rect.top, w, h);
+        let key = GlassRenderKey {
+            rect: rect_key,
+            pills,
+            segmented: cfg.taskbar_segments,
+            refraction: cfg.glass_refraction,
+            dispersion: cfg.glass_dispersion,
+            blur: cfg.glass_blur,
+            specular: cfg.glass_specular,
+            tint: cfg.style_color,
+            opacity,
+        };
+
+        let needed = (w as usize) * (h as usize) * 4;
+        if ov.src_buf.len() != needed {
+            ov.src_buf.resize(needed, 0);
+            ov.tmp_buf.resize(needed, 0);
+            ov.out_buf.resize(needed, 0);
+            ov.wp_strip_buf.resize(needed, 0);
+            ov.blurred_valid = false;
+            ov.wp_valid = false;
+        }
+        if ov.last_rect != rect_key {
+            ov.wp_valid = false;
+        }
+
+        // Reuse the cached blurred strip during VSync pill animations for sub-millisecond 240Hz frames.
+        let reuse_blur = animating
+            && ov.blurred_valid
+            && ov.last_rect == rect_key
+            && ov.last_blur == cfg.glass_blur;
+
+        let bg_hash = if reuse_blur {
+            ov.last_bg_hash
+        } else {
+            compose_backdrop_strip(
+                ov,
+                tray_rect,
+                tray_hwnd,
+                cfg.glass_fps,
+                on_battery,
+            );
+            fast_hash_pixels(&ov.src_buf)
+        };
+
+        let bg_changed = !ov.blurred_valid
+            || ov.last_bg_hash != bg_hash
+            || ov.last_rect != rect_key
+            || ov.last_blur != cfg.glass_blur;
+        let needs_paint = force_redraw || ov.last_key.as_ref() != Some(&key) || bg_changed;
+
+        if needs_paint {
+            if bg_changed {
+                let blur_r = usize::from(key.blur);
+                if blur_r == 0 {
+                    ov.tmp_buf.copy_from_slice(&ov.src_buf);
+                } else if key.segmented && !key.pills.is_empty() {
+                    let margin = usize::from(key.refraction) + blur_r + 4;
+                    let mut spans: Vec<(usize, usize)> = key
+                        .pills
+                        .iter()
+                        .filter_map(|p| {
+                            let s = (p.x1.max(0) as usize).saturating_sub(margin);
+                            let e = ((p.x2.max(0) as usize) + margin).min(w as usize);
+                            (e > s).then_some((s, e))
+                        })
+                        .collect();
+                    spans.sort_unstable_by_key(|&(s, _)| s);
+                    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+                    for (s, e) in spans {
+                        if let Some(last) = merged.last_mut()
+                            && s <= last.1
+                        {
+                            last.1 = last.1.max(e);
+                        } else {
+                            merged.push((s, e));
+                        }
+                    }
+                    separable_box_blur_spans(
+                        &ov.src_buf,
+                        &mut ov.tmp_buf,
+                        &mut ov.out_buf,
+                        w as usize,
+                        h as usize,
+                        blur_r,
+                        &merged,
+                    );
+                } else {
+                    separable_box_blur(&ov.src_buf, &mut ov.tmp_buf, &mut ov.out_buf, w as usize, h as usize, blur_r);
+                }
+                ov.blurred_valid = true;
+                ov.last_blur = key.blur;
+                ov.last_rect = rect_key;
+            }
+            render_liquid_glass_pixels(&ov.tmp_buf, &mut ov.out_buf, w as usize, h as usize, &key);
+            ov.present(tray_rect.left, tray_rect.top, w, h);
+            ov.last_key = Some(key);
+            ov.last_bg_hash = bg_hash;
+        }
+
+        // Keep overlay directly behind Shell_TrayWnd in the topmost Z-band (icons stay crisp above).
+        // SAFETY: Both HWNDs are valid; SWP_NOACTIVATE never steals focus.
+        unsafe {
+            if !ov.visible {
+                let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
+                ov.visible = true;
+            }
+            let _ = SetWindowPos(
+                ov.hwnd,
+                Some(tray_hwnd),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn glass_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Standard default window procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn create_overlay_window() -> HWND {
+    REGISTER_ONCE.call_once(|| {
+        // SAFETY: Registers a minimal popup window class once per process.
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(glass_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: GLASS_CLASS_NAME,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        }
+    });
+
+    // SAFETY: Creates a click-through, non-activating, layered topmost backdrop window.
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            GLASS_CLASS_NAME,
+            windows::core::w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .unwrap_or_default()
+    }
+}
+
+/// Finds the wallpaper `WorkerW` sitting behind `SHELLDLL_DefView`.
+fn find_wallpaper_workerw() -> Option<HWND> {
+    struct State {
+        workerw: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam points to State on the caller's stack during EnumWindows.
+        let state = unsafe { &mut *(lparam.0 as *mut State) };
+        let def_view = unsafe {
+            FindWindowExW(Some(hwnd), None, windows::core::w!("SHELLDLL_DefView"), PCWSTR::null())
+        };
+        if let Ok(dv) = def_view
+            && !dv.is_invalid()
+            && let Ok(w) = unsafe {
+                FindWindowExW(None, Some(hwnd), windows::core::w!("WorkerW"), PCWSTR::null())
+            }
+            && !w.is_invalid()
+        {
+            state.workerw = Some(w);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut state = State { workerw: None };
+    // SAFETY: Synchronous EnumWindows scan.
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut state as *mut State) as isize));
+    }
+    state.workerw
+}
+
+/// Finds a visible live animated wallpaper child window (e.g., Wallpaper Engine `WPEDesktopDX11Window`,
+/// Lively Wallpaper, Sucrose, mpv) inside the wallpaper `WorkerW` that covers `tray_rect`.
+fn find_live_wallpaper_window(tray_rect: RECT) -> Option<(HWND, RECT)> {
+    let workerw = find_wallpaper_workerw()?;
+
+    struct ChildState {
+        tray_rect: RECT,
+        found: Option<(HWND, RECT)>,
+    }
+
+    unsafe extern "system" fn child_enum(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam points to ChildState during EnumChildWindows.
+        let st = unsafe { &mut *(lparam.0 as *mut ChildState) };
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        if let Some(r) = win32_api::get_window_rect(hwnd) {
+            let ix1 = r.left.max(st.tray_rect.left);
+            let iy1 = r.top.max(st.tray_rect.top);
+            let ix2 = r.right.min(st.tray_rect.right);
+            let iy2 = r.bottom.min(st.tray_rect.bottom);
+            if (ix2 - ix1) > 16 && (iy2 - iy1) > 8 && (r.right - r.left) >= 320 && (r.bottom - r.top) >= 240 {
+                st.found = Some((hwnd, r));
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut st = ChildState {
+        tray_rect,
+        found: None,
+    };
+    // SAFETY: Synchronous EnumChildWindows scan on wallpaper WorkerW.
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(workerw),
+            Some(child_enum),
+            LPARAM((&mut st as *mut ChildState) as isize),
+        );
+    }
+    st.found
+}
+
+/// Captures ONLY the `tray_rect` strip of the static Windows desktop wallpaper via `PaintDesktop`
+/// (~300 KB instead of 16 MB full virtual desktop).
+fn capture_static_wallpaper_strip(tray_rect: RECT, out_bgra: &mut [u8]) -> bool {
+    let w = tray_rect.right - tray_rect.left;
+    let h = tray_rect.bottom - tray_rect.top;
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    // SAFETY: Top-down strip DIB with viewport shifted to `-tray_rect.{left,top}` so PaintDesktop
+    // renders strictly the taskbar band.
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return false;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let (dib, bits) = create_top_down_dib(mem_dc, w, h);
+        let mut ok = false;
+        if !dib.is_invalid() && !bits.is_null() {
+            let old = SelectObject(mem_dc, HGDIOBJ(dib.0));
+            let _ = SetViewportOrgEx(mem_dc, -tray_rect.left, -tray_rect.top, None);
+            if PaintDesktop(mem_dc).as_bool() {
+                std::ptr::copy_nonoverlapping(bits as *const u8, out_bgra.as_mut_ptr(), out_bgra.len());
+                ok = true;
+            }
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+        }
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        ok
+    }
+}
+
+unsafe fn create_top_down_dib(hdc: HDC, w: i32, h: i32) -> (HBITMAP, *mut std::ffi::c_void) {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hbm = unsafe { CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+        .unwrap_or_default();
+    (hbm, bits)
+}
+
+/// Checks whether a set of opaque overlapping rectangles covers 100% of `tray_rect` along its
+/// primary axis (so hidden wallpaper layers behind them don't need to be captured or computed).
+fn is_rect_fully_covered(tray_rect: RECT, rects: &[RECT]) -> bool {
+    let tw = tray_rect.right - tray_rect.left;
+    let th = tray_rect.bottom - tray_rect.top;
+    if tw <= 0 || th <= 0 || rects.is_empty() {
+        return false;
+    }
+    let horizontal = tw >= th;
+    let (target_start, target_end) = if horizontal {
+        (tray_rect.left, tray_rect.right)
+    } else {
+        (tray_rect.top, tray_rect.bottom)
+    };
+
+    let mut spans: Vec<(i32, i32)> = Vec::with_capacity(rects.len());
+    for r in rects {
+        if horizontal {
+            if r.top <= tray_rect.top && r.bottom >= tray_rect.bottom {
+                let s = r.left.max(target_start);
+                let e = r.right.min(target_end);
+                if e > s {
+                    spans.push((s, e));
+                }
+            }
+        } else if r.left <= tray_rect.left && r.right >= tray_rect.right {
+            let s = r.top.max(target_start);
+            let e = r.bottom.min(target_end);
+            if e > s {
+                spans.push((s, e));
+            }
+        }
+    }
+    if spans.is_empty() {
+        return false;
+    }
+    spans.sort_unstable_by_key(|&(s, _)| s);
+    let mut covered = target_start;
+    for (s, e) in spans {
+        if s > covered {
+            return false;
+        }
+        if e > covered {
+            covered = e;
+        }
+        if covered >= target_end {
+            return true;
+        }
+    }
+    covered >= target_end
+}
+
+/// Zero-double-computation backdrop compositor:
+/// 1. If opaque overlapping windows cover 100% of `tray_rect`, skips wallpaper capture entirely.
+/// 2. Otherwise, if a live animated wallpaper (Wallpaper Engine / Lively / etc.) covers this monitor,
+///    captures ONLY that live layer (never static `PaintDesktop` behind it) with adaptive refresh.
+/// 3. Otherwise, captures ONLY the 40px static wallpaper strip ONCE via `PaintDesktop`.
+/// 4. Composites any partially overlapping non-hung windows on top using the reused scratch DIB.
+fn compose_backdrop_strip(
+    ov: &mut BackdropOverlay,
+    tray_rect: RECT,
+    tray_hwnd: HWND,
+    glass_fps: u32,
+    on_battery: bool,
+) {
+    let overlapping = find_overlapping_windows(tray_rect, tray_hwnd, ov.hwnd);
+    let overlap_ext: Vec<RECT> = overlapping.iter().map(|(_, _, ext)| *ext).collect();
+    let fully_occluded = is_rect_fully_covered(tray_rect, &overlap_ext);
+
+    let mut window_covered_all = false;
+    if fully_occluded {
+        // Attempt direct opaque-window composition without touching hidden wallpaper layers.
+        ov.wp_live_animating = false;
+        let mut captured_any = false;
+        for &(whwnd, wrect, erect) in overlapping.iter().rev() {
+            if capture_window_slice(whwnd, wrect, erect, tray_rect, &mut ov.src_buf) {
+                captured_any = true;
+            }
+        }
+        window_covered_all = captured_any;
+    }
+
+    if !window_covered_all {
+        // Resolve ONLY the active topmost wallpaper layer (live animated OR static Windows wallpaper).
+        if let Some((live_hwnd, live_rect)) = find_live_wallpaper_window(tray_rect) {
+            let switched_to_live = !ov.wp_is_live;
+            ov.wp_is_live = true;
+            let should_capture = if !ov.wp_valid || switched_to_live {
+                true
+            } else if glass_fps == 1 {
+                // Static / on-change only mode: 0 periodic PrintWindow polling.
+                false
+            } else if glass_fps >= 15 {
+                let hz = if on_battery { glass_fps.min(15) } else { glass_fps };
+                ov.last_wp_capture.elapsed() >= Duration::from_millis((1000 / u64::from(hz)).max(16))
+            } else {
+                let active_interval = if on_battery {
+                    LIVE_ECO_INTERVAL_BAT
+                } else {
+                    LIVE_ECO_INTERVAL_AC
+                };
+                let min_interval = if ov.wp_live_animating {
+                    active_interval
+                } else {
+                    LIVE_IDLE_PROBE_INTERVAL
+                };
+                ov.last_wp_capture.elapsed() >= min_interval
+            };
+            if should_capture {
+                let ok = capture_window_slice(
+                    live_hwnd,
+                    live_rect,
+                    live_rect,
+                    tray_rect,
+                    &mut ov.wp_strip_buf,
+                );
+                ov.last_wp_capture = Instant::now();
+                if ok {
+                    let h = fast_hash_pixels(&ov.wp_strip_buf);
+                    if ov.wp_valid && h != ov.wp_strip_hash {
+                        ov.wp_live_animating = true;
+                        ov.wp_static_streak = 0;
+                    } else if ov.wp_valid {
+                        ov.wp_static_streak = ov.wp_static_streak.saturating_add(1);
+                        if ov.wp_static_streak >= 3 {
+                            ov.wp_live_animating = false;
+                        }
+                    }
+                    ov.wp_strip_hash = h;
+                    ov.wp_valid = true;
+                } else if !ov.wp_valid {
+                    // Fallback to static wallpaper strip only if live window returned blank/hung.
+                    if capture_static_wallpaper_strip(tray_rect, &mut ov.wp_strip_buf) {
+                        ov.wp_valid = true;
+                    }
+                }
+            }
+        } else {
+            let switched_to_static = ov.wp_is_live;
+            ov.wp_is_live = false;
+            ov.wp_live_animating = false;
+            ov.wp_static_streak = 0;
+            if !ov.wp_valid || switched_to_static {
+                if capture_static_wallpaper_strip(tray_rect, &mut ov.wp_strip_buf) {
+                    ov.wp_valid = true;
+                } else {
+                    for px in ov.wp_strip_buf.chunks_exact_mut(4) {
+                        px.copy_from_slice(&[36, 30, 24, 255]);
+                    }
+                }
+            }
+        }
+
+        ov.src_buf.copy_from_slice(&ov.wp_strip_buf);
+
+        // Composite any partially overlapping visible windows on top of the wallpaper strip.
+        for &(whwnd, wrect, erect) in overlapping.iter().rev() {
+            let _ = capture_window_slice(whwnd, wrect, erect, tray_rect, &mut ov.src_buf);
+        }
+    }
+}
+
+fn find_overlapping_windows(
+    tray_rect: RECT,
+    tray_hwnd: HWND,
+    overlay_hwnd: HWND,
+) -> Vec<(HWND, RECT, RECT)> {
+    struct State {
+        tray_rect: RECT,
+        tray_hwnd: HWND,
+        overlay_hwnd: HWND,
+        found: Vec<(HWND, RECT, RECT)>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam points to State during EnumWindows.
+        let st = unsafe { &mut *(lparam.0 as *mut State) };
+        if st.found.len() >= 2 || hwnd == st.tray_hwnd || hwnd == st.overlay_hwnd {
+            return BOOL(1);
+        }
+        // SAFETY: Read-only window visibility & extended style checks.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || win32_api::is_window_cloaked(hwnd)
+            {
+                return BOOL(1);
+            }
+            // Skip transparent/layered overlays & widgets (NVIDIA GeForce Overlay, Rainmeter, Discord, tooltips).
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let skip_mask = WS_EX_TOOLWINDOW.0
+                | WS_EX_NOACTIVATE.0
+                | WS_EX_TRANSPARENT.0
+                | WS_EX_LAYERED.0
+                | WS_EX_TOPMOST.0;
+            if (ex & skip_mask) != 0 {
+                return BOOL(1);
+            }
+        }
+        let cls = win32_api::get_class_name(hwnd);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "TaskbarFlow_LiquidGlass"
+                | "Windows.UI.Core.CoreWindow"
+        ) {
+            return BOOL(1);
+        }
+        let Some(r) = win32_api::get_window_rect(hwnd) else {
+            return BOOL(1);
+        };
+        let Some(ext) = win32_api::get_extended_frame_bounds(hwnd) else {
+            return BOOL(1);
+        };
+        let ix1 = ext.left.max(st.tray_rect.left);
+        let iy1 = ext.top.max(st.tray_rect.top);
+        let ix2 = ext.right.min(st.tray_rect.right);
+        let iy2 = ext.bottom.min(st.tray_rect.bottom);
+        let intersects = (ix2 - ix1) > 8
+            && (iy2 - iy1) > 4
+            && (ext.right - ext.left) > 40
+            && (ext.bottom - ext.top) > 40;
+        if intersects {
+            st.found.push((hwnd, r, ext));
+        }
+        BOOL(1)
+    }
+
+    let mut st = State {
+        tray_rect,
+        tray_hwnd,
+        overlay_hwnd,
+        found: Vec::with_capacity(2),
+    };
+    // SAFETY: Synchronous EnumWindows scan.
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut st as *mut State) as isize));
+    }
+    st.found
+}
+
+/// Renders optical Liquid Glass pills from a pre-blurred backdrop buffer `tmp` into `out`.
+fn render_liquid_glass_pixels(
+    tmp: &[u8],
+    out: &mut [u8],
+    w: usize,
+    h: usize,
+    key: &GlassRenderKey,
+) {
+    // Clear output (transparent outside glass pills).
+    out.fill(0);
+
+    // Physical Cauchy glass dispersion order: Red bends least, Green middle, Blue most (R < G < B).
+    let refr = f32::from(key.refraction);
+    let disp = f32::from(key.dispersion) * 0.018;
+    let scale_r = refr * (1.0 - disp).max(0.0);
+    let scale_g = refr;
+    let scale_b = refr * (1.0 + disp);
+
+    let tint_a = f32::from(key.tint.a) / 255.0 * 0.45;
+    let tint_r = f32::from(key.tint.r);
+    let tint_g = f32::from(key.tint.g);
+    let tint_b = f32::from(key.tint.b);
+    let spec_strength = f32::from(key.specular) / 100.0;
+    let global_alpha = f32::from(key.opacity) / 100.0;
+
+    let max_x = (w.saturating_sub(1)) as f32;
+    let max_y = (h.saturating_sub(1)) as f32;
+    let full_bar_strip = !key.segmented;
+
+    for pill in &key.pills {
+        let px1 = pill.x1.max(0) as usize;
+        let py1 = pill.y1.max(0) as usize;
+        let px2 = (pill.x2 as usize).min(w);
+        let py2 = (pill.y2 as usize).min(h);
+        if px2 <= px1 || py2 <= py1 {
+            continue;
+        }
+
+        let cx = (px1 + px2) as f32 * 0.5;
+        let cy = (py1 + py2) as f32 * 0.5;
+        let half_w = (px2 - px1) as f32 * 0.5;
+        let half_h = (py2 - py1) as f32 * 0.5;
+        let r = (pill.radius as f32).min(half_w).min(half_h).max(0.0);
+        let bezel = (half_w.min(half_h) * 0.68).clamp(8.0, 22.0);
+        let flat_ribbon = full_bar_strip && pill.radius == 0;
+        let horizontal_ribbon = (px2 - px1) >= (py2 - py1);
+        // Smooth corner gradient radius avoids hard 45-degree diagonal artifacts when r is small.
+        let r_grad = r.max(6.0).min(half_w).min(half_h);
+
+        for y in py1..py2 {
+            let fy = y as f32 + 0.5 - cy;
+            let row_off = y * w * 4;
+            for x in px1..px2 {
+                let fx = x as f32 + 0.5 - cx;
+
+                let (dist, nx, ny) = if flat_ribbon {
+                    // Full-width / full-height docked glass strip: bend only along the cross-axis rim.
+                    if horizontal_ribbon {
+                        let d = fy.abs() - half_h;
+                        (d, 0.0f32, if fy < 0.0 { -1.0f32 } else { 1.0f32 })
+                    } else {
+                        let d = fx.abs() - half_w;
+                        (d, if fx < 0.0 { -1.0f32 } else { 1.0f32 }, 0.0f32)
+                    }
+                } else {
+                    let qx = fx.abs() - (half_w - r);
+                    let qy = fy.abs() - (half_h - r);
+                    let ox = qx.max(0.0);
+                    let oy = qy.max(0.0);
+                    let out_len = (ox * ox + oy * oy).sqrt();
+                    let d = out_len + qx.max(qy).min(0.0) - r;
+
+                    // Continuous C1 normal via rounded inner corner box so corners never tear diagonally.
+                    let gx = (fx.abs() - (half_w - r_grad)).max(0.0);
+                    let gy = (fy.abs() - (half_h - r_grad)).max(0.0);
+                    let glen = (gx * gx + gy * gy).sqrt();
+                    let (mut n_x, mut n_y) = if glen > 1e-4 {
+                        (gx / glen, gy / glen)
+                    } else {
+                        let dx = (half_w - fx.abs()).max(0.001);
+                        let dy = (half_h - fy.abs()).max(0.001);
+                        let wx = 1.0 / (dx * dx);
+                        let wy = 1.0 / (dy * dy);
+                        let inv = 1.0 / (wx * wx + wy * wy).sqrt();
+                        (wx * inv, wy * inv)
+                    };
+                    if fx < 0.0 {
+                        n_x = -n_x;
+                    }
+                    if fy < 0.0 {
+                        n_y = -n_y;
+                    }
+                    (d, n_x, n_y)
+                };
+
+                if dist >= 0.75 {
+                    continue;
+                }
+                // 1.5px cubic smoothstep anti-aliasing removes jagged corner steps on 100% DPI.
+                let aa_t = ((0.75 - dist) / 1.5).clamp(0.0, 1.0);
+                let cov = aa_t * aa_t * (3.0 - 2.0 * aa_t);
+
+                // Inward depth from bezel edge [0 at rim -> 1 in flat center].
+                let inner_d = (-dist).max(0.0);
+                let depth = (inner_d / bezel).clamp(0.0, 1.0);
+                // Convex lens profile: strongest bend near the rim, calm flat glass in the core.
+                let bend = (1.0 - depth) * (1.0 - depth);
+
+                // Sample R, G, B at chromatically offset refracted coordinates.
+                let bx = x as f32;
+                let by = y as f32;
+                let rr = sample_bilinear_ch(
+                    tmp,
+                    w,
+                    (bx - nx * bend * scale_r).clamp(0.0, max_x),
+                    (by - ny * bend * scale_r).clamp(0.0, max_y),
+                    2,
+                );
+                let gg = sample_bilinear_ch(
+                    tmp,
+                    w,
+                    (bx - nx * bend * scale_g).clamp(0.0, max_x),
+                    (by - ny * bend * scale_g).clamp(0.0, max_y),
+                    1,
+                );
+                let bb = sample_bilinear_ch(
+                    tmp,
+                    w,
+                    (bx - nx * bend * scale_b).clamp(0.0, max_x),
+                    (by - ny * bend * scale_b).clamp(0.0, max_y),
+                    0,
+                );
+
+                // Slight saturation lift inside liquid glass + user tint.
+                let luma = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+                let mut r_col = luma + (rr - luma) * 1.14;
+                let mut g_col = luma + (gg - luma) * 1.14;
+                let mut b_col = luma + (bb - luma) * 1.14;
+
+                r_col = r_col * (1.0 - tint_a) + tint_r * tint_a;
+                g_col = g_col * (1.0 - tint_a) + tint_g * tint_a;
+                b_col = b_col * (1.0 - tint_a) + tint_b * tint_a;
+
+                // Subtle contrast veil over very bright backdrops so white taskbar clock/Start stay legible.
+                if tint_a < 0.05 && luma > 185.0 {
+                    let dim = ((luma - 185.0) / 70.0).clamp(0.0, 1.0) * 0.16;
+                    r_col *= 1.0 - dim;
+                    g_col *= 1.0 - dim;
+                    b_col *= 1.0 - dim;
+                }
+
+                // Fresnel specular highlights (crisp top/left glass lip + softer opposite caustics).
+                let rim_in = (1.0 - (inner_d / 2.4).clamp(0.0, 1.0)).powi(2);
+                let rim = rim_in * cov;
+                let spec_damp = 1.0 - ((luma - 200.0) / 80.0).clamp(0.0, 0.55);
+                let top_sheen = ((-ny).max(0.0) * 0.72 + (-nx).max(0.0) * 0.28 + 0.15)
+                    * rim
+                    * 110.0
+                    * spec_strength
+                    * spec_damp;
+                let bottom_caustic = (ny.max(0.0) * 0.72 + nx.max(0.0) * 0.28)
+                    * rim
+                    * 38.0
+                    * spec_strength
+                    * spec_damp;
+                let body_gloss = (1.0 - ((y - py1) as f32 / (py2 - py1) as f32)).powi(2)
+                    * 14.0
+                    * spec_strength
+                    * spec_damp;
+
+                let highlight = top_sheen + bottom_caustic + body_gloss;
+                r_col = (r_col + highlight).clamp(0.0, 255.0);
+                g_col = (g_col + highlight).clamp(0.0, 255.0);
+                b_col = (b_col + highlight * 1.05).clamp(0.0, 255.0);
+
+                // Premultiplied BGRA output required by UpdateLayeredWindow(AC_SRC_ALPHA).
+                let a = (cov * global_alpha).clamp(0.0, 1.0);
+                let idx = row_off + x * 4;
+                out[idx] = (b_col * a) as u8;
+                out[idx + 1] = (g_col * a) as u8;
+                out[idx + 2] = (r_col * a) as u8;
+                out[idx + 3] = (a * 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[inline]
+fn sample_bilinear_ch(buf: &[u8], w: usize, fx: f32, fy: f32, ch: usize) -> f32 {
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let max_y = (buf.len() / (w * 4)).saturating_sub(1);
+    let y1 = (y0 + 1).min(max_y);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let i00 = (y0 * w + x0) * 4 + ch;
+    let i10 = (y0 * w + x1) * 4 + ch;
+    let i01 = (y1 * w + x0) * 4 + ch;
+    let i11 = (y1 * w + x1) * 4 + ch;
+
+    let top = f32::from(buf[i00]) * (1.0 - tx) + f32::from(buf[i10]) * tx;
+    let bot = f32::from(buf[i01]) * (1.0 - tx) + f32::from(buf[i11]) * tx;
+    top * (1.0 - ty) + bot * ty
+}
+
+fn separable_box_blur_spans(
+    src: &[u8],
+    dst: &mut [u8],
+    scratch: &mut [u8],
+    w: usize,
+    h: usize,
+    r: usize,
+    spans: &[(usize, usize)],
+) {
+    let r = r.min(12);
+    if w == 0 || h == 0 || r == 0 || spans.is_empty() {
+        return;
+    }
+    let diam = (r * 2 + 1) as u32;
+    for &(sx0, sx1) in spans {
+        let sx1 = sx1.min(w);
+        if sx1 <= sx0 {
+            continue;
+        }
+        for y in 0..h {
+            let row = y * w;
+            let mut sb = 0u32;
+            let mut sg = 0u32;
+            let mut sr = 0u32;
+            for k in -(r as isize)..=(r as isize) {
+                let cx = (sx0 as isize + k).clamp(0, (w - 1) as isize) as usize;
+                let idx = (row + cx) * 4;
+                sb += u32::from(src[idx]);
+                sg += u32::from(src[idx + 1]);
+                sr += u32::from(src[idx + 2]);
+            }
+            for x in sx0..sx1 {
+                let o = (row + x) * 4;
+                scratch[o] = (sb / diam) as u8;
+                scratch[o + 1] = (sg / diam) as u8;
+                scratch[o + 2] = (sr / diam) as u8;
+                scratch[o + 3] = 255;
+
+                let rem_x = x.saturating_sub(r);
+                let add_x = (x + r + 1).min(w - 1);
+                let ri = (row + rem_x) * 4;
+                let ai = (row + add_x) * 4;
+                sb = sb + u32::from(src[ai]) - u32::from(src[ri]);
+                sg = sg + u32::from(src[ai + 1]) - u32::from(src[ri + 1]);
+                sr = sr + u32::from(src[ai + 2]) - u32::from(src[ri + 2]);
+            }
+        }
+        for x in sx0..sx1 {
+            let mut sb = 0u32;
+            let mut sg = 0u32;
+            let mut sr = 0u32;
+            for dy in 0..=r {
+                let sy = dy.min(h - 1);
+                let idx = (sy * w + x) * 4;
+                sb += u32::from(scratch[idx]);
+                sg += u32::from(scratch[idx + 1]);
+                sr += u32::from(scratch[idx + 2]);
+            }
+            let top_i = x * 4;
+            sb += u32::from(scratch[top_i]) * r as u32;
+            sg += u32::from(scratch[top_i + 1]) * r as u32;
+            sr += u32::from(scratch[top_i + 2]) * r as u32;
+            for y in 0..h {
+                let o = (y * w + x) * 4;
+                dst[o] = (sb / diam) as u8;
+                dst[o + 1] = (sg / diam) as u8;
+                dst[o + 2] = (sr / diam) as u8;
+                dst[o + 3] = 255;
+
+                let add_y = (y + r + 1).min(h - 1);
+                let sub_y = y.saturating_sub(r);
+                let ia = (add_y * w + x) * 4;
+                let is = (sub_y * w + x) * 4;
+                sb = sb + u32::from(scratch[ia]) - u32::from(scratch[is]);
+                sg = sg + u32::from(scratch[ia + 1]) - u32::from(scratch[is + 1]);
+                sr = sr + u32::from(scratch[ia + 2]) - u32::from(scratch[is + 2]);
+            }
+        }
+    }
+}
+
+fn separable_box_blur(src: &[u8], dst: &mut [u8], scratch: &mut [u8], w: usize, h: usize, r: usize) {
+    let r = r.min(12);
+    let diam = (r * 2 + 1) as u32;
+
+    // Horizontal pass: src -> scratch
+    for y in 0..h {
+        let row = y * w * 4;
+        let mut sb = 0u32;
+        let mut sg = 0u32;
+        let mut sr = 0u32;
+        for dx in 0..=r {
+            let x = dx.min(w - 1);
+            let i = row + x * 4;
+            sb += u32::from(src[i]);
+            sg += u32::from(src[i + 1]);
+            sr += u32::from(src[i + 2]);
+        }
+        sb += u32::from(src[row]) * r as u32;
+        sg += u32::from(src[row + 1]) * r as u32;
+        sr += u32::from(src[row + 2]) * r as u32;
+
+        for x in 0..w {
+            let o = row + x * 4;
+            scratch[o] = (sb / diam) as u8;
+            scratch[o + 1] = (sg / diam) as u8;
+            scratch[o + 2] = (sr / diam) as u8;
+            scratch[o + 3] = 255;
+
+            let add_x = (x + r + 1).min(w - 1);
+            let sub_x = x.saturating_sub(r);
+            let ia = row + add_x * 4;
+            let is = row + sub_x * 4;
+            sb = sb + u32::from(src[ia]) - u32::from(src[is]);
+            sg = sg + u32::from(src[ia + 1]) - u32::from(src[is + 1]);
+            sr = sr + u32::from(src[ia + 2]) - u32::from(src[is + 2]);
+        }
+    }
+
+    // Vertical pass: scratch -> dst
+    for x in 0..w {
+        let mut sb = 0u32;
+        let mut sg = 0u32;
+        let mut sr = 0u32;
+        for dy in 0..=r {
+            let y = dy.min(h - 1);
+            let i = (y * w + x) * 4;
+            sb += u32::from(scratch[i]);
+            sg += u32::from(scratch[i + 1]);
+            sr += u32::from(scratch[i + 2]);
+        }
+        let top_i = x * 4;
+        sb += u32::from(scratch[top_i]) * r as u32;
+        sg += u32::from(scratch[top_i + 1]) * r as u32;
+        sr += u32::from(scratch[top_i + 2]) * r as u32;
+
+        for y in 0..h {
+            let o = (y * w + x) * 4;
+            dst[o] = (sb / diam) as u8;
+            dst[o + 1] = (sg / diam) as u8;
+            dst[o + 2] = (sr / diam) as u8;
+            dst[o + 3] = 255;
+
+            let add_y = (y + r + 1).min(h - 1);
+            let sub_y = y.saturating_sub(r);
+            let ia = (add_y * w + x) * 4;
+            let is = (sub_y * w + x) * 4;
+            sb = sb + u32::from(scratch[ia]) - u32::from(scratch[is]);
+            sg = sg + u32::from(scratch[ia + 1]) - u32::from(scratch[is + 1]);
+            sr = sr + u32::from(scratch[ia + 2]) - u32::from(scratch[is + 2]);
+        }
+    }
+}
+
+fn fast_hash_pixels(buf: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in buf.chunks(64) {
+        if chunk.len() >= 4 {
+            let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            h ^= u64::from(px);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn occlusion_detects_full_and_partial_taskbar_coverage() {
+        let tray = r(0, 1040, 1920, 1080);
+        assert!(!is_rect_fully_covered(tray, &[]));
+        assert!(!is_rect_fully_covered(tray, &[r(0, 1040, 1000, 1080)]));
+        assert!(is_rect_fully_covered(tray, &[r(0, 1000, 1920, 1080)]));
+        // Two tiled windows spanning 100% of taskbar width
+        assert!(is_rect_fully_covered(
+            tray,
+            &[r(960, 1000, 1920, 1080), r(0, 1000, 960, 1080)]
+        ));
+        // 1px gap leaves wallpaper visible -> NOT fully covered
+        assert!(!is_rect_fully_covered(
+            tray,
+            &[r(961, 1000, 1920, 1080), r(0, 1000, 960, 1080)]
+        ));
+    }
+}

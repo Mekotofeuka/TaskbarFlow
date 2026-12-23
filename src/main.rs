@@ -1,0 +1,80 @@
+#![windows_subsystem = "windows"]
+
+mod config;
+mod display_mgr;
+mod easings;
+mod engine;
+mod hook_bridge;
+mod ipc_tray;
+mod liquid_glass;
+mod scheduler;
+mod tray_mirror;
+mod ui;
+mod win32_api;
+
+use config::Config;
+use ipc_tray::IpcRequest;
+use std::io::Write;
+use std::path::PathBuf;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let log_dir = PathBuf::from(local).join("TaskbarFlow").join("logs");
+            let _ = std::fs::create_dir_all(&log_dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_dir.join("panic.log"))
+            {
+                let _ = writeln!(f, "[pid={}] panic: {info}", std::process::id());
+            }
+        }
+        win32_api::emergency_restore_taskbars();
+    }));
+}
+
+fn main() {
+    install_panic_hook();
+
+    // SAFETY: Set Per-Monitor V2 DPI awareness and prevent ghosting before any window creation.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    win32_api::disable_ghosting();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let config_path = Config::config_path();
+
+    if args.iter().any(|a| a == "--stop" || a == "-stop") {
+        let _ = ipc_tray::send_ipc(&IpcRequest::StopDaemon);
+        return;
+    }
+
+    if args.iter().any(|a| a == "--ui") {
+        let _ = ui::run_ui(config_path);
+        return;
+    }
+
+    let has_legacy_flags = args.iter().any(|a| a.contains('='));
+    let daemon_only = args.iter().any(|a| a == "--daemon") || has_legacy_flags;
+
+    let mut cfg = Config::load_or_default(&config_path);
+    if has_legacy_flags {
+        cfg.apply_cli_args(&args);
+        let _ = cfg.save(&config_path);
+    } else if !config_path.exists() {
+        let _ = cfg.save(&config_path);
+    }
+
+    if daemon_only {
+        let _ = ipc_tray::run_daemon(cfg, config_path, false);
+    } else if ipc_tray::find_daemon_hwnd().is_some() {
+        let _ = ui::run_ui(config_path);
+    } else {
+        let _ = ipc_tray::run_daemon(cfg, config_path, true);
+    }
+}

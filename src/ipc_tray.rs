@@ -1,0 +1,851 @@
+use crate::config::{Config, EngineTelemetry, UiTheme};
+use crate::engine::{EngineCommand, EngineHandle};
+use crate::scheduler;
+use crate::win32_api;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, FindWindowW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, KillTimer, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_COPYDATA,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
+};
+use windows::core::PCWSTR;
+
+const DAEMON_CLASS: PCWSTR = windows::core::w!("TaskbarFlow_Daemon_IPC");
+const MUTEX_NAME: PCWSTR = windows::core::w!("Local\\TaskbarFlow_Daemon_SingleInstance");
+const IPC_MAGIC: usize = 0x5442_4631; // "TBF1"
+
+const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+const TIMER_TELEMETRY_ID: usize = 1;
+const TIMER_CONFIG_SAVE_ID: usize = 2;
+const TIMER_RECALC_COALESCE_ID: usize = 3;
+
+const SPI_SETDESKWALLPAPER: usize = 0x0014;
+const SPI_SETWORKAREA: usize = 0x002F;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+const MENU_OPEN_UI: usize = 1001;
+const MENU_TOGGLE_PAUSE: usize = 1002;
+const MENU_RESTART_ENGINE: usize = 1003;
+const MENU_REVERT_EXIT: usize = 1004;
+const UI_WINDOW_TITLE: PCWSTR = windows::core::w!("TaskbarFlow Studio");
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcRequest {
+    ApplyConfig { config: Config },
+    SetTheme { theme: UiTheme },
+    SetLang { lang: String },
+    FlushTelemetry,
+    OpenUi,
+    TogglePause,
+    RestartEngine,
+    StopDaemon,
+    StopLegacyTaskbarX,
+    SetAutostart { enabled: bool, delay_sec: u32 },
+}
+
+pub fn telemetry_file_path() -> PathBuf {
+    std::env::temp_dir().join("taskbarflow-telemetry.json")
+}
+
+pub fn find_daemon_hwnd() -> Option<HWND> {
+    // SAFETY: Standard FindWindowW lookup by exact window class.
+    let hwnd = unsafe { FindWindowW(DAEMON_CLASS, PCWSTR::null()) }.ok()?;
+    if hwnd.is_invalid() { None } else { Some(hwnd) }
+}
+
+pub fn send_ipc(req: &IpcRequest) -> bool {
+    let Some(hwnd) = find_daemon_hwnd() else {
+        return false;
+    };
+    let Ok(json) = serde_json::to_vec(req) else {
+        return false;
+    };
+    let cds = COPYDATASTRUCT {
+        dwData: IPC_MAGIC,
+        cbData: json.len() as u32,
+        lpData: json.as_ptr() as *mut _,
+    };
+    let mut result = 0usize;
+    // SAFETY: SendMessageTimeoutW is bounded (1500ms) and cds points to live stack/vec data.
+    unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM((&cds as *const COPYDATASTRUCT) as isize),
+            SMTO_ABORTIFHUNG,
+            1500,
+            Some(&mut result),
+        )
+        .0 != 0
+    }
+}
+
+pub fn read_telemetry_snapshot() -> EngineTelemetry {
+    let path = telemetry_file_path();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return EngineTelemetry::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn spawn_ui_process() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(child) = Command::new(exe).arg("--ui").spawn()
+    {
+        win32_api::allow_child_foreground(child.id());
+    }
+}
+
+struct DaemonCtx {
+    daemon_hwnd: RwLock<usize>,
+    config: RwLock<Config>,
+    config_dirty: AtomicBool,
+    config_path: PathBuf,
+    engine_tx: std::sync::mpsc::Sender<EngineCommand>,
+    telemetry: Arc<RwLock<EngineTelemetry>>,
+    initial_telem_written: AtomicBool,
+    taskbar_created_msg: u32,
+    tray_added: RwLock<bool>,
+    recalc_pending: AtomicBool,
+    tray_changed_pending: AtomicBool,
+    explorer_hooks: RwLock<Vec<usize>>,
+}
+
+static DAEMON_CTX: OnceLock<Arc<DaemonCtx>> = OnceLock::new();
+
+pub struct InstanceGuard(HANDLE);
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Closes mutex handle acquired in try_acquire_single_instance.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn try_acquire_single_instance() -> Option<InstanceGuard> {
+    // SAFETY: Creates a named local mutex; ERROR_ALREADY_EXISTS means another daemon is running.
+    unsafe {
+        let handle = CreateMutexW(None, false, MUTEX_NAME).ok()?;
+        if GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            return None;
+        }
+        Some(InstanceGuard(handle))
+    }
+}
+
+pub fn run_daemon(initial_cfg: Config, config_path: PathBuf, open_ui_on_start: bool) -> anyhow::Result<()> {
+    let _guard = match try_acquire_single_instance() {
+        Some(g) => g,
+        None => {
+            let _ = send_ipc(&IpcRequest::ApplyConfig { config: initial_cfg });
+            if open_ui_on_start {
+                let _ = send_ipc(&IpcRequest::OpenUi);
+            }
+            return Ok(());
+        }
+    };
+
+    let engine = EngineHandle::spawn(initial_cfg.clone());
+    // SAFETY: RegisterWindowMessageW returns a unique system-wide message ID for Explorer restarts.
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
+
+    let ctx = Arc::new(DaemonCtx {
+        daemon_hwnd: RwLock::new(0),
+        config: RwLock::new(initial_cfg.clone()),
+        config_dirty: AtomicBool::new(false),
+        config_path,
+        engine_tx: engine.tx.clone(),
+        telemetry: Arc::clone(&engine.telemetry),
+        initial_telem_written: AtomicBool::new(false),
+        taskbar_created_msg,
+        tray_added: RwLock::new(false),
+        recalc_pending: AtomicBool::new(false),
+        tray_changed_pending: AtomicBool::new(false),
+        explorer_hooks: RwLock::new(Vec::new()),
+    });
+    let _ = DAEMON_CTX.set(Arc::clone(&ctx));
+
+    let hwnd = create_daemon_window()?;
+    if let Ok(mut h) = ctx.daemon_hwnd.write() {
+        *h = hwnd.0 as usize;
+    }
+
+    // Permit IPC & TaskbarCreated through UIPI in case daemon was started elevated.
+    win32_api::allow_message_through_uipi(hwnd, WM_COPYDATA);
+    if taskbar_created_msg != 0 {
+        win32_api::allow_message_through_uipi(hwnd, taskbar_created_msg);
+    }
+
+    if initial_cfg.show_tray_icon {
+        add_tray_icon(hwnd, &ctx);
+    }
+
+    // SAFETY: Subscribe to session lock/unlock events and WinEvent hooks (zero polling latency).
+    unsafe {
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        let _ = SetTimer(Some(hwnd), TIMER_TELEMETRY_ID, 700, None);
+    }
+    let global_hooks = install_global_win_events();
+    reinstall_explorer_win_events(&ctx);
+
+    // Write initial snapshot immediately only if engine already published live monitors;
+    // otherwise TIMER_TELEMETRY_ID flushes once as soon as monitors are populated.
+    if should_write_initial_telemetry_ctx(&ctx) {
+        write_telemetry_file(&ctx);
+        ctx.initial_telem_written.store(true, Ordering::Release);
+    }
+
+    if open_ui_on_start {
+        spawn_ui_process();
+    }
+
+    // Win32 message pump.
+    let mut msg = MSG::default();
+    // SAFETY: Standard Win32 message loop for hidden IPC/tray window.
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        flush_pending_config_save(&ctx);
+        for h in global_hooks {
+            let _ = UnhookWinEvent(h);
+        }
+        unhook_explorer_win_events(&ctx);
+        let _ = WTSUnRegisterSessionNotification(hwnd);
+        remove_tray_icon(hwnd, &ctx);
+        let _ = DestroyWindow(hwnd);
+    }
+
+    engine.shutdown();
+    let _ = std::fs::remove_file(telemetry_file_path());
+    Ok(())
+}
+
+fn create_daemon_window() -> anyhow::Result<HWND> {
+    // SAFETY: Registers and creates our hidden message-only-capable top-level window
+    // (top-level invisible window, not HWND_MESSAGE, so it receives TaskbarCreated & WM_DISPLAYCHANGE).
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(daemon_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: DAEMON_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            DAEMON_CLASS,
+            windows::core::w!("TaskbarFlow Daemon"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )?;
+        Ok(hwnd)
+    }
+}
+
+fn add_tray_icon(hwnd: HWND, ctx: &DaemonCtx) {
+    // SAFETY: Queries standard small icon size for crisp DPI-matched tray rendering.
+    let icon_px = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_CALLBACK,
+        hIcon: win32_api::load_embedded_icon(icon_px),
+        ..Default::default()
+    };
+    let tip = "TaskbarFlow — клик: настройки";
+    for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *dst = src;
+    }
+    // SAFETY: Adds tray icon owned by `hwnd`.
+    unsafe {
+        if Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+            && let Ok(mut g) = ctx.tray_added.write()
+        {
+            *g = true;
+        }
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND, ctx: &DaemonCtx) {
+    let is_added = ctx.tray_added.read().map(|g| *g).unwrap_or(false);
+    if !is_added {
+        return;
+    }
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    // SAFETY: Removes tray icon owned by `hwnd`.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+    if let Ok(mut g) = ctx.tray_added.write() {
+        *g = false;
+    }
+}
+
+fn show_tray_menu(hwnd: HWND, ctx: &DaemonCtx) {
+    let (paused, is_ru) = ctx
+        .config
+        .read()
+        .map(|c| (c.paused, c.ui_lang == "ru"))
+        .unwrap_or((false, false));
+    // SAFETY: Builds native Win32 popup menu and tracks selection synchronously.
+    unsafe {
+        let Ok(hmenu) = CreatePopupMenu() else { return };
+        let (lbl_open, lbl_pause, lbl_rescan, lbl_exit) = if is_ru {
+            (
+                windows::core::w!("Настройки TaskbarFlow"),
+                windows::core::w!("Пауза (вернуть панель влево)"),
+                windows::core::w!("Пересканировать мониторы"),
+                windows::core::w!("Сбросить панель и выйти"),
+            )
+        } else {
+            (
+                windows::core::w!("TaskbarFlow Studio"),
+                windows::core::w!("Pause (restore left alignment)"),
+                windows::core::w!("Rescan monitors"),
+                windows::core::w!("Revert & Exit"),
+            )
+        };
+        let _ = AppendMenuW(hmenu, MF_STRING, MENU_OPEN_UI, lbl_open);
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED },
+            MENU_TOGGLE_PAUSE,
+            lbl_pause,
+        );
+        let _ = AppendMenuW(hmenu, MF_STRING, MENU_RESTART_ENGINE, lbl_rescan);
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, MENU_REVERT_EXIT, lbl_exit);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        // Required per MSDN Q135788 so clicking outside dismisses the tray menu cleanly.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+    }
+}
+
+/// Global WinEvents are limited strictly to top-level window focus/minimize/move/cloak transitions.
+fn install_global_win_events() -> Vec<HWINEVENTHOOK> {
+    let ranges = [
+        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+        (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+    ];
+    let mut hooks = Vec::with_capacity(ranges.len());
+    for (min, max) in ranges {
+        // SAFETY: Out-of-context WinEvent hook runs callback on this thread's message pump.
+        let h = unsafe {
+            SetWinEventHook(
+                min,
+                max,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !h.is_invalid() {
+            hooks.push(h);
+        }
+    }
+    hooks
+}
+
+fn unhook_explorer_win_events(ctx: &DaemonCtx) {
+    if let Ok(mut list) = ctx.explorer_hooks.write() {
+        for raw in list.drain(..) {
+            // SAFETY: Unhooks previously registered HWINEVENTHOOK.
+            unsafe {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut _));
+            }
+        }
+    }
+}
+
+/// High-frequency structural events (CREATE/DESTROY/SHOW/HIDE/REORDER/LOCATIONCHANGE) are scoped
+/// strictly to `explorer.exe`'s PID so foreign apps (browsers, IDEs, games) cause 0 WinEvent traffic.
+fn reinstall_explorer_win_events(ctx: &DaemonCtx) {
+    unhook_explorer_win_events(ctx);
+    let Some(explorer_pid) = win32_api::find_explorer_pid() else {
+        return;
+    };
+    let ranges = [
+        (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
+        (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+        (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+    ];
+    let mut installed = Vec::with_capacity(ranges.len());
+    for (min, max) in ranges {
+        // SAFETY: Out-of-context WinEvent hook scoped exclusively to explorer.exe PID.
+        let h = unsafe {
+            SetWinEventHook(
+                min,
+                max,
+                None,
+                Some(win_event_proc),
+                explorer_pid,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !h.is_invalid() {
+            installed.push(h.0 as usize);
+        }
+    }
+    if let Ok(mut list) = ctx.explorer_hooks.write() {
+        *list = installed;
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // Ignore non-window child object events (caret, scrollbars, DOM children) to keep idle CPU ~0%.
+    if id_object != 0 || id_child != 0 {
+        return;
+    }
+    let Some(ctx) = DAEMON_CTX.get() else { return };
+    if matches!(event, EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_REORDER) {
+        let cls = win32_api::get_class_name(hwnd);
+        if cls == "TrayNotifyWnd" {
+            ctx.tray_changed_pending.store(true, Ordering::Release);
+        } else if !matches!(
+            cls.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MSTaskListWClass"
+        ) {
+            return;
+        }
+    }
+
+    // Coalesce burst WinEvents into a single 16ms wake-up so the engine channel can never back up.
+    if !ctx.recalc_pending.swap(true, Ordering::AcqRel)
+        && let Ok(h) = ctx.daemon_hwnd.read()
+        && *h != 0
+    {
+        // SAFETY: Arms a 16ms one-shot coalescing timer on the daemon message window.
+        unsafe {
+            let _ = SetTimer(Some(HWND(*h as *mut _)), TIMER_RECALC_COALESCE_ID, 16, None);
+        }
+    }
+}
+
+fn schedule_debounced_config_save(hwnd: HWND, ctx: &DaemonCtx) {
+    ctx.config_dirty.store(true, Ordering::Release);
+    // SAFETY: Trailing 400ms debounce timer coalesces rapid UI slider drags into a single disk write.
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_CONFIG_SAVE_ID, 400, None);
+    }
+}
+
+fn flush_pending_config_save(ctx: &DaemonCtx) {
+    if ctx.config_dirty.swap(false, Ordering::AcqRel)
+        && let Ok(g) = ctx.config.read()
+    {
+        let _ = g.save(&ctx.config_path);
+    }
+}
+
+unsafe fn read_lparam_wide_str(lparam: LPARAM) -> Option<String> {
+    if lparam.0 == 0 {
+        return None;
+    }
+    let ptr = lparam.0 as *const u16;
+    let mut buf = Vec::with_capacity(32);
+    for i in 0..64 {
+        // SAFETY: WM_SETTINGCHANGE lParam (when non-zero) is a NUL-terminated UTF-16 string.
+        let ch = unsafe { *ptr.add(i) };
+        if ch == 0 {
+            break;
+        }
+        buf.push(ch);
+    }
+    Some(String::from_utf16_lossy(&buf))
+}
+
+unsafe extern "system" fn daemon_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if let Some(ctx) = DAEMON_CTX.get() {
+        if msg == ctx.taskbar_created_msg && msg != 0 {
+            let show_tray = ctx.config.read().map(|c| c.show_tray_icon).unwrap_or(true);
+            if show_tray {
+                add_tray_icon(hwnd, ctx);
+            }
+            reinstall_explorer_win_events(ctx);
+            let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+            return LRESULT(0);
+        }
+
+        match msg {
+            WM_DISPLAYCHANGE => {
+                let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+                return LRESULT(0);
+            }
+            WM_SETTINGCHANGE => {
+                if wparam.0 == SPI_SETDESKWALLPAPER {
+                    let _ = ctx.engine_tx.send(EngineCommand::InvalidateWallpaper);
+                } else if wparam.0 == SPI_SETWORKAREA {
+                    let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+                } else if let Some(section) = unsafe { read_lparam_wide_str(lparam) }
+                    && (section.eq_ignore_ascii_case("TraySettings")
+                        || section.eq_ignore_ascii_case("ImmersiveColorSet"))
+                {
+                    let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+                }
+                return LRESULT(0);
+            }
+            WM_POWERBROADCAST => {
+                if matches!(
+                    wparam.0,
+                    PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC | PBT_APMPOWERSTATUSCHANGE
+                ) {
+                    let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+                }
+                return LRESULT(0);
+            }
+            WM_WTSSESSION_CHANGE => {
+                if wparam.0 == WTS_SESSION_LOCK as usize {
+                    let _ = ctx.engine_tx.send(EngineCommand::SetSessionLocked(true));
+                } else if wparam.0 == WTS_SESSION_UNLOCK as usize {
+                    let _ = ctx.engine_tx.send(EngineCommand::SetSessionLocked(false));
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_RECALC_COALESCE_ID => {
+                // SAFETY: Cancel one-shot coalesce timer before dispatching.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_RECALC_COALESCE_ID);
+                }
+                ctx.recalc_pending.store(false, Ordering::Release);
+                if ctx.tray_changed_pending.swap(false, Ordering::AcqRel) {
+                    let _ = ctx.engine_tx.send(EngineCommand::TrayNotifyChanged);
+                } else {
+                    let _ = ctx.engine_tx.send(EngineCommand::TriggerRecalc);
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_CONFIG_SAVE_ID => {
+                // SAFETY: Cancel one-shot debounce timer and persist config to disk.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_CONFIG_SAVE_ID);
+                }
+                flush_pending_config_save(ctx);
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_TELEMETRY_ID => {
+                // Retry tray icon registration if Explorer was still starting at logon.
+                let want_tray = ctx.config.read().map(|c| c.show_tray_icon).unwrap_or(true);
+                let has_tray = ctx.tray_added.read().map(|g| *g).unwrap_or(false);
+                if want_tray && !has_tray {
+                    add_tray_icon(hwnd, ctx);
+                }
+                // Flush once after engine populates monitors, then only while Studio UI is open.
+                let need_initial = should_write_initial_telemetry_ctx(ctx);
+                let ui_open = unsafe { FindWindowW(PCWSTR::null(), UI_WINDOW_TITLE) }
+                    .is_ok_and(|h| !h.is_invalid());
+                if need_initial || ui_open {
+                    write_telemetry_file(ctx);
+                    if need_initial {
+                        ctx.initial_telem_written.store(true, Ordering::Release);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_TRAY_CALLBACK => {
+                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                if mouse_msg == WM_LBUTTONUP {
+                    write_telemetry_file(ctx);
+                    spawn_ui_process();
+                } else if mouse_msg == WM_RBUTTONUP {
+                    show_tray_menu(hwnd, ctx);
+                }
+                return LRESULT(0);
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xFFFF;
+                match id {
+                    MENU_OPEN_UI => {
+                        write_telemetry_file(ctx);
+                        spawn_ui_process();
+                    }
+                    MENU_TOGGLE_PAUSE => handle_ipc(hwnd, ctx, IpcRequest::TogglePause),
+                    MENU_RESTART_ENGINE => handle_ipc(hwnd, ctx, IpcRequest::RestartEngine),
+                    MENU_REVERT_EXIT => handle_ipc(hwnd, ctx, IpcRequest::StopDaemon),
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_COPYDATA => {
+                // SAFETY: lparam points to a valid COPYDATASTRUCT during WM_COPYDATA.
+                let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+                if cds.dwData == IPC_MAGIC && !cds.lpData.is_null() && cds.cbData > 0 {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+                    };
+                    if let Ok(req) = serde_json::from_slice::<IpcRequest>(bytes) {
+                        handle_ipc(hwnd, ctx, req);
+                        return LRESULT(1);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                // SAFETY: Terminates the daemon message loop cleanly.
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: Default window procedure for unhandled messages.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn handle_ipc(hwnd: HWND, ctx: &DaemonCtx, req: IpcRequest) {
+    match req {
+        IpcRequest::ApplyConfig { mut config } => {
+            config.sanitize();
+            let show_tray = config.show_tray_icon;
+            if let Ok(mut g) = ctx.config.write() {
+                *g = config.clone();
+            }
+            schedule_debounced_config_save(hwnd, ctx);
+            if show_tray {
+                let added = ctx.tray_added.read().map(|g| *g).unwrap_or(false);
+                if !added {
+                    add_tray_icon(hwnd, ctx);
+                }
+            } else {
+                remove_tray_icon(hwnd, ctx);
+            }
+            let _ = ctx.engine_tx.send(EngineCommand::ApplyConfig(config));
+            write_telemetry_file(ctx);
+        }
+        IpcRequest::SetTheme { theme } => {
+            if let Ok(mut g) = ctx.config.write() {
+                g.ui_theme = theme;
+                let _ = g.save(&ctx.config_path);
+                ctx.config_dirty.store(false, Ordering::Release);
+            }
+        }
+        IpcRequest::SetLang { lang } => {
+            if (lang == "ru" || lang == "en")
+                && let Ok(mut g) = ctx.config.write()
+            {
+                g.ui_lang = lang;
+                let _ = g.save(&ctx.config_path);
+                ctx.config_dirty.store(false, Ordering::Release);
+            }
+        }
+        IpcRequest::FlushTelemetry => {
+            write_telemetry_file(ctx);
+            if ctx
+                .telemetry
+                .read()
+                .map(|t| t.running && !t.monitors.is_empty())
+                .unwrap_or(false)
+            {
+                ctx.initial_telem_written.store(true, Ordering::Release);
+            }
+        }
+        IpcRequest::OpenUi => {
+            write_telemetry_file(ctx);
+            spawn_ui_process();
+        }
+        IpcRequest::TogglePause => {
+            let next_cfg = if let Ok(mut g) = ctx.config.write() {
+                g.paused = !g.paused;
+                let _ = g.save(&ctx.config_path);
+                ctx.config_dirty.store(false, Ordering::Release);
+                g.clone()
+            } else {
+                return;
+            };
+            if next_cfg.paused {
+                let _ = ctx.engine_tx.send(EngineCommand::RevertAndPause);
+            } else {
+                let _ = ctx.engine_tx.send(EngineCommand::ApplyConfig(next_cfg));
+            }
+            write_telemetry_file(ctx);
+        }
+        IpcRequest::RestartEngine => {
+            reinstall_explorer_win_events(ctx);
+            let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+        }
+        IpcRequest::StopDaemon => {
+            flush_pending_config_save(ctx);
+            // SAFETY: Posts WM_QUIT to exit message loop and trigger EngineHandle::shutdown().
+            unsafe { PostQuitMessage(0) };
+        }
+        IpcRequest::StopLegacyTaskbarX => {
+            let tx = ctx.engine_tx.clone();
+            std::thread::spawn(move || {
+                scheduler::stop_legacy_taskbarx();
+                let _ = tx.send(EngineCommand::ReenumerateTaskbars);
+            });
+        }
+        IpcRequest::SetAutostart { enabled, delay_sec } => {
+            if let Ok(mut g) = ctx.config.write() {
+                g.startup_delay_sec = delay_sec;
+                let _ = g.save(&ctx.config_path);
+                ctx.config_dirty.store(false, Ordering::Release);
+            }
+            let tx = ctx.engine_tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(exe) = std::env::current_exe() {
+                    if enabled {
+                        let _ = scheduler::enable(&exe, delay_sec);
+                    } else {
+                        let _ = scheduler::disable();
+                    }
+                }
+                let _ = tx.send(EngineCommand::RefreshAutostart);
+            });
+            write_telemetry_file(ctx);
+        }
+    }
+}
+
+fn should_write_initial_telemetry(already_written: bool, telem: &EngineTelemetry) -> bool {
+    !already_written && telem.running && !telem.monitors.is_empty()
+}
+
+fn should_write_initial_telemetry_ctx(ctx: &DaemonCtx) -> bool {
+    if ctx.initial_telem_written.load(Ordering::Acquire) {
+        return false;
+    }
+    ctx.telemetry
+        .read()
+        .map(|t| should_write_initial_telemetry(false, &t))
+        .unwrap_or(false)
+}
+
+fn write_telemetry_file(ctx: &DaemonCtx) {
+    let Ok(guard) = ctx.telemetry.read() else { return };
+    if let Ok(json) = serde_json::to_vec(&*guard) {
+        let path = telemetry_file_path();
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MonitorTelemetry;
+
+    #[test]
+    fn initial_telemetry_waits_for_live_monitors_and_fires_once() {
+        let empty = EngineTelemetry::default();
+        assert!(!should_write_initial_telemetry(false, &empty));
+
+        let running_empty = EngineTelemetry {
+            running: true,
+            ..EngineTelemetry::default()
+        };
+        assert!(!should_write_initial_telemetry(false, &running_empty));
+
+        let populated = EngineTelemetry {
+            running: true,
+            daemon_ram_kb: 12000,
+            monitors: vec![MonitorTelemetry {
+                hwnd: 1,
+                name: "DISPLAY1".into(),
+                is_primary: true,
+                orientation: "H".into(),
+                screen_width: 1920,
+                screen_height: 1080,
+                icons_span: 400,
+                target_pos: 760,
+                current_pos: 760,
+                has_maximized: false,
+                is_fullscreen: false,
+            }],
+            ..EngineTelemetry::default()
+        };
+        assert!(should_write_initial_telemetry(false, &populated));
+        assert!(!should_write_initial_telemetry(true, &populated));
+    }
+
+    #[test]
+    fn flush_telemetry_ipc_roundtrips() {
+        let raw = serde_json::to_string(&IpcRequest::FlushTelemetry).unwrap();
+        let parsed: IpcRequest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, IpcRequest::FlushTelemetry);
+    }
+}

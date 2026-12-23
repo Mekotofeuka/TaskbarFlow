@@ -6,6 +6,7 @@
 
 [English](README.md) | Русский
 
+[![Последний релиз](https://img.shields.io/github/v/release/Mekotofeuka/TaskbarFlow?style=flat-square&color=6366F1&label=Release)](https://github.com/Mekotofeuka/TaskbarFlow/releases/latest)
 [![Платформа](https://img.shields.io/badge/Windows-10%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Mekotofeuka/TaskbarFlow)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=black)](https://www.rust-lang.org/)
 [![Память](https://img.shields.io/badge/RAM-~2.3%20%D0%9C%D0%91-2EA043?style=flat-square)](#замеры-потребления-ресурсов)
@@ -58,7 +59,17 @@ TaskbarFlow написан на чистом Rust без Electron и .NET. Он 
 | `liquid_glass` (30 FPS) | ~0.32% | 7.3 МБ | 11 |
 | `liquid_glass` (Эко + зеркало трея) | ~0.17% | 8.0 МБ | 11 |
 
-## Сборка и запуск
+## Скачать и запустить
+
+### Готовая сборка (рекомендуется)
+
+1. Скачайте архив `TaskbarFlow-v*-win-x64.zip` на странице [**GitHub Releases**](https://github.com/Mekotofeuka/TaskbarFlow/releases/latest).
+2. Распакуйте папку `TaskbarFlow` в любое постоянное место (например, `C:\Apps\TaskbarFlow\`). Оба файла — `TaskbarFlow.exe` и `TaskbarFlowHook.dll` — должны лежать рядом, не запускайте `.exe` прямо из окна архиватора.
+3. Запустите `TaskbarFlow.exe`: откроется окно настроек Studio UI, где можно включить **Автозапуск Windows** (в фоне через `--daemon`).
+
+> **Про SmartScreen и антивирус:** проект бесплатный и не подписан платным EV-сертификатом, а для подавления чёрных вспышек панели использует открытый `TaskbarFlowHook.dll`. При первом запуске Windows SmartScreen может показать предупреждение («Подробнее» → «Выполнить в любом случае»). Релизные архивы собираются автоматически из этого репозитория в GitHub Actions и идут вместе с `SHA256SUMS.txt` для проверки хэшей — либо вы можете собрать программу сами из исходников ниже.
+
+### Сборка из исходников
 
 Понадобятся Windows 10 (x64), тулчейн Rust (`x86_64-pc-windows-msvc`, edition 2024) и WebView2 Runtime (обычно уже есть в системе; нужен только для окна `--ui`).
 

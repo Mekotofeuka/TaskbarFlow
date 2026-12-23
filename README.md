@@ -6,6 +6,7 @@
 
 English | [Русский](README.ru.md)
 
+[![Latest Release](https://img.shields.io/github/v/release/Mekotofeuka/TaskbarFlow?style=flat-square&color=6366F1)](https://github.com/Mekotofeuka/TaskbarFlow/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Mekotofeuka/TaskbarFlow)
 [![Built with Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=black)](https://www.rust-lang.org/)
 [![Memory](https://img.shields.io/badge/RAM-~2.3%20MB-2EA043?style=flat-square)](#measured-resource-usage)
@@ -59,6 +60,14 @@ Measured on Windows 10 (16 logical CPUs, dual 1080p monitors at 240 Hz and 75 Hz
 | `liquid_glass` (Eco + tray mirror) | ~0.17% | 8.0 MB | 11 |
 
 ## Quick start
+
+### Download (portable, recommended)
+
+1. Download `TaskbarFlow-v*-win-x64.zip` from [**GitHub Releases**](https://github.com/Mekotofeuka/TaskbarFlow/releases/latest).
+2. Extract the `TaskbarFlow` folder to a permanent location (for example, `C:\Apps\TaskbarFlow\`) — keep `TaskbarFlow.exe` and `TaskbarFlowHook.dll` together in the same folder, and do not run directly from inside a zip preview.
+3. Double-click `TaskbarFlow.exe` to start the engine and open Studio UI. Enable **Windows Startup** in Settings if you want it to run silently (`--daemon`) at sign-in.
+
+> **SmartScreen & Antivirus note:** TaskbarFlow is free open-source software without a paid EV code-signing certificate, and uses a small open-source hook DLL (`TaskbarFlowHook.dll`) to prevent Windows 10 taskbar style flicker. On first launch, Windows SmartScreen may show a warning (*More info → Run anyway*). Release archives are built automatically from this repository via GitHub Actions and ship with `SHA256SUMS.txt` so you can verify every file—or build from source below.
 
 ### Build from source
 

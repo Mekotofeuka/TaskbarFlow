@@ -14,5 +14,9 @@ fn main() {
     res.set_icon("assets/icon.ico");
     res.set("ProductName", "TaskbarFlow");
     res.set("FileDescription", "TaskbarFlow — Native Windows Taskbar Engine");
+    res.set("CompanyName", "Mekotofeuka (Open Source)");
+    res.set("OriginalFilename", "TaskbarFlow.exe");
+    res.set("InternalName", "TaskbarFlow");
+    res.set("LegalCopyright", "MIT License — TaskbarFlow Contributors");
     res.compile().expect("failed to compile Windows icon/manifest resources");
 }

@@ -2033,7 +2033,7 @@ checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
 
 [[package]]
 name = "taskbar-flow"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "taskbarflow-hook"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "tendril"

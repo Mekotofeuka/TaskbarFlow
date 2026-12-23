@@ -3,7 +3,7 @@ members = [".", "hook"]
 
 [package]
 name = "taskbar-flow"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Ultra-lightweight native Rust taskbar centering, animation, and styling engine for Windows 10"
 
@@ -57,7 +57,7 @@ winresource = "0.1"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 panic = "abort"
-strip = true
+strip = "debuginfo"

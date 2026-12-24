@@ -29,17 +29,19 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, DisableProcessWindowsGhosting,
-    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GCLP_HBRBACKGROUND, GWL_EXSTYLE,
-    GWL_STYLE, GetClassNameW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, IDI_APPLICATION,
-    IMAGE_ICON, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
-    LWA_ALPHA, LoadIconW, LoadImageW, MSG, MSGFLT_ALLOW, OBJID_CLIENT, PM_REMOVE, PeekMessageW,
-    PostMessageW, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetClassLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindowAsync, TranslateMessage, WINDOWPLACEMENT, WM_DWMCOLORIZATIONCOLORCHANGED,
-    WM_DWMCOMPOSITIONCHANGED, WM_SETICON, WM_THEMECHANGED, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
+    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GCLP_HBRBACKGROUND, GW_HWNDNEXT,
+    GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
+    GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    IDI_APPLICATION, IMAGE_ICON, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, LoadIconW, LoadImageW, MSG, MSGFLT_ALLOW, OBJID_CLIENT,
+    PM_REMOVE, PeekMessageW, PostMessageW, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TranslateMessage, WINDOWPLACEMENT,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_DWMCOMPOSITIONCHANGED, WM_SETICON, WM_THEMECHANGED,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_VISIBLE,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
 
@@ -623,7 +625,218 @@ fn is_shell_or_desktop_class(cls: &str) -> bool {
             | "Windows.UI.Core.CoreWindow"
             | "TaskListThumbnailWnd"
             | "TaskbarFlow_LiquidGlass"
+            | "TaskbarFlow_TrayMirror"
     )
+}
+
+fn is_shell_flyout_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Windows.UI.Core.CoreWindow"
+            | "NotifyIconOverflowWindow"
+            | "#32768"
+            | "Xaml_WindowedPopupClass"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "TaskListThumbnailWnd"
+    )
+}
+
+pub fn is_window_topmost(hwnd: HWND) -> bool {
+    // SAFETY: Read-only extended style query.
+    unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 }
+}
+
+pub fn is_above_in_zorder(upper: HWND, lower: HWND) -> bool {
+    // SAFETY: Walks Z-order upwards from `lower` via `GW_HWNDPREV`.
+    unsafe {
+        let mut cur = lower;
+        for _ in 0..64 {
+            match GetWindow(cur, GW_HWNDPREV) {
+                Ok(prev) if !prev.is_invalid() => {
+                    if prev == upper {
+                        return true;
+                    }
+                    cur = prev;
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+}
+
+/// Demotes `tray_hwnd` directly behind `behind_hwnd` without stealing focus or blocking Explorer.
+pub fn demote_window_behind(tray_hwnd: HWND, behind_hwnd: HWND) {
+    if !is_valid_window(tray_hwnd) || !is_valid_window(behind_hwnd) {
+        return;
+    }
+    // SAFETY: SWP_ASYNCWINDOWPOS avoids cross-process deadlock on Explorer's taskbar thread.
+    unsafe {
+        let _ = SetWindowPos(
+            tray_hwnd,
+            Some(behind_hwnd),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+/// Restores `tray_hwnd` to the topmost band after a prior fullscreen demotion.
+pub fn promote_window_topmost(tray_hwnd: HWND) {
+    if !is_valid_window(tray_hwnd) {
+        return;
+    }
+    // SAFETY: SWP_ASYNCWINDOWPOS avoids cross-process deadlock on Explorer's taskbar thread.
+    unsafe {
+        let _ = SetWindowPos(
+            tray_hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+fn rect_covers(outer: RECT, inner: RECT) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+}
+
+fn rect_intersects_interior(a: RECT, b: RECT, min_overlap: i32) -> bool {
+    let ow = a.right.min(b.right) - a.left.max(b.left);
+    let oh = a.bottom.min(b.bottom) - a.top.max(b.top);
+    ow >= min_overlap && oh >= min_overlap
+}
+
+fn rect_center_in(r: RECT, bounds: RECT) -> bool {
+    if r.right <= r.left || r.bottom <= r.top {
+        return false;
+    }
+    let cx = r.left + (r.right - r.left) / 2;
+    let cy = r.top + (r.bottom - r.top) / 2;
+    cx >= bounds.left && cx < bounds.right && cy >= bounds.top && cy < bounds.bottom
+}
+
+fn is_true_fullscreen_rect(rect: RECT, bounds: RECT, work: RECT) -> bool {
+    let covers_monitor = rect_covers(rect, bounds);
+    let is_just_work_area = rect.left == work.left
+        && rect.top == work.top
+        && rect.right == work.right
+        && rect.bottom == work.bottom
+        && (work.left != bounds.left
+            || work.top != bounds.top
+            || work.right != bounds.right
+            || work.bottom != bounds.bottom);
+    covers_monitor && !is_just_work_area
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarFullscreenState {
+    None,
+    CoveredBehind(HWND),
+    CoveredNeedsDemote(HWND),
+}
+
+/// Inspects top-level Z-order on `tray_hwnd`'s monitor to determine whether an unoccluded
+/// true-fullscreen window covers the monitor, and whether Explorer erroneously left `tray_hwnd`
+/// stacked above it (e.g. Win10 `Shell_SecondaryTrayWnd` re-promoting when focus is on monitor 1).
+pub fn inspect_taskbar_fullscreen(tray_hwnd: HWND) -> TaskbarFullscreenState {
+    if !is_valid_window(tray_hwnd) {
+        return TaskbarFullscreenState::None;
+    }
+    let Some(mon) = monitor_info_for_window(tray_hwnd) else {
+        return TaskbarFullscreenState::None;
+    };
+    let has_reserved_work_area = mon.work.left != mon.bounds.left
+        || mon.work.top != mon.bounds.top
+        || mon.work.right != mon.bounds.right
+        || mon.work.bottom != mon.bounds.bottom;
+
+    // SAFETY: Read-only Win32 Z-order, foreground, and geometry queries.
+    unsafe {
+        if !IsWindowVisible(tray_hwnd).as_bool() {
+            return TaskbarFullscreenState::None;
+        }
+        // Never fight the user when they explicitly focused the taskbar, its owned mirror/popup,
+        // or a non-fullscreen window / Start menu on this same monitor.
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            if fg == tray_hwnd || GetWindow(fg, GW_OWNER).ok() == Some(tray_hwnd) {
+                return TaskbarFullscreenState::None;
+            }
+            if IsWindowVisible(fg).as_bool()
+                && !IsIconic(fg).as_bool()
+                && !is_window_cloaked(fg)
+                && let Some(fg_ext) = get_extended_frame_bounds(fg)
+                && rect_center_in(fg_ext, mon.bounds)
+                && !is_true_fullscreen_rect(fg_ext, mon.bounds, mon.work)
+            {
+                return TaskbarFullscreenState::None;
+            }
+        }
+
+        let Ok(mut cur) = GetTopWindow(None) else {
+            return TaskbarFullscreenState::None;
+        };
+        let mut seen_tray = false;
+        let skip_ex =
+            WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+
+        for _ in 0..256 {
+            if cur.is_invalid() {
+                break;
+            }
+            if cur == tray_hwnd {
+                seen_tray = true;
+            } else if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
+                let mut r = RECT::default();
+                if GetWindowRect(cur, &mut r).is_ok()
+                    && rect_intersects_interior(r, mon.bounds, 16)
+                {
+                    let cls = get_class_name(cur);
+                    if is_shell_flyout_class(&cls) {
+                        if !is_window_cloaked(cur) && rect_center_in(r, mon.bounds) {
+                            return TaskbarFullscreenState::None;
+                        }
+                    } else if !is_shell_or_desktop_class(&cls) {
+                        let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+                        if (ex & skip_ex) == 0 && !is_window_cloaked(cur) {
+                            let ext = get_extended_frame_bounds(cur).unwrap_or(r);
+                            if is_true_fullscreen_rect(ext, mon.bounds, mon.work) {
+                                return if !seen_tray {
+                                    TaskbarFullscreenState::CoveredBehind(cur)
+                                } else if has_reserved_work_area {
+                                    TaskbarFullscreenState::CoveredNeedsDemote(cur)
+                                } else {
+                                    TaskbarFullscreenState::None
+                                };
+                            }
+                            // A normal non-topmost app window stacked above any fullscreen window
+                            // on this monitor means the user brought a desktop window in front.
+                            if (ex & WS_EX_TOPMOST.0) == 0
+                                && rect_intersects_interior(ext, mon.bounds, 64)
+                            {
+                                return TaskbarFullscreenState::None;
+                            }
+                        }
+                    }
+                }
+            }
+            match GetWindow(cur, GW_HWNDNEXT) {
+                Ok(next) if !next.is_invalid() => cur = next,
+                _ => break,
+            }
+        }
+        TaskbarFullscreenState::None
+    }
 }
 
 /// Returns monitor device names that currently have at least one visible, non-cloaked maximized window.
@@ -709,21 +922,7 @@ pub fn monitors_with_fullscreen_windows() -> Vec<String> {
         let Some(mon) = monitor_info_for_window(hwnd) else {
             return BOOL(1);
         };
-        let covers_monitor = rect.left <= mon.bounds.left
-            && rect.top <= mon.bounds.top
-            && rect.right >= mon.bounds.right
-            && rect.bottom >= mon.bounds.bottom;
-        // Distinguish true fullscreen from a regular maximized window (which stops at rcWork).
-        let is_just_work_area = rect.left == mon.work.left
-            && rect.top == mon.work.top
-            && rect.right == mon.work.right
-            && rect.bottom == mon.work.bottom
-            && (mon.work.left != mon.bounds.left
-                || mon.work.top != mon.bounds.top
-                || mon.work.right != mon.bounds.right
-                || mon.work.bottom != mon.bounds.bottom);
-        if covers_monitor
-            && !is_just_work_area
+        if is_true_fullscreen_rect(rect, mon.bounds, mon.work)
             && !state.monitors.iter().any(|m| m == &mon.name)
         {
             state.monitors.push(mon.name);
@@ -951,5 +1150,40 @@ pub fn is_legacy_taskbarx_running() -> bool {
         }
         let _ = windows::Win32::Foundation::CloseHandle(snap);
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_rect_distinguishes_true_fullscreen_from_maximized_and_other_monitor() {
+        let d2_bounds = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let d2_work = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
+
+        let brave_fs = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let maximized_d2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
+        let d1_maximized_with_shadow = RECT { left: -8, top: -8, right: 1928, bottom: 1048 };
+        let d1_ext = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+
+        assert!(is_true_fullscreen_rect(brave_fs, d2_bounds, d2_work));
+        assert!(!is_true_fullscreen_rect(maximized_d2, d2_bounds, d2_work));
+        assert!(!is_true_fullscreen_rect(d1_ext, d2_bounds, d2_work));
+        // 8px DWM resize shadow leaking from D1 onto D2 must never count as a D2 window.
+        assert!(!rect_intersects_interior(d1_maximized_with_shadow, d2_bounds, 16));
+        assert!(!rect_intersects_interior(d1_ext, d2_bounds, 16));
+        assert!(!rect_center_in(d1_ext, d2_bounds));
+        assert!(rect_center_in(brave_fs, d2_bounds));
+    }
+
+    #[test]
+    fn shell_flyout_and_desktop_classes_are_classified_consistently() {
+        assert!(is_shell_flyout_class("Windows.UI.Core.CoreWindow"));
+        assert!(is_shell_flyout_class("NotifyIconOverflowWindow"));
+        assert!(is_shell_flyout_class("#32768"));
+        assert!(!is_shell_flyout_class("Chrome_WidgetWin_1"));
+        assert!(is_shell_or_desktop_class("TaskbarFlow_TrayMirror"));
+        assert!(is_shell_or_desktop_class("TaskbarFlow_LiquidGlass"));
     }
 }

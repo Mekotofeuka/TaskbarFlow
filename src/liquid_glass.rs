@@ -14,9 +14,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, FindWindowExW,
     GW_HWNDNEXT, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible,
-    PW_RENDERFULLCONTENT, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    PW_RENDERFULLCONTENT, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -516,26 +516,20 @@ impl LiquidGlassManager {
             ov.last_bg_hash = bg_hash;
         }
 
-        // Keep overlay directly behind Shell_TrayWnd in the topmost Z-band (icons stay crisp above).
-        // Skip redundant cross-process Z-order syscall when already directly behind `tray_hwnd`.
+        // Keep overlay directly behind Shell_TrayWnd in its current Z-band (icons stay crisp above).
+        // Show atomically via SWP_SHOWWINDOW in the same SetWindowPos call so the overlay never
+        // flashes topmost over a fullscreen window before being positioned behind `tray_hwnd`.
         // SAFETY: Both HWNDs are valid; SWP_NOACTIVATE never steals focus.
         unsafe {
             let need_show = !ov.visible;
-            if need_show {
-                let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
-                ov.visible = true;
-            }
             let already_behind = !need_show && GetWindow(tray_hwnd, GW_HWNDNEXT).ok() == Some(ov.hwnd);
-            if !already_behind {
-                let _ = SetWindowPos(
-                    ov.hwnd,
-                    Some(tray_hwnd),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+            if need_show || !already_behind {
+                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                if need_show {
+                    flags |= SWP_SHOWWINDOW;
+                    ov.visible = true;
+                }
+                let _ = SetWindowPos(ov.hwnd, Some(tray_hwnd), 0, 0, 0, 0, flags);
             }
         }
     }
@@ -566,11 +560,12 @@ fn create_overlay_window() -> HWND {
         }
     });
 
-    // SAFETY: Creates a click-through, non-activating, layered topmost backdrop window.
+    // SAFETY: Creates a click-through, non-activating, layered backdrop window without WS_EX_TOPMOST
+    // so it inherits `tray_hwnd`'s exact Z-band on first SetWindowPos and never flashes over fullscreen.
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             GLASS_CLASS_NAME,
             windows::core::w!(""),
             WS_POPUP,

@@ -52,7 +52,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BM_CLICK, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT,
-    GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetMessagePos, GetMessageW, GetTopWindow, GetWindow,
+    GWL_EXSTYLE, GWLP_USERDATA, GetMessagePos, GetMessageW, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic,
     IsWindowVisible, KillTimer, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MSG, OBJID_CLIENT,
     PW_RENDERFULLCONTENT, PostMessageW, PostQuitMessage, RegisterClassW, SC_MINIMIZE, SW_HIDE,
@@ -61,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
 
@@ -92,6 +92,7 @@ pub struct MirrorTarget {
     pub dst_rect: RECT,
     pub src_notify_hwnd: u64,
     pub src_rect: RECT,
+    pub occluded: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -454,16 +455,21 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                         continue;
                     }
                     WM_FORCE_REDRAW | WM_TRAY_CHANGED => {
-                        if windows.values().any(|w| !w.occluded) {
-                            fast_until = Instant::now() + FAST_BURST_WINDOW;
-                            set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_FAST_MS);
-                            redraw_all(
-                                &mut windows,
-                                &mut capture_surf,
-                                &mut cached_capture,
-                                msg.message == WM_FORCE_REDRAW,
-                            );
-                            last_redraw = Instant::now();
+                        if !windows.is_empty() {
+                            let revealed = sync_visibility(&mut windows);
+                            if windows.values().any(|w| !w.occluded) {
+                                fast_until = Instant::now() + FAST_BURST_WINDOW;
+                                set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_FAST_MS);
+                                redraw_all(
+                                    &mut windows,
+                                    &mut capture_surf,
+                                    &mut cached_capture,
+                                    revealed || msg.message == WM_FORCE_REDRAW,
+                                );
+                                last_redraw = Instant::now();
+                            } else {
+                                set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_OCCLUDED_MS);
+                            }
                         }
                         continue;
                     }
@@ -549,25 +555,6 @@ fn apply_targets(
     }
 }
 
-fn is_above_in_zorder(upper: HWND, lower: HWND) -> bool {
-    // SAFETY: Walks Z-order upwards from `lower` via `GW_HWNDPREV`.
-    unsafe {
-        let mut cur = lower;
-        for _ in 0..48 {
-            match GetWindow(cur, GW_HWNDPREV) {
-                Ok(prev) if !prev.is_invalid() => {
-                    if prev == upper {
-                        return true;
-                    }
-                    cur = prev;
-                }
-                _ => break,
-            }
-        }
-        false
-    }
-}
-
 fn rect_covers(outer: RECT, inner: RECT) -> bool {
     outer.left <= inner.left
         && outer.top <= inner.top
@@ -636,15 +623,15 @@ fn find_sec_tray_occluder(
         if !IsWindowVisible(sec_tray).as_bool() {
             return Some(sec_tray);
         }
-        let sec_topmost = (GetWindowLongPtrW(sec_tray, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        let sec_topmost = win32_api::is_window_topmost(sec_tray);
         if let Some(occ) = cached
             && occ != sec_tray
             && occ != mirror_hwnd
             && win32_api::is_valid_window(occ)
             && window_occludes_rect(occ, dst_rect)
         {
-            let occ_topmost = (GetWindowLongPtrW(occ, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-            if (occ_topmost || !sec_topmost) && !is_above_in_zorder(sec_tray, occ) {
+            let occ_topmost = win32_api::is_window_topmost(occ);
+            if (occ_topmost || !sec_topmost) && !win32_api::is_above_in_zorder(sec_tray, occ) {
                 return Some(occ);
             }
         }
@@ -670,10 +657,15 @@ fn find_sec_tray_occluder(
 fn sync_visibility(windows: &mut HashMap<u64, MirrorWindow>) -> bool {
     let mut newly_revealed = false;
     for win in windows.values_mut() {
-        let sec_tray = HWND(win.target.tray_id as usize as *mut c_void);
-        let occ = find_sec_tray_occluder(sec_tray, win.hwnd, win.target.dst_rect, win.occluder_hwnd);
-        win.occluder_hwnd = occ;
-        let now_occluded = occ.is_some();
+        let now_occluded = if win.target.occluded {
+            win.occluder_hwnd = None;
+            true
+        } else {
+            let sec_tray = HWND(win.target.tray_id as usize as *mut c_void);
+            let occ = find_sec_tray_occluder(sec_tray, win.hwnd, win.target.dst_rect, win.occluder_hwnd);
+            win.occluder_hwnd = occ;
+            occ.is_some()
+        };
         if now_occluded && !win.occluded {
             win.occluded = true;
             // SAFETY: Hides our own mirror window without stealing focus when fullscreen covers D2.
@@ -692,23 +684,24 @@ fn sync_visibility(windows: &mut HashMap<u64, MirrorWindow>) -> bool {
     newly_revealed
 }
 
-/// Defensive fallback: because the mirror is owned by `Shell_SecondaryTrayWnd`, Win32 atomically
-/// keeps it above the secondary taskbar on clicks with zero flicker. This guard only intervenes if
-/// the taskbar is recreated or an external tool reorders Z-bands.
+/// Defensive fallback: because the mirror is owned by `Shell_SecondaryTrayWnd` without
+/// `WS_EX_TOPMOST`, Win32 atomically mirrors the taskbar's Z-band. Never promote when `sec_tray`
+/// is non-topmost (demoted behind a fullscreen app), as `SetWindowPos(HWND_TOPMOST)` on an owned
+/// window pulls its owner above fullscreen.
 fn ensure_zorder(windows: &HashMap<u64, MirrorWindow>) {
     for win in windows.values() {
-        if win.occluded {
+        if win.occluded || win.target.occluded {
             continue;
         }
         let sec_tray = HWND(win.target.tray_id as usize as *mut c_void);
         if !win32_api::is_valid_window(win.hwnd) || !win32_api::is_valid_window(sec_tray) {
             continue;
         }
-        if !unsafe { IsWindowVisible(sec_tray) }.as_bool() {
+        if !unsafe { IsWindowVisible(sec_tray) }.as_bool() || !win32_api::is_window_topmost(sec_tray) {
             continue;
         }
-        if !is_above_in_zorder(win.hwnd, sec_tray) {
-            // SAFETY: Re-raises mirror above the secondary taskbar without stealing focus.
+        if !win32_api::is_above_in_zorder(win.hwnd, sec_tray) {
+            // SAFETY: Safe only because `sec_tray` is already visible, topmost, and unoccluded.
             unsafe {
                 let _ = SetWindowPos(
                     win.hwnd,
@@ -747,15 +740,16 @@ fn create_mirror_window(
     }));
     let owner_sec = HWND(target.tray_id as usize as *mut c_void);
     let owner_opt = win32_api::is_valid_window(owner_sec).then_some(owner_sec);
-    // SAFETY: Creates our layered topmost clickable mirror popup owned by `Shell_SecondaryTrayWnd`
-    // so Windows keeps it atomically above the secondary taskbar with zero click flicker.
+    // SAFETY: Creates our layered clickable mirror popup owned by `Shell_SecondaryTrayWnd` WITHOUT
+    // `WS_EX_TOPMOST` so Win32 atomically matches the taskbar's Z-band (topmost on desktop, demoted
+    // below fullscreen) and showing the mirror can never yank `Shell_SecondaryTrayWnd` above fullscreen.
     // Omit `WS_EX_NOACTIVATE` so `WM_MOUSEACTIVATE` can dynamically return `MA_ACTIVATE` when a
     // system flyout is open (natively dismissing ShellExperienceHost CoreWindow without WM_CLOSE)
     // while returning `MA_NOACTIVATE` for all normal clicks.
     let hwnd = unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW,
             MIRROR_CLASS,
             PCWSTR::null(),
             WS_POPUP,
@@ -866,7 +860,6 @@ fn redraw_all(
         {
             continue;
         }
-        let need_show = win.last_size == (0, 0);
         if present_mirror(
             win.hwnd,
             &mut win.present_surf,
@@ -879,7 +872,6 @@ fn redraw_all(
             &premul_buf,
             hover,
             light_highlight,
-            need_show,
         ) {
             win.last_hash = hash;
             win.last_size = sz;
@@ -920,7 +912,6 @@ fn redraw_hover_only(windows: &mut HashMap<u64, MirrorWindow>, cap: &CachedTrayC
             &cap.premul,
             hover,
             cap.light_highlight,
-            false,
         ) {
             win.last_hover = hover;
         }
@@ -974,7 +965,6 @@ fn present_mirror(
     src_premul: &[u8],
     hover: Option<(RECT, bool)>,
     light_highlight: bool,
-    show_first_time: bool,
 ) -> bool {
     // SAFETY: Reuses persistent DIB sized to `(dst_w, dst_h)`, blits tray pixels and hover highlight,
     // and updates layered overlay without recreating GDI handles or perturbing Z-order.
@@ -1056,27 +1046,15 @@ fn present_mirror(
             ULW_ALPHA,
         )
         .is_ok();
-        if show_first_time {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                dst_x,
-                dst_y,
-                dst_w,
-                dst_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        } else {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                dst_x,
-                dst_y,
-                dst_w,
-                dst_h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
         let _ = ReleaseDC(None, sdc);
         ok
     }

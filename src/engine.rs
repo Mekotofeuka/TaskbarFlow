@@ -91,6 +91,8 @@ struct TaskbarState {
     last_hide_tray: Option<bool>,
     has_maximized: bool,
     is_fullscreen: bool,
+    fullscreen_covered: bool,
+    demoted_for_fullscreen: bool,
 }
 
 struct ComGuard;
@@ -577,6 +579,8 @@ fn discover_taskbars(taskbars: &mut HashMap<u64, TaskbarState>) {
                 last_hide_tray: None,
                 has_maximized: false,
                 is_fullscreen: false,
+                fullscreen_covered: false,
+                demoted_for_fullscreen: false,
             },
         );
     }
@@ -809,6 +813,28 @@ fn sync_all(
         }
 
         let autohidden = win32_api::is_taskbar_autohidden(tb.tray_hwnd, tray_rect);
+        let fs_state = if autohidden {
+            win32_api::TaskbarFullscreenState::None
+        } else {
+            win32_api::inspect_taskbar_fullscreen(tb.tray_hwnd)
+        };
+        match fs_state {
+            win32_api::TaskbarFullscreenState::CoveredBehind(_) => {
+                tb.fullscreen_covered = true;
+            }
+            win32_api::TaskbarFullscreenState::CoveredNeedsDemote(fs_hwnd) => {
+                win32_api::demote_window_behind(tb.tray_hwnd, fs_hwnd);
+                tb.demoted_for_fullscreen = true;
+                tb.fullscreen_covered = true;
+            }
+            win32_api::TaskbarFullscreenState::None => {
+                if tb.demoted_for_fullscreen {
+                    win32_api::promote_window_topmost(tb.tray_hwnd);
+                    tb.demoted_for_fullscreen = false;
+                }
+                tb.fullscreen_covered = false;
+            }
+        }
 
         // Render region & Liquid Glass using live animated (current_pos, current_span) so the pill expands smoothly.
         let render_pos = tb.current_pos.round() as i32;
@@ -826,7 +852,7 @@ fn sync_all(
             );
         }
 
-        if effective_style == TaskbarStyleMode::LiquidGlass && !autohidden {
+        if effective_style == TaskbarStyleMode::LiquidGlass && !autohidden && !tb.fullscreen_covered {
             let pills = compute_glass_pills(
                 tb,
                 cfg,
@@ -875,6 +901,7 @@ fn sync_all(
                 dst_rect,
                 src_notify_hwnd: win32_api::hwnd_to_u64(notify_hwnd),
                 src_rect,
+                occluded: tb.fullscreen_covered,
             });
         }
     }
@@ -1174,7 +1201,7 @@ fn refresh_live_glass_only(
         .map(|(_, r)| (r.right - r.left).max(0))
         .unwrap_or(0);
     for (&tray_id, tb) in taskbars {
-        if tb.last_effective_style != TaskbarStyleMode::LiquidGlass {
+        if tb.last_effective_style != TaskbarStyleMode::LiquidGlass || tb.fullscreen_covered {
             continue;
         }
         if tb.last_tray_rect.right <= tb.last_tray_rect.left
@@ -1264,6 +1291,7 @@ fn step_animations(
             // Throttle Liquid Glass CPU pixel shader to ~60Hz during 240Hz icon slides
             // while icons keep sliding at full VSync; always paint exact final frame on completion.
             if tb.last_effective_style == TaskbarStyleMode::LiquidGlass
+                && !tb.fullscreen_covered
                 && (!still_animating || tb.last_glass_anim_push.elapsed() >= Duration::from_millis(16))
             {
                 let pills = compute_glass_pills(
@@ -1310,6 +1338,13 @@ fn revert_positions_and_styles(taskbars: &mut HashMap<u64, TaskbarState>) {
             win32_api::set_window_pos_xy(tb.tasklist_hwnd, 0, 0);
         }
         if win32_api::is_valid_window(tb.tray_hwnd) {
+            if tb.demoted_for_fullscreen
+                && win32_api::inspect_taskbar_fullscreen(tb.tray_hwnd)
+                    == win32_api::TaskbarFullscreenState::None
+            {
+                win32_api::promote_window_topmost(tb.tray_hwnd);
+            }
+            tb.demoted_for_fullscreen = false;
             win32_api::clear_window_region(tb.tray_hwnd);
             win32_api::set_window_opacity(tb.tray_hwnd, 100);
             win32_api::reset_taskbar_composition(tb.tray_hwnd);

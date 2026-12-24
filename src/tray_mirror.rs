@@ -51,17 +51,17 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BM_CLICK, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GW_HWNDPREV,
-    GWLP_USERDATA, GetMessagePos, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LoadCursorW,
-    MA_ACTIVATE, MA_NOACTIVATE, MSG, OBJID_CLIENT, PW_RENDERFULLCONTENT, PostMessageW,
-    PostQuitMessage, RegisterClassW, SC_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE,
-    WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT,
+    GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetMessagePos, GetMessageW, GetTopWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic,
+    IsWindowVisible, KillTimer, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MSG, OBJID_CLIENT,
+    PW_RENDERFULLCONTENT, PostMessageW, PostQuitMessage, RegisterClassW, SC_MINIMIZE, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
 
@@ -72,8 +72,11 @@ const WM_FORCE_REDRAW: u32 = WM_APP + 2;
 const WM_STOP_THREAD: u32 = WM_APP + 3;
 const WM_HOVER_REDRAW: u32 = WM_APP + 5;
 const WM_TRAY_CHANGED: u32 = WM_APP + 6;
+const WM_CHECK_VISIBILITY: u32 = WM_APP + 7;
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_FAST_MS: u32 = 400;
+const TIMER_WATCH_MS: u32 = 500;
+const TIMER_OCCLUDED_MS: u32 = 350;
 const TIMER_IDLE_MS: u32 = 2000;
 const FAST_BURST_WINDOW: Duration = Duration::from_millis(2500);
 
@@ -163,30 +166,31 @@ impl TrayMirrorHandle {
 
     pub fn sync_targets(&mut self, targets: Vec<MirrorTarget>) {
         if targets == self.last_targets {
+            if !targets.is_empty() {
+                self.post_cmd(WM_CHECK_VISIBILITY);
+            }
             return;
         }
         self.last_targets = targets.clone();
         if let Ok(mut guard) = self.shared.targets.lock() {
             *guard = targets;
         }
-        let raw = self.shared.cmd_hwnd.load(Ordering::Acquire);
-        if raw != 0 {
-            // SAFETY: Valid hidden command window owned by our mirror thread.
-            unsafe {
-                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_SYNC_TARGETS, WPARAM(0), LPARAM(0));
-            }
-        }
+        self.post_cmd(WM_SYNC_TARGETS);
     }
 
     pub fn notify_tray_changed(&self) {
         if self.last_targets.is_empty() {
             return;
         }
+        self.post_cmd(WM_TRAY_CHANGED);
+    }
+
+    fn post_cmd(&self, msg: u32) {
         let raw = self.shared.cmd_hwnd.load(Ordering::Acquire);
         if raw != 0 {
             // SAFETY: Valid hidden command window owned by our mirror thread.
             unsafe {
-                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_TRAY_CHANGED, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), msg, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -294,6 +298,8 @@ struct MirrorWindow {
     last_size: (i32, i32),
     last_pos: (i32, i32),
     last_hover: Option<(RECT, bool)>,
+    occluded: bool,
+    occluder_hwnd: Option<HWND>,
 }
 
 struct WindowClickCtx {
@@ -383,6 +389,7 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
     let mut windows: HashMap<u64, MirrorWindow> = HashMap::new();
     let mut timer_ms: u32 = 0;
     let mut fast_until = Instant::now();
+    let mut last_redraw = Instant::now();
     let mut capture_surf = DibSurface::new();
     let mut cached_capture: Option<CachedTrayCapture> = None;
     let mut msg = MSG::default();
@@ -404,15 +411,50 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                             capture_surf.free();
                             cached_capture = None;
                         } else {
-                            fast_until = Instant::now() + FAST_BURST_WINDOW;
-                            set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_FAST_MS);
-                            redraw_all(&mut windows, &mut capture_surf, &mut cached_capture, true);
-                            ensure_zorder(&windows);
+                            let _ = sync_visibility(&mut windows);
+                            if windows.values().any(|w| !w.occluded) {
+                                fast_until = Instant::now() + FAST_BURST_WINDOW;
+                                set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_FAST_MS);
+                                redraw_all(&mut windows, &mut capture_surf, &mut cached_capture, true);
+                                ensure_zorder(&windows);
+                                last_redraw = Instant::now();
+                            } else {
+                                set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_OCCLUDED_MS);
+                            }
+                        }
+                        continue;
+                    }
+                    WM_CHECK_VISIBILITY => {
+                        if !windows.is_empty() {
+                            let revealed = sync_visibility(&mut windows);
+                            if windows.values().any(|w| !w.occluded) {
+                                if revealed {
+                                    fast_until = Instant::now() + FAST_BURST_WINDOW;
+                                    set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_FAST_MS);
+                                    redraw_all(
+                                        &mut windows,
+                                        &mut capture_surf,
+                                        &mut cached_capture,
+                                        true,
+                                    );
+                                    ensure_zorder(&windows);
+                                    last_redraw = Instant::now();
+                                } else {
+                                    let desired = if Instant::now() < fast_until {
+                                        TIMER_FAST_MS
+                                    } else {
+                                        TIMER_WATCH_MS
+                                    };
+                                    set_timer_cadence(cmd_hwnd, &mut timer_ms, desired);
+                                }
+                            } else {
+                                set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_OCCLUDED_MS);
+                            }
                         }
                         continue;
                     }
                     WM_FORCE_REDRAW | WM_TRAY_CHANGED => {
-                        if !windows.is_empty() {
+                        if windows.values().any(|w| !w.occluded) {
                             fast_until = Instant::now() + FAST_BURST_WINDOW;
                             set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_FAST_MS);
                             redraw_all(
@@ -421,6 +463,7 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                                 &mut cached_capture,
                                 msg.message == WM_FORCE_REDRAW,
                             );
+                            last_redraw = Instant::now();
                         }
                         continue;
                     }
@@ -432,11 +475,31 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                     }
                     WM_TIMER => {
                         if !windows.is_empty() {
-                            ensure_zorder(&windows);
-                            redraw_all(&mut windows, &mut capture_surf, &mut cached_capture, false);
-                            if Instant::now() >= fast_until {
-                                set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_IDLE_MS);
+                            let revealed = sync_visibility(&mut windows);
+                            if !windows.values().any(|w| !w.occluded) {
+                                set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_OCCLUDED_MS);
+                                continue;
                             }
+                            let now = Instant::now();
+                            let due = revealed
+                                || now < fast_until
+                                || last_redraw.elapsed() >= Duration::from_millis(u64::from(TIMER_IDLE_MS));
+                            if due {
+                                ensure_zorder(&windows);
+                                redraw_all(
+                                    &mut windows,
+                                    &mut capture_surf,
+                                    &mut cached_capture,
+                                    revealed,
+                                );
+                                last_redraw = now;
+                            }
+                            let desired = if now < fast_until {
+                                TIMER_FAST_MS
+                            } else {
+                                TIMER_WATCH_MS
+                            };
+                            set_timer_cadence(cmd_hwnd, &mut timer_ms, desired);
                         } else {
                             set_timer_cadence(cmd_hwnd, &mut timer_ms, 0);
                         }
@@ -505,11 +568,138 @@ fn is_above_in_zorder(upper: HWND, lower: HWND) -> bool {
     }
 }
 
+fn rect_covers(outer: RECT, inner: RECT) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+}
+
+fn is_ignored_occluder_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "WorkerW"
+            | "Progman"
+            | "NotifyIconOverflowWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "#32768"
+            | "Xaml_WindowedPopupClass"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "TaskbarFlow_TrayMirror"
+            | "TaskbarFlow_LiquidGlass"
+    )
+}
+
+fn window_occludes_rect(hwnd: HWND, dst_rect: RECT) -> bool {
+    // SAFETY: Read-only Win32 visibility, geometry, and style checks.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() || !rect_covers(r, dst_rect) {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
+            return false;
+        }
+        if win32_api::is_window_cloaked(hwnd) {
+            return false;
+        }
+        let cls = win32_api::get_class_name(hwnd);
+        if is_ignored_occluder_class(&cls) {
+            return false;
+        }
+        let ext = win32_api::get_extended_frame_bounds(hwnd).unwrap_or(r);
+        rect_covers(ext, dst_rect)
+    }
+}
+
+/// Returns the HWND of a visible window stacked above `sec_tray` that covers `dst_rect`
+/// (e.g. a fullscreen browser video or game on that monitor), or `None` when the tray is exposed.
+/// Fast-paths in O(1) via the cached occluder during fullscreen playback and stops in 3-6 steps on
+/// the normal desktop because `sec_tray` sits near the top of Z-order.
+fn find_sec_tray_occluder(
+    sec_tray: HWND,
+    mirror_hwnd: HWND,
+    dst_rect: RECT,
+    cached: Option<HWND>,
+) -> Option<HWND> {
+    if !win32_api::is_valid_window(sec_tray) {
+        return None;
+    }
+    // SAFETY: Read-only Win32 Z-order traversal.
+    unsafe {
+        if !IsWindowVisible(sec_tray).as_bool() {
+            return Some(sec_tray);
+        }
+        let sec_topmost = (GetWindowLongPtrW(sec_tray, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        if let Some(occ) = cached
+            && occ != sec_tray
+            && occ != mirror_hwnd
+            && win32_api::is_valid_window(occ)
+            && window_occludes_rect(occ, dst_rect)
+        {
+            let occ_topmost = (GetWindowLongPtrW(occ, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+            if (occ_topmost || !sec_topmost) && !is_above_in_zorder(sec_tray, occ) {
+                return Some(occ);
+            }
+        }
+        let mut cur = GetTopWindow(None).ok()?;
+        for _ in 0..512 {
+            if cur.is_invalid() || cur == sec_tray {
+                return None;
+            }
+            if cur != mirror_hwnd && window_occludes_rect(cur, dst_rect) {
+                return Some(cur);
+            }
+            match GetWindow(cur, GW_HWNDNEXT) {
+                Ok(next) if !next.is_invalid() => cur = next,
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+/// Syncs each mirror's visibility with whether its `Shell_SecondaryTrayWnd` is covered by a
+/// fullscreen window. Returns `true` if any previously hidden mirror just became visible.
+fn sync_visibility(windows: &mut HashMap<u64, MirrorWindow>) -> bool {
+    let mut newly_revealed = false;
+    for win in windows.values_mut() {
+        let sec_tray = HWND(win.target.tray_id as usize as *mut c_void);
+        let occ = find_sec_tray_occluder(sec_tray, win.hwnd, win.target.dst_rect, win.occluder_hwnd);
+        win.occluder_hwnd = occ;
+        let now_occluded = occ.is_some();
+        if now_occluded && !win.occluded {
+            win.occluded = true;
+            // SAFETY: Hides our own mirror window without stealing focus when fullscreen covers D2.
+            unsafe {
+                let _ = ShowWindow(win.hwnd, SW_HIDE);
+                (*win.ctx_box).hover_rect = None;
+                (*win.ctx_box).pressed = false;
+            }
+            win.last_hover = None;
+        } else if !now_occluded && win.occluded {
+            win.occluded = false;
+            win.last_size = (0, 0);
+            newly_revealed = true;
+        }
+    }
+    newly_revealed
+}
+
 /// Defensive fallback: because the mirror is owned by `Shell_SecondaryTrayWnd`, Win32 atomically
 /// keeps it above the secondary taskbar on clicks with zero flicker. This guard only intervenes if
 /// the taskbar is recreated or an external tool reorders Z-bands.
 fn ensure_zorder(windows: &HashMap<u64, MirrorWindow>) {
     for win in windows.values() {
+        if win.occluded {
+            continue;
+        }
         let sec_tray = HWND(win.target.tray_id as usize as *mut c_void);
         if !win32_api::is_valid_window(win.hwnd) || !win32_api::is_valid_window(sec_tray) {
             continue;
@@ -593,6 +783,8 @@ fn create_mirror_window(
         last_size: (0, 0),
         last_pos: (i32::MIN, i32::MIN),
         last_hover: None,
+        occluded: false,
+        occluder_hwnd: None,
     })
 }
 
@@ -616,7 +808,7 @@ fn redraw_all(
     cached: &mut Option<CachedTrayCapture>,
     force: bool,
 ) {
-    let Some(first) = windows.values().next() else {
+    let Some(first) = windows.values().find(|w| !w.occluded) else {
         return;
     };
     let notify_hwnd = HWND(first.target.src_notify_hwnd as *mut _);
@@ -632,13 +824,19 @@ fn redraw_all(
     let hash = fnv1a_stride(&premul_buf);
     let light_highlight = detect_light_highlight(&premul_buf);
     let prev_changed = windows.values().any(|w| {
-        w.last_hash != hash || w.last_size == (0, 0) || unsafe { (*w.ctx_box).slots.is_empty() }
+        !w.occluded
+            && (w.last_hash != hash
+                || w.last_size == (0, 0)
+                || unsafe { (*w.ctx_box).slots.is_empty() })
     });
 
     if prev_changed || force {
         let clock_src = win32_api::find_child_by_class(notify_hwnd, "TrayClockWClass")
             .and_then(win32_api::get_window_rect);
         for win in windows.values_mut() {
+            if win.occluded {
+                continue;
+            }
             let slots = compute_tray_slots(notify_hwnd, win.target.src_rect, win.target.dst_rect);
             let clock_screen = clock_src
                 .map(|cr| map_src_rect_to_dst_screen(cr, win.target.src_rect, win.target.dst_rect));
@@ -651,6 +849,9 @@ fn redraw_all(
     }
 
     for win in windows.values_mut() {
+        if win.occluded {
+            continue;
+        }
         let dst_w = (win.target.dst_rect.right - win.target.dst_rect.left).max(1);
         let dst_h = (win.target.dst_rect.bottom - win.target.dst_rect.top).max(1);
         let pos = (win.target.dst_rect.left, win.target.dst_rect.top);
@@ -697,6 +898,9 @@ fn redraw_all(
 
 fn redraw_hover_only(windows: &mut HashMap<u64, MirrorWindow>, cap: &CachedTrayCapture) {
     for win in windows.values_mut() {
+        if win.occluded {
+            continue;
+        }
         let hover = unsafe { (*win.ctx_box).hover_rect.map(|r| (r, (*win.ctx_box).pressed)) };
         if win.last_hover == hover {
             continue;
@@ -2382,5 +2586,23 @@ mod tests {
             (mapped.left, mapped.top, mapped.right, mapped.bottom),
             (3769, 1040, 3835, 1080)
         );
+    }
+
+    #[test]
+    fn occlusion_helpers_match_fullscreen_and_ignore_shell_popups() {
+        let tray = RECT { left: 3613, top: 1040, right: 3840, bottom: 1080 };
+        let fullscreen_d2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let maximized_d2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
+        let fullscreen_d1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(rect_covers(fullscreen_d2, tray));
+        assert!(!rect_covers(maximized_d2, tray));
+        assert!(!rect_covers(fullscreen_d1, tray));
+
+        assert!(is_ignored_occluder_class("Shell_SecondaryTrayWnd"));
+        assert!(is_ignored_occluder_class("Windows.UI.Core.CoreWindow"));
+        assert!(is_ignored_occluder_class("NotifyIconOverflowWindow"));
+        assert!(is_ignored_occluder_class("TaskbarFlow_TrayMirror"));
+        assert!(!is_ignored_occluder_class("Chrome_WidgetWin_1"));
+        assert!(!is_ignored_occluder_class("UnrealWindow"));
     }
 }

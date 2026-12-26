@@ -1,4 +1,4 @@
-use crate::config::{Config, RgbaColor};
+use crate::config::{Config, RgbaColor, TaskbarStyleMode, UiTheme};
 use crate::win32_api;
 use std::collections::HashMap;
 use std::sync::Once;
@@ -13,10 +13,11 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, FindWindowExW,
-    GW_HWNDNEXT, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible,
-    PW_RENDERFULLCONTENT, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GW_HWNDNEXT, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
+    IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -104,8 +105,11 @@ fn capture_window_slice(
         }
         let old = SelectObject(mem_dc, HGDIOBJ(dib.0));
 
-        let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
-            || PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+        let t0 = Instant::now();
+        let mut ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        if !ok && t0.elapsed() < Duration::from_millis(25) && !win32_api::is_hung_window(hwnd) {
+            ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+        }
 
         let mut copied = false;
         if ok {
@@ -117,14 +121,16 @@ fn capture_window_slice(
             let copy_w = cw as usize;
             let copy_h = ch as usize;
 
-            // Reject completely black blank captures from DRM/unrendered surfaces.
-            let mid_row = (sy0 + copy_h / 2) * cap_w_u;
-            let sample_start = (mid_row + sx0) * 4;
-            let sample_end = (sample_start + copy_w * 4).min(pixels.len());
-            let has_content = pixels[sample_start..sample_end]
-                .chunks_exact(4)
-                .step_by(8)
-                .any(|p| p[0] > 2 || p[1] > 2 || p[2] > 2);
+            // Reject completely black blank captures from DRM/unrendered surfaces by probing 3 rows.
+            let has_content = [copy_h / 4, copy_h / 2, (copy_h * 3) / 4].into_iter().any(|ry| {
+                let row_off = (sy0 + ry.min(copy_h.saturating_sub(1))) * cap_w_u;
+                let sample_start = (row_off + sx0) * 4;
+                let sample_end = (sample_start + copy_w * 4).min(pixels.len());
+                pixels[sample_start..sample_end]
+                    .chunks_exact(4)
+                    .step_by(8)
+                    .any(|p| p[0] > 2 || p[1] > 2 || p[2] > 2)
+            });
 
             if has_content {
                 let dst_w = (dst_rect.right - dst_rect.left) as usize;
@@ -516,14 +522,35 @@ impl LiquidGlassManager {
             ov.last_bg_hash = bg_hash;
         }
 
-        // Keep overlay directly behind Shell_TrayWnd in its current Z-band (icons stay crisp above).
-        // Show atomically via SWP_SHOWWINDOW in the same SetWindowPos call so the overlay never
-        // flashes topmost over a fullscreen window before being positioned behind `tray_hwnd`.
+        // Keep overlay in the exact same topmost Z-band as `tray_hwnd`, directly behind it.
+        // Win32 SetWindowPos(ov, tray_hwnd) cannot promote a non-topmost window into the topmost
+        // band on primary Shell_TrayWnd, so synchronize WS_EX_TOPMOST first before Z-ordering.
         // SAFETY: Both HWNDs are valid; SWP_NOACTIVATE never steals focus.
         unsafe {
             let need_show = !ov.visible;
-            let already_behind = !need_show && GetWindow(tray_hwnd, GW_HWNDNEXT).ok() == Some(ov.hwnd);
-            if need_show || !already_behind {
+            let tray_topmost = win32_api::is_window_topmost(tray_hwnd);
+            let ov_topmost = win32_api::is_window_topmost(ov.hwnd);
+            let band_mismatch = tray_topmost != ov_topmost;
+            let already_behind = !need_show
+                && !band_mismatch
+                && is_overlay_directly_behind_tray(tray_hwnd, ov.hwnd);
+            if need_show || band_mismatch || !already_behind {
+                if band_mismatch {
+                    let band = if tray_topmost {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    };
+                    let _ = SetWindowPos(
+                        ov.hwnd,
+                        Some(band),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                    );
+                }
                 let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
                 if need_show {
                     flags |= SWP_SHOWWINDOW;
@@ -532,6 +559,41 @@ impl LiquidGlassManager {
                 let _ = SetWindowPos(ov.hwnd, Some(tray_hwnd), 0, 0, 0, 0, flags);
             }
         }
+    }
+}
+
+/// Returns `true` when `ov_hwnd` sits below `tray_hwnd` with no visible unrelated app windows
+/// wedged between them (ignoring hidden shell windows such as `TaskListThumbnailWnd` and our own flyouts).
+fn is_overlay_directly_behind_tray(tray_hwnd: HWND, ov_hwnd: HWND) -> bool {
+    unsafe {
+        let mut cur = tray_hwnd;
+        for _ in 0..24 {
+            let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else {
+                return false;
+            };
+            if next.is_invalid() {
+                return false;
+            }
+            if next == ov_hwnd {
+                return true;
+            }
+            if IsWindowVisible(next).as_bool() {
+                let cls = win32_api::get_class_name(next);
+                if !matches!(
+                    cls.as_str(),
+                    "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "TaskbarFlow_LiquidFlyout"
+                        | "TaskbarFlow_LiquidPreview"
+                        | "TaskbarFlow_TrayMirror"
+                        | "TaskbarFlow_LiquidGlass"
+                ) {
+                    return false;
+                }
+            }
+            cur = next;
+        }
+        false
     }
 }
 
@@ -560,12 +622,12 @@ fn create_overlay_window() -> HWND {
         }
     });
 
-    // SAFETY: Creates a click-through, non-activating, layered backdrop window without WS_EX_TOPMOST
-    // so it inherits `tray_hwnd`'s exact Z-band on first SetWindowPos and never flashes over fullscreen.
+    // SAFETY: Creates a click-through, non-activating, layered topmost backdrop window (hidden
+    // until positioned behind `tray_hwnd`, and demoted to HWND_NOTOPMOST if `tray_hwnd` is not topmost).
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             GLASS_CLASS_NAME,
             windows::core::w!(""),
             WS_POPUP,
@@ -956,7 +1018,6 @@ fn find_overlapping_windows(
             let skip_mask = WS_EX_TOOLWINDOW.0
                 | WS_EX_NOACTIVATE.0
                 | WS_EX_TRANSPARENT.0
-                | WS_EX_LAYERED.0
                 | WS_EX_TOPMOST.0;
             if (ex & skip_mask) != 0 {
                 return BOOL(1);
@@ -970,6 +1031,9 @@ fn find_overlapping_windows(
                 | "Shell_TrayWnd"
                 | "Shell_SecondaryTrayWnd"
                 | "TaskbarFlow_LiquidGlass"
+                | "TaskbarFlow_LiquidFlyout"
+                | "TaskbarFlow_LiquidPreview"
+                | "TaskbarFlow_TrayMirror"
                 | "Windows.UI.Core.CoreWindow"
         ) {
             return BOOL(1);
@@ -1378,6 +1442,567 @@ fn fast_hash_pixels(buf: &[u8]) -> u64 {
         }
     }
     h
+}
+
+/// Captures the live desktop + underlying windows behind `rect` and renders a rounded Liquid Glass
+/// (matching the taskbar optical pipeline 1:1) premultiplied-BGRA backdrop into `out_bgra`.
+#[derive(Default)]
+pub struct FlyoutBackdropCache {
+    src: Vec<u8>,
+    wp_buf: Vec<u8>,
+    wp_rect: RECT,
+    wp_valid: bool,
+    wp_is_live: bool,
+    half_a: Vec<u8>,
+    half_b: Vec<u8>,
+    last_hash: u64,
+    last_dims: (usize, usize),
+    last_cfg_sig: u64,
+}
+
+/// Computes a config signature for flyout backdrop caching so callers can reuse rendered frames.
+pub fn flyout_cfg_sig(cfg: &Config, radius: i32) -> u64 {
+    let is_dark = cfg.ui_theme == UiTheme::Dark;
+    ((cfg.taskbar_style as u64) << 56)
+        ^ ((u64::from(cfg.glass_blur)) << 48)
+        ^ ((u64::from(cfg.glass_refraction)) << 40)
+        ^ ((u64::from(cfg.glass_dispersion)) << 32)
+        ^ ((u64::from(cfg.glass_specular)) << 24)
+        ^ ((radius as u64 & 0xFF) << 16)
+        ^ (u64::from(cfg.style_color.to_abgr()) << 1)
+        ^ u64::from(is_dark)
+}
+
+/// Renders a <1ms translucent rounded panel without any `PrintWindow`/DWM IPC so flyouts open instantly
+/// while the background backdrop worker captures live underlying windows asynchronously.
+pub fn render_instant_flyout_fallback(
+    rect: RECT,
+    cfg: &Config,
+    radius: i32,
+    out_bgra: &mut Vec<u8>,
+) -> f32 {
+    let w = (rect.right - rect.left).max(1) as usize;
+    let h = (rect.bottom - rect.top).max(1) as usize;
+    let len = w * h * 4;
+    if out_bgra.len() != len {
+        out_bgra.resize(len, 0);
+    }
+    let is_dark = cfg.ui_theme == UiTheme::Dark;
+    let tint = if cfg.style_color.a > 12 {
+        cfg.style_color
+    } else if is_dark {
+        RgbaColor { r: 22, g: 26, b: 36, a: 224 }
+    } else {
+        RgbaColor { r: 242, g: 246, b: 252, a: 224 }
+    };
+    let alpha = if matches!(cfg.taskbar_style, TaskbarStyleMode::Opaque | TaskbarStyleMode::Default) {
+        242
+    } else {
+        214
+    };
+    render_solid_rounded_panel(out_bgra, w, h, radius, tint, is_dark, alpha);
+    0.299 * f32::from(tint.r) + 0.587 * f32::from(tint.g) + 0.114 * f32::from(tint.b)
+}
+
+/// Captures and renders the live Liquid Glass backdrop for a flyout rect.
+/// Returns `Some(avg_luma)` when `out_bgra` was updated, or `None` when pixels behind the flyout did not change.
+pub fn render_flyout_backdrop_cached(
+    rect: RECT,
+    exclude_hwnd: HWND,
+    cfg: &Config,
+    radius: i32,
+    force: bool,
+    cache: &mut FlyoutBackdropCache,
+    out_bgra: &mut [u8],
+) -> Option<f32> {
+    let w = (rect.right - rect.left).max(1) as usize;
+    let h = (rect.bottom - rect.top).max(1) as usize;
+    let len = w * h * 4;
+    if out_bgra.len() < len {
+        return Some(if cfg.ui_theme == UiTheme::Light { 220.0 } else { 32.0 });
+    }
+
+    let is_dark = cfg.ui_theme == UiTheme::Dark;
+    let cfg_sig = flyout_cfg_sig(cfg, radius);
+
+    if matches!(cfg.taskbar_style, TaskbarStyleMode::Opaque | TaskbarStyleMode::Default) {
+        if !force && cache.last_dims == (w, h) && cache.last_cfg_sig == cfg_sig {
+            return None;
+        }
+        let solid_tint = if cfg.style_color.a > 12 {
+            cfg.style_color
+        } else if is_dark {
+            RgbaColor { r: 22, g: 26, b: 36, a: 242 }
+        } else {
+            RgbaColor { r: 244, g: 247, b: 252, a: 242 }
+        };
+        render_solid_rounded_panel(out_bgra, w, h, radius, solid_tint, is_dark, 242);
+        cache.last_dims = (w, h);
+        cache.last_cfg_sig = cfg_sig;
+        cache.last_hash = 1;
+        return Some(
+            0.299 * f32::from(solid_tint.r)
+                + 0.587 * f32::from(solid_tint.g)
+                + 0.114 * f32::from(solid_tint.b),
+        );
+    }
+
+    if cache.src.len() != len {
+        cache.src.resize(len, 0);
+    }
+    if cache.wp_buf.len() != len {
+        cache.wp_buf.resize(len, 0);
+        cache.wp_valid = false;
+    }
+    if cache.wp_rect != rect {
+        cache.wp_valid = false;
+    }
+
+    // Capture desktop wallpaper first, caching the last good live Wallpaper Engine frame so a
+    // single transient DX11 PrintWindow miss NEVER flickers to static Windows wallpaper.
+    if let Some((live_hwnd, live_rect)) = find_live_wallpaper_window(rect) {
+        let ok = capture_window_slice(live_hwnd, live_rect, live_rect, rect, &mut cache.wp_buf);
+        if ok {
+            cache.wp_valid = true;
+            cache.wp_is_live = true;
+            cache.wp_rect = rect;
+        } else if !cache.wp_valid {
+            if capture_static_wallpaper_strip(rect, &mut cache.wp_buf) {
+                cache.wp_valid = true;
+                cache.wp_is_live = false;
+                cache.wp_rect = rect;
+            } else {
+                let fill = if is_dark { [24, 20, 18, 255] } else { [238, 234, 230, 255] };
+                for px in cache.wp_buf.chunks_exact_mut(4) {
+                    px.copy_from_slice(&fill);
+                }
+            }
+        }
+    } else if !cache.wp_valid || cache.wp_is_live {
+        if capture_static_wallpaper_strip(rect, &mut cache.wp_buf) {
+            cache.wp_valid = true;
+            cache.wp_is_live = false;
+            cache.wp_rect = rect;
+        } else if !cache.wp_valid {
+            let fill = if is_dark { [24, 20, 18, 255] } else { [238, 234, 230, 255] };
+            for px in cache.wp_buf.chunks_exact_mut(4) {
+                px.copy_from_slice(&fill);
+            }
+        }
+    }
+    cache.src.copy_from_slice(&cache.wp_buf);
+
+    let overlapping = find_overlapping_windows_max(rect, HWND::default(), exclude_hwnd, 6);
+    for &(whwnd, wrect, erect) in overlapping.iter().rev() {
+        let _ = capture_window_slice(whwnd, wrect, erect, rect, &mut cache.src);
+    }
+
+    let src_hash = fast_hash_pixels(&cache.src);
+    if !force
+        && cache.last_dims == (w, h)
+        && cache.last_cfg_sig == cfg_sig
+        && cache.last_hash == src_hash
+    {
+        return None;
+    }
+
+    // Fast 2x downsampled blur keeps live 30-60 FPS Liquid Glass silky even on 680x580 Start Menu.
+    let blur_r = match cfg.taskbar_style {
+        TaskbarStyleMode::LiquidGlass => usize::from(cfg.glass_blur).max(6),
+        TaskbarStyleMode::Blur | TaskbarStyleMode::Acrylic => 12,
+        TaskbarStyleMode::Transparent | TaskbarStyleMode::TransparentGradient => 4,
+        _ => 6,
+    };
+    let hw = (w / 2).max(1);
+    let hh = (h / 2).max(1);
+    let hlen = hw * hh * 4;
+    if cache.half_a.len() != hlen {
+        cache.half_a.resize(hlen, 0);
+    }
+    if cache.half_b.len() != hlen {
+        cache.half_b.resize(hlen, 0);
+    }
+    downsample_2x(&cache.src, w, h, &mut cache.half_a, hw, hh);
+    let half_blur = (blur_r / 2).max(1);
+    separable_box_blur(&cache.half_a, &mut cache.half_b, &mut cache.src[..hlen], hw, hh, half_blur);
+
+    let (refraction, dispersion, specular, tint) = match cfg.taskbar_style {
+        TaskbarStyleMode::LiquidGlass => (
+            cfg.glass_refraction,
+            cfg.glass_dispersion,
+            cfg.glass_specular.max(60),
+            cfg.style_color,
+        ),
+        TaskbarStyleMode::Acrylic | TaskbarStyleMode::Blur => (
+            6,
+            2,
+            52,
+            if cfg.style_color.a > 12 {
+                cfg.style_color
+            } else if is_dark {
+                RgbaColor { r: 20, g: 24, b: 36, a: 140 }
+            } else {
+                RgbaColor { r: 244, g: 247, b: 252, a: 140 }
+            },
+        ),
+        _ => (0, 0, 40, cfg.style_color),
+    };
+
+    let avg_luma = render_flyout_glass_pixels(
+        &cache.half_b,
+        hw,
+        hh,
+        &mut out_bgra[..len],
+        w,
+        h,
+        radius,
+        refraction,
+        dispersion,
+        specular,
+        tint,
+    );
+
+    cache.last_hash = src_hash;
+    cache.last_dims = (w, h);
+    cache.last_cfg_sig = cfg_sig;
+    Some(avg_luma)
+}
+
+fn downsample_2x(src: &[u8], w: usize, h: usize, dst: &mut [u8], hw: usize, hh: usize) {
+    let row_stride = w * 4;
+    for y in 0..hh {
+        let sy0 = (y * 2).min(h - 1);
+        let sy1 = (sy0 + 1).min(h - 1);
+        let r0 = sy0 * row_stride;
+        let r1 = sy1 * row_stride;
+        let out_row = y * hw * 4;
+        for x in 0..hw {
+            let sx0 = (x * 2).min(w - 1) * 4;
+            let sx1 = ((x * 2) + 1).min(w - 1) * 4;
+            let i00 = r0 + sx0;
+            let i01 = r0 + sx1;
+            let i10 = r1 + sx0;
+            let i11 = r1 + sx1;
+            let o = out_row + x * 4;
+            dst[o] = ((u16::from(src[i00]) + u16::from(src[i01]) + u16::from(src[i10]) + u16::from(src[i11]) + 2) >> 2) as u8;
+            dst[o + 1] = ((u16::from(src[i00 + 1]) + u16::from(src[i01 + 1]) + u16::from(src[i10 + 1]) + u16::from(src[i11 + 1]) + 2) >> 2) as u8;
+            dst[o + 2] = ((u16::from(src[i00 + 2]) + u16::from(src[i01 + 2]) + u16::from(src[i10 + 2]) + u16::from(src[i11 + 2]) + 2) >> 2) as u8;
+            dst[o + 3] = 255;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_flyout_glass_pixels(
+    blur_half: &[u8],
+    hw: usize,
+    hh: usize,
+    out: &mut [u8],
+    w: usize,
+    h: usize,
+    radius: i32,
+    refraction: u8,
+    dispersion: u8,
+    specular: u8,
+    tint: RgbaColor,
+) -> f32 {
+    out.fill(0);
+
+    let refr = f32::from(refraction);
+    let disp = f32::from(dispersion) * 0.018;
+    let scale_r = refr * (1.0 - disp).max(0.0);
+    let scale_g = refr;
+    let scale_b = refr * (1.0 + disp);
+
+    let tint_a = f32::from(tint.a) / 255.0 * 0.40;
+    let tint_r = f32::from(tint.r);
+    let tint_g = f32::from(tint.g);
+    let tint_b = f32::from(tint.b);
+    let spec_strength = f32::from(specular) / 100.0;
+
+    let sx_scale = (hw.saturating_sub(1)) as f32 / (w.saturating_sub(1).max(1)) as f32;
+    let sy_scale = (hh.saturating_sub(1)) as f32 / (h.saturating_sub(1).max(1)) as f32;
+    let max_hx = (hw.saturating_sub(1)) as f32;
+    let max_hy = (hh.saturating_sub(1)) as f32;
+
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let half_w = cx;
+    let half_h = cy;
+    let r = (radius as f32).min(half_w).min(half_h).max(0.0);
+    let bezel = (half_w.min(half_h) * 0.34).clamp(14.0, 28.0);
+    let r_grad = r.max(8.0).min(half_w).min(half_h);
+
+    let mut luma_sum = 0.0f64;
+    let mut luma_cnt = 0u64;
+
+    for y in 0..h {
+        let fy = y as f32 + 0.5 - cy;
+        let row_off = y * w * 4;
+        let sample_row = y >= 12 && y + 12 < h && (y & 3) == 0;
+        let top_gloss = (1.0 - (y as f32 / h as f32)).powi(2);
+
+        for x in 0..w {
+            let fx = x as f32 + 0.5 - cx;
+            let qx = fx.abs() - (half_w - r);
+            let qy = fy.abs() - (half_h - r);
+            let ox = qx.max(0.0);
+            let oy = qy.max(0.0);
+            let dist = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r;
+            if dist >= 0.75 {
+                continue;
+            }
+            let aa_t = ((0.75 - dist) / 1.5).clamp(0.0, 1.0);
+            let cov = aa_t * aa_t * (3.0 - 2.0 * aa_t);
+
+            let gx = (fx.abs() - (half_w - r_grad)).max(0.0);
+            let gy = (fy.abs() - (half_h - r_grad)).max(0.0);
+            let glen = (gx * gx + gy * gy).sqrt();
+            let (mut nx, mut ny) = if glen > 1e-4 {
+                (gx / glen, gy / glen)
+            } else {
+                let dx = (half_w - fx.abs()).max(0.001);
+                let dy = (half_h - fy.abs()).max(0.001);
+                let wx = 1.0 / (dx * dx);
+                let wy = 1.0 / (dy * dy);
+                let inv = 1.0 / (wx * wx + wy * wy).sqrt();
+                (wx * inv, wy * inv)
+            };
+            if fx < 0.0 {
+                nx = -nx;
+            }
+            if fy < 0.0 {
+                ny = -ny;
+            }
+
+            let inner_d = (-dist).max(0.0);
+            let depth = (inner_d / bezel).clamp(0.0, 1.0);
+            let bend = (1.0 - depth) * (1.0 - depth);
+
+            let bx = x as f32;
+            let by = y as f32;
+            let rr = sample_bilinear_ch(
+                blur_half,
+                hw,
+                ((bx - nx * bend * scale_r) * sx_scale).clamp(0.0, max_hx),
+                ((by - ny * bend * scale_r) * sy_scale).clamp(0.0, max_hy),
+                2,
+            );
+            let gg = sample_bilinear_ch(
+                blur_half,
+                hw,
+                ((bx - nx * bend * scale_g) * sx_scale).clamp(0.0, max_hx),
+                ((by - ny * bend * scale_g) * sy_scale).clamp(0.0, max_hy),
+                1,
+            );
+            let bb = sample_bilinear_ch(
+                blur_half,
+                hw,
+                ((bx - nx * bend * scale_b) * sx_scale).clamp(0.0, max_hx),
+                ((by - ny * bend * scale_b) * sy_scale).clamp(0.0, max_hy),
+                0,
+            );
+
+            // Vivid Liquid Glass saturation lift + optional user tint (no muddy gray darkening on white!).
+            let luma = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+            let mut r_col = luma + (rr - luma) * 1.18;
+            let mut g_col = luma + (gg - luma) * 1.18;
+            let mut b_col = luma + (bb - luma) * 1.18;
+
+            r_col = r_col * (1.0 - tint_a) + tint_r * tint_a;
+            g_col = g_col * (1.0 - tint_a) + tint_g * tint_a;
+            b_col = b_col * (1.0 - tint_a) + tint_b * tint_a;
+
+            // Luminous crystal frost lift on bright glass so panels stay clean white-crystal instead of gray.
+            if luma > 150.0 {
+                let bright_t = ((luma - 150.0) / 105.0).clamp(0.0, 1.0);
+                let lift = 0.18 * bright_t;
+                r_col = r_col * (1.0 - lift) + 248.0 * lift;
+                g_col = g_col * (1.0 - lift) + 250.0 * lift;
+                b_col = b_col * (1.0 - lift) + 255.0 * lift;
+            }
+
+            // Crisp Fresnel specular inner bevel (1.0..3.0px inside edge) + top liquid sheen.
+            let inner_rim = (1.0 - ((inner_d - 0.9).abs() / 2.0).clamp(0.0, 1.0)).powi(2) * cov;
+            let top_sheen = ((-ny).max(0.0) * 0.72 + (-nx).max(0.0) * 0.28 + 0.20)
+                * inner_rim
+                * 135.0
+                * spec_strength;
+            let bottom_caustic = (ny.max(0.0) * 0.72 + nx.max(0.0) * 0.28)
+                * inner_rim
+                * 48.0
+                * spec_strength;
+            let body_gloss = top_gloss * 16.0 * spec_strength;
+
+            let highlight = top_sheen + bottom_caustic + body_gloss;
+            r_col = (r_col + highlight).clamp(0.0, 255.0);
+            g_col = (g_col + highlight).clamp(0.0, 255.0);
+            b_col = (b_col + highlight * 1.06).clamp(0.0, 255.0);
+
+            // Delicate 1.2px outer glass hairline so light glass cleanly separates from pure white windows.
+            if inner_d < 1.25 {
+                let edge_t = (1.0 - inner_d / 1.25).clamp(0.0, 1.0);
+                if luma > 145.0 {
+                    let k = edge_t * 0.18;
+                    r_col = r_col * (1.0 - k) + 18.0 * k;
+                    g_col = g_col * (1.0 - k) + 28.0 * k;
+                    b_col = b_col * (1.0 - k) + 48.0 * k;
+                } else {
+                    let k = edge_t * 0.34 * spec_strength.max(0.45);
+                    r_col = r_col * (1.0 - k) + 255.0 * k;
+                    g_col = g_col * (1.0 - k) + 255.0 * k;
+                    b_col = b_col * (1.0 - k) + 255.0 * k;
+                }
+            }
+
+            if sample_row && x >= 12 && x + 12 < w && (x & 3) == 0 {
+                luma_sum += f64::from(0.299 * r_col + 0.587 * g_col + 0.114 * b_col);
+                luma_cnt += 1;
+            }
+
+            let idx = row_off + x * 4;
+            out[idx] = (b_col * cov) as u8;
+            out[idx + 1] = (g_col * cov) as u8;
+            out[idx + 2] = (r_col * cov) as u8;
+            out[idx + 3] = (cov * 255.0) as u8;
+        }
+    }
+
+    if luma_cnt > 0 {
+        (luma_sum / luma_cnt as f64) as f32
+    } else {
+        40.0
+    }
+}
+
+fn render_solid_rounded_panel(
+    out: &mut [u8],
+    w: usize,
+    h: usize,
+    radius: i32,
+    tint: RgbaColor,
+    is_dark: bool,
+    alpha_u8: u8,
+) {
+    let len = w * h * 4;
+    out[..len].fill(0);
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let hw = cx;
+    let hh = cy;
+    let r = (radius as f32).min(hw).min(hh).max(0.0);
+    let base_a = f32::from(alpha_u8) / 255.0;
+    let border_add = if is_dark { 45.0f32 } else { -35.0f32 };
+
+    for y in 0..h {
+        let fy = y as f32 + 0.5 - cy;
+        let row = y * w * 4;
+        for x in 0..w {
+            let fx = x as f32 + 0.5 - cx;
+            let qx = fx.abs() - (hw - r);
+            let qy = fy.abs() - (hh - r);
+            let d = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r;
+            if d >= 0.75 {
+                continue;
+            }
+            let t = ((0.75 - d) / 1.5).clamp(0.0, 1.0);
+            let cov = t * t * (3.0 - 2.0 * t);
+            let rim = if d > -1.3 { 1.0 } else { 0.0 };
+            let cr = (f32::from(tint.r) + border_add * rim).clamp(0.0, 255.0);
+            let cg = (f32::from(tint.g) + border_add * rim).clamp(0.0, 255.0);
+            let cb = (f32::from(tint.b) + border_add * rim).clamp(0.0, 255.0);
+            let a = (cov * base_a).clamp(0.0, 1.0);
+            let idx = row + x * 4;
+            out[idx] = (cb * a) as u8;
+            out[idx + 1] = (cg * a) as u8;
+            out[idx + 2] = (cr * a) as u8;
+            out[idx + 3] = (a * 255.0) as u8;
+        }
+    }
+}
+
+fn find_overlapping_windows_max(
+    tray_rect: RECT,
+    tray_hwnd: HWND,
+    overlay_hwnd: HWND,
+    limit: usize,
+) -> Vec<(HWND, RECT, RECT)> {
+    struct State {
+        tray_rect: RECT,
+        tray_hwnd: HWND,
+        overlay_hwnd: HWND,
+        limit: usize,
+        found: Vec<(HWND, RECT, RECT)>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam points to State during EnumWindows.
+        let st = unsafe { &mut *(lparam.0 as *mut State) };
+        if st.found.len() >= st.limit || hwnd == st.tray_hwnd || hwnd == st.overlay_hwnd {
+            return BOOL(1);
+        }
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || win32_api::is_window_cloaked(hwnd)
+            {
+                return BOOL(1);
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let skip_mask = WS_EX_TOOLWINDOW.0
+                | WS_EX_NOACTIVATE.0
+                | WS_EX_TRANSPARENT.0
+                | WS_EX_TOPMOST.0;
+            if (ex & skip_mask) != 0 {
+                return BOOL(1);
+            }
+        }
+        let cls = win32_api::get_class_name(hwnd);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "TaskbarFlow_LiquidGlass"
+                | "TaskbarFlow_LiquidFlyout"
+                | "TaskbarFlow_LiquidPreview"
+                | "TaskbarFlow_TrayMirror"
+                | "Windows.UI.Core.CoreWindow"
+        ) {
+            return BOOL(1);
+        }
+        let Some(r) = win32_api::get_window_rect(hwnd) else {
+            return BOOL(1);
+        };
+        let Some(ext) = win32_api::get_extended_frame_bounds(hwnd) else {
+            return BOOL(1);
+        };
+        let ix1 = ext.left.max(st.tray_rect.left);
+        let iy1 = ext.top.max(st.tray_rect.top);
+        let ix2 = ext.right.min(st.tray_rect.right);
+        let iy2 = ext.bottom.min(st.tray_rect.bottom);
+        if (ix2 - ix1) > 8
+            && (iy2 - iy1) > 4
+            && (ext.right - ext.left) > 40
+            && (ext.bottom - ext.top) > 40
+        {
+            st.found.push((hwnd, r, ext));
+        }
+        BOOL(1)
+    }
+
+    let mut st = State {
+        tray_rect,
+        tray_hwnd,
+        overlay_hwnd,
+        limit,
+        found: Vec::with_capacity(limit),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut st as *mut State) as isize));
+    }
+    st.found
 }
 
 #[cfg(test)]

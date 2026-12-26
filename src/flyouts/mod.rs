@@ -1,0 +1,3284 @@
+pub mod clock;
+pub mod language;
+pub mod network;
+pub mod previews;
+pub mod search_index;
+pub mod start_menu;
+pub mod text_input;
+pub mod tray_overflow;
+pub mod volume;
+
+use crate::config::Config;
+use crate::flyout_canvas::{FlyoutRenderer, WM_CMD_ICONS_READY};
+use crate::liquid_glass::{self, FlyoutBackdropCache};
+use crate::win32_api;
+use clock::ClockState;
+use language::LanguageState;
+use network::NetworkState;
+use previews::{PreviewClickResult, PreviewState};
+use search_index::SearchIndex;
+use start_menu::{StartAction, StartMenuState};
+use std::cell::UnsafeCell;
+use std::ffi::c_void;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+use tray_overflow::TrayOverflowState;
+use volume::{VolumeAction, VolumeState};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
+    GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    SetWaitableTimer,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, ReleaseCapture,
+    SendInput, SetActiveWindow, SetCapture, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, CS_DBLCLKS, CallNextHookEx,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_SHOW,
+    FindWindowExW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetShellWindow, GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IDC_ARROW,
+    IDC_IBEAM, IDC_SIZENS, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG, MSLLHOOKSTRUCT,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
+    RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, ShowWindowAsync, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::PCWSTR;
+
+const FLYOUT_CLASS: PCWSTR = windows::core::w!("TaskbarFlow_LiquidFlyout");
+const PREVIEW_CLASS: PCWSTR = windows::core::w!("TaskbarFlow_LiquidPreview");
+
+const WM_CMD_OPEN: u32 = WM_APP + 50;
+const WM_CMD_CLOSE: u32 = WM_APP + 51;
+const WM_CMD_CONFIG: u32 = WM_APP + 52;
+const WM_CMD_SHUTDOWN: u32 = WM_APP + 53;
+const WM_CMD_HOVER_CHECK: u32 = WM_APP + 54;
+const WM_CMD_REFRESH_RECTS: u32 = WM_APP + 55;
+const WM_CMD_OPEN_PREVIEW: u32 = WM_APP + 56;
+const WM_CMD_OPEN_START_AT_CURSOR: u32 = WM_APP + 58;
+const WM_CMD_BACKDROP_READY: u32 = WM_APP + 59;
+const WM_CMD_REINSTALL_HOOKS: u32 = WM_APP + 60;
+
+const TB_BUTTONCOUNT: u32 = 0x0418;
+const TB_GETBUTTON: u32 = 0x0417;
+const TB_GETITEMRECT: u32 = 0x041D;
+const TB_GETBUTTONTEXTW: u32 = 0x044B;
+
+const TIMER_LIVE_TICK: usize = 101;
+const TIMER_HOVER_POLL: usize = 103;
+const TIMER_HEARTBEAT: usize = 105;
+const TIMER_CARET_BLINK: usize = 106;
+
+const ANIM_DURATION_SECS: f32 = 0.17;
+const PREVIEW_ANIM_SECS: f32 = 0.14;
+const LIVE_BG_INTERVAL: Duration = Duration::from_millis(50);
+const WATCHDOG_TIMEOUT_MS: u64 = 3000;
+const MAX_WATCHDOG_AUTO_RECOVERIES: u32 = 3;
+const PREVIEW_LEAVE_DEBOUNCE: Duration = Duration::from_millis(160);
+const PREVIEW_SWITCH_DEBOUNCE: Duration = Duration::from_millis(180);
+const PREVIEW_CLOSE_COOLDOWN: Duration = Duration::from_millis(240);
+const TASKBAR_CLICK_PREVIEW_COOLDOWN_MS: u64 = 700;
+const LLKHF_INJECTED_MASK: u32 = 0x10;
+
+// Lock-free bitmask for SharedFlyoutState::enabled_flags (read by WH_MOUSE_LL / WH_KEYBOARD_LL with 0 locks).
+const FLAG_PAUSED: u32 = 1 << 0;
+const FLAG_VOLUME: u32 = 1 << 1;
+const FLAG_CLOCK: u32 = 1 << 2;
+const FLAG_NETWORK: u32 = 1 << 3;
+const FLAG_OVERFLOW: u32 = 1 << 4;
+const FLAG_START: u32 = 1 << 5;
+const FLAG_LANGUAGE: u32 = 1 << 6;
+const FLAG_PREVIEWS: u32 = 1 << 7;
+
+fn pack_enabled_flags(cfg: &Config) -> u32 {
+    let mut f = 0u32;
+    if cfg.paused { f |= FLAG_PAUSED; }
+    if cfg.flyout_volume { f |= FLAG_VOLUME; }
+    if cfg.flyout_clock { f |= FLAG_CLOCK; }
+    if cfg.flyout_network { f |= FLAG_NETWORK; }
+    if cfg.flyout_tray_overflow { f |= FLAG_OVERFLOW; }
+    if cfg.flyout_start { f |= FLAG_START; }
+    if cfg.flyout_language { f |= FLAG_LANGUAGE; }
+    if cfg.flyout_previews { f |= FLAG_PREVIEWS; }
+    f
+}
+
+fn kind_flag(kind: FlyoutKind) -> u32 {
+    match kind {
+        FlyoutKind::Volume => FLAG_VOLUME,
+        FlyoutKind::Clock => FLAG_CLOCK,
+        FlyoutKind::Network => FLAG_NETWORK,
+        FlyoutKind::TrayOverflow => FLAG_OVERFLOW,
+        FlyoutKind::StartMenu => FLAG_START,
+        FlyoutKind::Language => FLAG_LANGUAGE,
+    }
+}
+
+const MAX_SLOT_RECTS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct RectSlot {
+    len: u8,
+    items: [RECT; MAX_SLOT_RECTS],
+}
+
+impl Default for RectSlot {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            items: [RECT::default(); MAX_SLOT_RECTS],
+        }
+    }
+}
+
+impl RectSlot {
+    fn from_slice(src: &[RECT]) -> Self {
+        let mut out = Self::default();
+        let n = src.len().min(MAX_SLOT_RECTS);
+        out.len = n as u8;
+        out.items[..n].copy_from_slice(&src[..n]);
+        out
+    }
+
+    fn contains(&self, pt: POINT) -> bool {
+        let n = (self.len as usize).min(MAX_SLOT_RECTS);
+        self.items[..n].iter().any(|&r| pt_in_rect(pt, r))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct HookRectSnapshot {
+    start: RectSlot,
+    clock: RectSlot,
+    chevron: RectSlot,
+    volume: RectSlot,
+    network: RectSlot,
+    language: RectSlot,
+    taskbar: RectSlot,
+}
+
+impl HookRectSnapshot {
+    fn from_cached(c: &CachedHitRects) -> Self {
+        Self {
+            start: RectSlot::from_slice(&c.start_rects),
+            clock: RectSlot::from_slice(&c.clock_rects),
+            chevron: RectSlot::from_slice(&c.chevron_rects),
+            volume: RectSlot::from_slice(&c.volume_rects),
+            network: RectSlot::from_slice(&c.network_rects),
+            language: RectSlot::from_slice(&c.language_rects),
+            taskbar: RectSlot::from_slice(&c.taskbar_rects),
+        }
+    }
+}
+
+/// Wait-free seqlock for `WH_MOUSE_LL` hit-test rectangles (<50ns read, zero mutex/RwLock contention).
+struct HookRectsSeqLock {
+    seq: AtomicU64,
+    data: UnsafeCell<HookRectSnapshot>,
+}
+
+// SAFETY: Single writer (`run_rects_sync_thread`) synchronizes with readers via Acquire/Release `seq` fence.
+unsafe impl Sync for HookRectsSeqLock {}
+
+impl HookRectsSeqLock {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            data: UnsafeCell::new(HookRectSnapshot::default()),
+        }
+    }
+
+    fn store(&self, snap: HookRectSnapshot) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        unsafe {
+            *self.data.get() = snap;
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    fn try_read(&self) -> Option<HookRectSnapshot> {
+        for _ in 0..2 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                continue;
+            }
+            let snap = unsafe { std::ptr::read_volatile(self.data.get()) };
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return Some(snap);
+            }
+        }
+        None
+    }
+}
+
+static MONO_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+fn mono_ms() -> u64 {
+    let origin = MONO_ORIGIN.get_or_init(Instant::now);
+    origin.elapsed().as_millis() as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum FlyoutKind {
+    Volume = 1,
+    Clock = 2,
+    Network = 3,
+    TrayOverflow = 4,
+    StartMenu = 5,
+    Language = 6,
+}
+
+impl FlyoutKind {
+    fn from_usize(v: usize) -> Option<Self> {
+        match v {
+            1 => Some(Self::Volume),
+            2 => Some(Self::Clock),
+            3 => Some(Self::Network),
+            4 => Some(Self::TrayOverflow),
+            5 => Some(Self::StartMenu),
+            6 => Some(Self::Language),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "volume" | "audio" => Some(Self::Volume),
+            "clock" | "calendar" => Some(Self::Clock),
+            "network" | "net" => Some(Self::Network),
+            "tray_overflow" | "overflow" | "chevron" => Some(Self::TrayOverflow),
+            "start" | "start_menu" => Some(Self::StartMenu),
+            "language" | "lang" | "keyboard" | "input" => Some(Self::Language),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedHitRects {
+    start_rects: Vec<RECT>,
+    clock_rects: Vec<RECT>,
+    chevron_rects: Vec<RECT>,
+    volume_rects: Vec<RECT>,
+    network_rects: Vec<RECT>,
+    language_rects: Vec<RECT>,
+    notify_rects: Vec<RECT>,
+    tasklist_rects: Vec<RECT>,
+    taskbar_rects: Vec<RECT>,
+    taskbar_buttons: Vec<win32_api::TaskbarButtonInfo>,
+}
+
+const SLOT_FLYOUT: usize = 0;
+const SLOT_PREVIEW: usize = 1;
+
+struct BackdropRequest {
+    generation: u64,
+    rect: RECT,
+    exclude_hwnd: isize,
+    cfg: Config,
+    radius: i32,
+    force: bool,
+}
+
+struct BackdropResult {
+    generation: u64,
+    rect: RECT,
+    cfg_sig: u64,
+    bg_buf: Vec<u8>,
+    luma: f32,
+}
+
+#[derive(Default)]
+struct BackdropWorker {
+    pending: Mutex<[Option<BackdropRequest>; 2]>,
+    ready: Mutex<[Option<BackdropResult>; 2]>,
+    recycle: Mutex<[Vec<u8>; 2]>,
+    cv: Condvar,
+}
+
+impl BackdropWorker {
+    fn submit(&self, slot: usize, req: BackdropRequest) {
+        if let Ok(mut guard) = self.pending.lock() {
+            guard[slot] = Some(req);
+            self.cv.notify_one();
+        }
+    }
+
+    fn take_ready(&self, slot: usize) -> Option<BackdropResult> {
+        self.ready.lock().ok().and_then(|mut g| g[slot].take())
+    }
+
+    fn return_buffer(&self, slot: usize, buf: Vec<u8>) {
+        if buf.capacity() > 0
+            && let Ok(mut g) = self.recycle.lock()
+        {
+            g[slot] = buf;
+        }
+    }
+}
+
+struct SharedFlyoutState {
+    cfg: RwLock<Config>,
+    rects: RwLock<CachedHitRects>,
+    hook_rects: HookRectsSeqLock,
+    enabled_flags: AtomicU32,
+    flyout_hwnd: AtomicIsize,
+    preview_hwnd: AtomicIsize,
+    flyout_visible: AtomicBool,
+    preview_visible: AtomicBool,
+    flyout_captured: AtomicBool,
+    // Lock-free atomic geometry so WH_MOUSE_LL NEVER blocks on a mutex/RwLock.
+    active_l: AtomicI32,
+    active_t: AtomicI32,
+    active_r: AtomicI32,
+    active_b: AtomicI32,
+    preview_l: AtomicI32,
+    preview_t: AtomicI32,
+    preview_r: AtomicI32,
+    preview_b: AtomicI32,
+    anchor_x: AtomicI32,
+    anchor_y: AtomicI32,
+    hook_thread_id: AtomicU32,
+    explorer_pid: AtomicU32,
+    ui_heartbeat_ms: AtomicU64,
+    last_taskbar_click_ms: AtomicU64,
+    watchdog_armed: AtomicBool,
+    manual_emergency_stop: AtomicBool,
+    shutdown_requested: AtomicBool,
+    rects_dirty: AtomicBool,
+    buttons_gen: AtomicU64,
+    rects_sync_lock: Mutex<()>,
+    rects_sync_cv: Condvar,
+    backdrop: BackdropWorker,
+}
+
+impl SharedFlyoutState {
+    fn request_rects_refresh(&self) {
+        self.rects_dirty.store(true, Ordering::Release);
+        if let Ok(_g) = self.rects_sync_lock.lock() {
+            self.rects_sync_cv.notify_one();
+        }
+    }
+}
+
+static SHARED: OnceLock<Arc<SharedFlyoutState>> = OnceLock::new();
+static MOUSE_HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
+static KBD_HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
+
+// Hook-thread-local state (accessed ONLY on the single LL-hook thread).
+static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_NEXT_LBUTTONUP: AtomicBool = AtomicBool::new(false);
+
+/// Immediately unhooks both global LL input hooks (safe to call from panic hook, watchdog, or hotkey).
+pub fn emergency_unhook_all() {
+    let mh = MOUSE_HOOK_RAW.swap(0, Ordering::AcqRel);
+    if mh != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(mh as *mut c_void));
+        }
+    }
+    let kh = KBD_HOOK_RAW.swap(0, Ordering::AcqRel);
+    if kh != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(kh as *mut c_void));
+        }
+    }
+}
+
+fn log_watchdog_event(reason: &str) {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let log_dir = PathBuf::from(local).join("TaskbarFlow").join("logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("watchdog.log"))
+        {
+            let _ = writeln!(f, "[pid={} +{}ms] emergency recovery: {reason}", std::process::id(), mono_ms());
+        }
+    }
+}
+
+/// Immediately restores user control: unhooks LL hooks, uncloaks native thumbnails, restores taskbars, hides overlays.
+fn emergency_recovery_now(shared: &SharedFlyoutState, reason: &str) {
+    shared.watchdog_armed.store(false, Ordering::Release);
+    shared.flyout_visible.store(false, Ordering::Release);
+    shared.preview_visible.store(false, Ordering::Release);
+    shared.flyout_captured.store(false, Ordering::Release);
+    emergency_unhook_all();
+    previews::set_native_thumbnail_cloaked(false);
+    win32_api::emergency_restore_taskbars();
+    let fhwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+    if !fhwnd.is_invalid() {
+        unsafe {
+            let _ = ShowWindowAsync(fhwnd, SW_HIDE);
+            let _ = PostMessageW(Some(fhwnd), WM_CMD_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    let phwnd = HWND(shared.preview_hwnd.load(Ordering::Acquire) as *mut c_void);
+    if !phwnd.is_invalid() {
+        unsafe {
+            let _ = ShowWindowAsync(phwnd, SW_HIDE);
+        }
+    }
+    log_watchdog_event(reason);
+}
+
+/// Hides Explorer's square `tooltips_class32` popups while a Liquid Flyout is open.
+fn hide_explorer_tooltips(explorer_pid: u32) {
+    if explorer_pid == 0 {
+        return;
+    }
+    unsafe {
+        let cls = windows::core::w!("tooltips_class32");
+        let mut prev = HWND::default();
+        for _ in 0..32 {
+            let next = FindWindowExW(
+                None,
+                if prev.is_invalid() { None } else { Some(prev) },
+                cls,
+                PCWSTR::null(),
+            )
+            .unwrap_or_default();
+            if next.is_invalid() || next == prev {
+                break;
+            }
+            if IsWindowVisible(next).as_bool() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(next, Some(&mut pid));
+                if pid == explorer_pid {
+                    let _ = ShowWindowAsync(next, SW_HIDE);
+                }
+            }
+            prev = next;
+        }
+    }
+}
+
+pub struct FlyoutHandle {
+    shared: Arc<SharedFlyoutState>,
+}
+
+impl FlyoutHandle {
+    pub fn spawn(initial_cfg: Config) -> Self {
+        let initial_flags = pack_enabled_flags(&initial_cfg);
+        let shared = SHARED
+            .get_or_init(|| {
+                Arc::new(SharedFlyoutState {
+                    cfg: RwLock::new(initial_cfg.clone()),
+                    rects: RwLock::new(CachedHitRects::default()),
+                    hook_rects: HookRectsSeqLock::new(),
+                    enabled_flags: AtomicU32::new(initial_flags),
+                    flyout_hwnd: AtomicIsize::new(0),
+                    preview_hwnd: AtomicIsize::new(0),
+                    flyout_visible: AtomicBool::new(false),
+                    preview_visible: AtomicBool::new(false),
+                    flyout_captured: AtomicBool::new(false),
+                    active_l: AtomicI32::new(0),
+                    active_t: AtomicI32::new(0),
+                    active_r: AtomicI32::new(0),
+                    active_b: AtomicI32::new(0),
+                    preview_l: AtomicI32::new(0),
+                    preview_t: AtomicI32::new(0),
+                    preview_r: AtomicI32::new(0),
+                    preview_b: AtomicI32::new(0),
+                    anchor_x: AtomicI32::new(0),
+                    anchor_y: AtomicI32::new(0),
+                    hook_thread_id: AtomicU32::new(0),
+                    explorer_pid: AtomicU32::new(win32_api::find_explorer_pid().unwrap_or(0)),
+                    ui_heartbeat_ms: AtomicU64::new(mono_ms()),
+                    last_taskbar_click_ms: AtomicU64::new(0),
+                    watchdog_armed: AtomicBool::new(false),
+                    manual_emergency_stop: AtomicBool::new(false),
+                    shutdown_requested: AtomicBool::new(false),
+                    rects_dirty: AtomicBool::new(true),
+                    buttons_gen: AtomicU64::new(0),
+                    rects_sync_lock: Mutex::new(()),
+                    rects_sync_cv: Condvar::new(),
+                    backdrop: BackdropWorker::default(),
+                })
+            })
+            .clone();
+
+        shared.shutdown_requested.store(false, Ordering::Release);
+        shared.manual_emergency_stop.store(false, Ordering::Release);
+        shared.enabled_flags.store(initial_flags, Ordering::Release);
+        if let Ok(mut g) = shared.cfg.write() {
+            *g = initial_cfg;
+        }
+
+        let ui_shared = Arc::clone(&shared);
+        thread::spawn(move || run_flyout_ui_thread(ui_shared));
+
+        let hook_shared = Arc::clone(&shared);
+        thread::spawn(move || run_input_hook_thread(hook_shared));
+
+        let sync_shared = Arc::clone(&shared);
+        thread::spawn(move || run_rects_sync_thread(sync_shared));
+
+        let bg_shared = Arc::clone(&shared);
+        thread::spawn(move || run_backdrop_worker(bg_shared));
+
+        let wd_shared = Arc::clone(&shared);
+        thread::spawn(move || run_watchdog_thread(wd_shared));
+
+        Self { shared }
+    }
+
+    pub fn update_config(&self, cfg: Config) {
+        self.shared
+            .enabled_flags
+            .store(pack_enabled_flags(&cfg), Ordering::Release);
+        if let Ok(mut g) = self.shared.cfg.write() {
+            *g = cfg;
+        }
+        let hwnd = HWND(self.shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CMD_CONFIG, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Triggers a Liquid Flyout anchored at `(anchor_x, anchor_y)` (used by secondary tray mirror & hooks).
+    pub fn open_at(&self, kind: FlyoutKind, anchor_x: i32, anchor_y: i32) -> bool {
+        if !is_kind_enabled(&self.shared, kind) {
+            return false;
+        }
+        self.shared.anchor_x.store(anchor_x, Ordering::Release);
+        self.shared.anchor_y.store(anchor_y, Ordering::Release);
+        let hwnd = HWND(self.shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+        if hwnd.is_invalid() {
+            return false;
+        }
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CMD_OPEN, WPARAM(kind as usize), LPARAM(0));
+        }
+        true
+    }
+
+    pub fn open_by_name(&self, name: &str) -> bool {
+        let hwnd = HWND(self.shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "close" || lower == "none" {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CMD_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return true;
+        }
+        if lower == "preview" || lower == "previews" {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CMD_OPEN_PREVIEW, WPARAM(0), LPARAM(0));
+            }
+            return true;
+        }
+        let Some(kind) = FlyoutKind::from_name(&lower) else {
+            return false;
+        };
+        let (ax, ay) = self.default_anchor_for(kind);
+        self.open_at(kind, ax, ay)
+    }
+
+    pub fn notify_rects_dirty(&self) {
+        self.shared.request_rects_refresh();
+    }
+
+    fn default_anchor_for(&self, kind: FlyoutKind) -> (i32, i32) {
+        let work = monitor_work_area(960, 540);
+        if let Ok(r) = self.shared.rects.read() {
+            let first = match kind {
+                FlyoutKind::StartMenu => r.start_rects.first(),
+                FlyoutKind::Clock => r.clock_rects.first(),
+                FlyoutKind::TrayOverflow => r.chevron_rects.first(),
+                FlyoutKind::Volume => r.volume_rects.first(),
+                FlyoutKind::Network => r.network_rects.first(),
+                FlyoutKind::Language => r.language_rects.first(),
+            };
+            if let Some(rc) = first {
+                return ((rc.left + rc.right) / 2, rc.top);
+            }
+        }
+        match kind {
+            FlyoutKind::StartMenu => (work.left + 32, work.bottom),
+            _ => (work.right - 120, work.bottom),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.shared.shutdown_requested.store(true, Ordering::Release);
+        self.shared.watchdog_armed.store(false, Ordering::Release);
+        self.shared.backdrop.cv.notify_all();
+        if let Ok(_g) = self.shared.rects_sync_lock.lock() {
+            self.shared.rects_sync_cv.notify_all();
+        }
+        emergency_unhook_all();
+        previews::set_native_thumbnail_cloaked(false);
+        let hwnd = HWND(self.shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CMD_SHUTDOWN, WPARAM(0), LPARAM(0));
+            }
+        }
+        let hook_tid = self.shared.hook_thread_id.load(Ordering::Acquire);
+        if hook_tid != 0 {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    hook_tid,
+                    windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+/// Convenience helper for `tray_mirror.rs` to route secondary-monitor clicks into our Liquid Flyouts.
+pub fn try_open_from_mirror(kind: FlyoutKind, anchor_x: i32, anchor_y: i32) -> bool {
+    let Some(shared) = SHARED.get() else {
+        return false;
+    };
+    if !is_kind_enabled(shared, kind) {
+        return false;
+    }
+    shared.anchor_x.store(anchor_x, Ordering::Release);
+    shared.anchor_y.store(anchor_y, Ordering::Release);
+    let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CMD_OPEN, WPARAM(kind as usize), LPARAM(0));
+    }
+    true
+}
+
+/// Checks whether a mirrored primary-tray click at `(src_x, src_y)` hits the cached Volume or Network icon,
+/// and if enabled opens our Liquid Flyout anchored at `(anchor_x, anchor_y)` on the secondary monitor.
+pub fn try_open_tray_icon_from_mirror(
+    src_x: i32,
+    src_y: i32,
+    anchor_x: i32,
+    anchor_y: i32,
+) -> bool {
+    let Some(shared) = SHARED.get() else {
+        return false;
+    };
+    let pt = POINT { x: src_x, y: src_y };
+    let kind = shared.rects.read().ok().and_then(|r| {
+        if r.volume_rects.iter().any(|&rc| pt_in_rect(pt, rc)) {
+            Some(FlyoutKind::Volume)
+        } else if r.network_rects.iter().any(|&rc| pt_in_rect(pt, rc)) {
+            Some(FlyoutKind::Network)
+        } else {
+            None
+        }
+    });
+    kind.is_some_and(|k| try_open_from_mirror(k, anchor_x, anchor_y))
+}
+
+fn is_kind_enabled(shared: &SharedFlyoutState, kind: FlyoutKind) -> bool {
+    let flags = shared.enabled_flags.load(Ordering::Acquire);
+    (flags & FLAG_PAUSED) == 0 && (flags & kind_flag(kind)) != 0
+}
+
+fn are_previews_enabled(shared: &SharedFlyoutState) -> bool {
+    let flags = shared.enabled_flags.load(Ordering::Acquire);
+    (flags & FLAG_PAUSED) == 0 && (flags & FLAG_PREVIEWS) != 0
+}
+
+/// Dedicated STA background thread for taskbar hit-rect & MSAA button scanning so Explorer IPC never stalls UI or hooks.
+fn run_rects_sync_thread(shared: Arc<SharedFlyoutState>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let mut last_full = Instant::now() - Duration::from_secs(10);
+    while !shared.shutdown_requested.load(Ordering::Acquire) {
+        previews::pulse_thumbnail_heartbeat();
+        let dirty = shared.rects_dirty.swap(false, Ordering::AcqRel);
+        if dirty || last_full.elapsed() >= Duration::from_secs(2) {
+            if let Some(pid) = win32_api::find_explorer_pid() {
+                shared.explorer_pid.store(pid, Ordering::Release);
+            }
+            refresh_hit_rects(&shared);
+            last_full = Instant::now();
+        }
+        if shared.shutdown_requested.load(Ordering::Acquire) {
+            break;
+        }
+        if let Ok(guard) = shared.rects_sync_lock.lock()
+            && !shared.rects_dirty.load(Ordering::Acquire)
+        {
+            let _ = shared
+                .rects_sync_cv
+                .wait_timeout(guard, Duration::from_millis(1000));
+        }
+    }
+    unsafe {
+        CoUninitialize();
+    }
+}
+
+/// Dedicated background worker for `PrintWindow` + Liquid Glass blur so the UI thread NEVER stalls on hung windows.
+fn run_backdrop_worker(shared: Arc<SharedFlyoutState>) {
+    let mut caches = [FlyoutBackdropCache::default(), FlyoutBackdropCache::default()];
+    loop {
+        let mut next: Option<(usize, BackdropRequest)> = None;
+        {
+            let Ok(mut pending) = shared.backdrop.pending.lock() else {
+                break;
+            };
+            while pending[SLOT_FLYOUT].is_none()
+                && pending[SLOT_PREVIEW].is_none()
+                && !shared.shutdown_requested.load(Ordering::Acquire)
+            {
+                let Ok(g) = shared.backdrop.cv.wait(pending) else {
+                    return;
+                };
+                pending = g;
+            }
+            if shared.shutdown_requested.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(req) = pending[SLOT_FLYOUT].take() {
+                next = Some((SLOT_FLYOUT, req));
+            } else if let Some(req) = pending[SLOT_PREVIEW].take() {
+                next = Some((SLOT_PREVIEW, req));
+            }
+        }
+        let Some((slot, req)) = next else {
+            continue;
+        };
+        let w = (req.rect.right - req.rect.left).max(1) as usize;
+        let h = (req.rect.bottom - req.rect.top).max(1) as usize;
+        let len = w * h * 4;
+        let mut buf = shared
+            .backdrop
+            .recycle
+            .lock()
+            .ok()
+            .map(|mut r| std::mem::take(&mut r[slot]))
+            .unwrap_or_default();
+        if buf.len() != len {
+            buf.resize(len, 0);
+        }
+
+        let exclude = HWND(req.exclude_hwnd as *mut c_void);
+        if let Some(luma) = liquid_glass::render_flyout_backdrop_cached(
+            req.rect,
+            exclude,
+            &req.cfg,
+            req.radius,
+            req.force,
+            &mut caches[slot],
+            &mut buf,
+        ) {
+            let res = BackdropResult {
+                generation: req.generation,
+                rect: req.rect,
+                cfg_sig: liquid_glass::flyout_cfg_sig(&req.cfg, req.radius),
+                bg_buf: buf,
+                luma,
+            };
+            let stale_buf = shared
+                .backdrop
+                .ready
+                .lock()
+                .ok()
+                .and_then(|mut r| r[slot].replace(res))
+                .map(|old| old.bg_buf);
+            if let Some(old) = stale_buf {
+                shared.backdrop.return_buffer(slot, old);
+            }
+            let notify = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+            if !notify.is_invalid() {
+                unsafe {
+                    let _ = PostMessageW(Some(notify), WM_CMD_BACKDROP_READY, WPARAM(slot), LPARAM(0));
+                }
+            }
+        } else {
+            shared.backdrop.return_buffer(slot, buf);
+        }
+    }
+}
+
+/// Hard watchdog: if the flyout UI thread stops pumping for >3.0s while hooks are live, unhook & recover.
+/// If the UI thread resumes pumping cleanly (3 fresh heartbeats), automatically re-install hooks (capped per session).
+fn run_watchdog_thread(shared: Arc<SharedFlyoutState>) {
+    let mut auto_recoveries = 0u32;
+    let mut recovering = false;
+    let mut last_seen_hb = 0u64;
+    let mut fresh_hb_streak = 0u32;
+
+    while !shared.shutdown_requested.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(350));
+        if shared.shutdown_requested.load(Ordering::Acquire) {
+            break;
+        }
+        if recovering {
+            if shared.manual_emergency_stop.load(Ordering::Acquire) {
+                recovering = false;
+                continue;
+            }
+            let hb = shared.ui_heartbeat_ms.load(Ordering::Acquire);
+            if hb > last_seen_hb {
+                last_seen_hb = hb;
+                fresh_hb_streak += 1;
+                if fresh_hb_streak >= 3 {
+                    let hook_tid = shared.hook_thread_id.load(Ordering::Acquire);
+                    if hook_tid != 0 {
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                                hook_tid,
+                                WM_CMD_REINSTALL_HOOKS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        log_watchdog_event("UI thread resumed; re-installing input hooks");
+                    }
+                    auto_recoveries += 1;
+                    recovering = false;
+                    fresh_hb_streak = 0;
+                }
+            }
+            continue;
+        }
+        if !shared.watchdog_armed.load(Ordering::Acquire) {
+            continue;
+        }
+        let hooks_live =
+            MOUSE_HOOK_RAW.load(Ordering::Acquire) != 0 || KBD_HOOK_RAW.load(Ordering::Acquire) != 0;
+        if !hooks_live {
+            continue;
+        }
+        let now = mono_ms();
+        let last = shared.ui_heartbeat_ms.load(Ordering::Acquire);
+        if now.saturating_sub(last) > WATCHDOG_TIMEOUT_MS {
+            emergency_recovery_now(&shared, "flyout UI thread unresponsive > 3.0s");
+            if !shared.manual_emergency_stop.load(Ordering::Acquire)
+                && auto_recoveries < MAX_WATCHDOG_AUTO_RECOVERIES
+            {
+                recovering = true;
+                last_seen_hb = shared.ui_heartbeat_ms.load(Ordering::Acquire);
+                fresh_hb_streak = 0;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Flyout UI Thread (owns Direct2D renderer, layered windows, and state)
+// ============================================================================
+
+enum ActiveFlyout {
+    None,
+    Volume(VolumeState),
+    Clock(ClockState),
+    Network(NetworkState),
+    TrayOverflow(TrayOverflowState),
+    StartMenu(StartMenuState),
+    Language(LanguageState),
+}
+
+impl ActiveFlyout {
+    fn kind(&self) -> Option<FlyoutKind> {
+        match self {
+            Self::None => None,
+            Self::Volume(_) => Some(FlyoutKind::Volume),
+            Self::Clock(_) => Some(FlyoutKind::Clock),
+            Self::Network(_) => Some(FlyoutKind::Network),
+            Self::TrayOverflow(_) => Some(FlyoutKind::TrayOverflow),
+            Self::StartMenu(_) => Some(FlyoutKind::StartMenu),
+            Self::Language(_) => Some(FlyoutKind::Language),
+        }
+    }
+}
+
+struct UiThreadState {
+    shared: Arc<SharedFlyoutState>,
+    renderer: FlyoutRenderer,
+    search_index: SearchIndex,
+    flyout_hwnd: HWND,
+    preview_hwnd: HWND,
+    active: ActiveFlyout,
+    active_rect: RECT,
+    active_bg: Vec<u8>,
+    active_bg_rect: RECT,
+    active_bg_cfg_sig: u64,
+    active_bg_gen: u64,
+    active_bg_luma: f32,
+    cached_start_bg: Option<(RECT, u64, Vec<u8>, f32)>,
+    anim_start: Option<Instant>,
+    preview: PreviewState,
+    preview_bg: Vec<u8>,
+    preview_bg_rect: RECT,
+    preview_bg_cfg_sig: u64,
+    preview_bg_gen: u64,
+    preview_bg_luma: f32,
+    preview_anim_start: Option<Instant>,
+    preview_pinned_until: Option<Instant>,
+    preview_leave_since: Option<Instant>,
+    last_preview_closed: Instant,
+    last_preview_switch: Instant,
+    last_hover_pt: POINT,
+    was_on_taskbar_icons: bool,
+    last_buttons_gen: u64,
+    last_buttons_refresh_req: Instant,
+    hover_candidate: Option<(String, RECT, Instant)>,
+    last_open_tick: Instant,
+    last_closed: Option<(FlyoutKind, Instant)>,
+    last_live_bg: Instant,
+    prev_foreground: HWND,
+    focus_retry_pending: bool,
+    caret_timer_active: bool,
+}
+
+/// Deferred Win32 window operations executed strictly AFTER `UI_STATE` RefCell borrow is released,
+/// preventing synchronous WndProc re-entrancy (`WM_ACTIVATE`/`WM_SETFOCUS`/`WM_CAPTURECHANGED`).
+#[derive(Default)]
+struct DeferredWinOps {
+    show_flyout: Option<(HWND, RECT, bool)>,
+    hide_flyout: Option<HWND>,
+    focus_hwnd: Option<HWND>,
+    show_preview: Option<(HWND, RECT)>,
+    hide_preview: Option<HWND>,
+    set_capture: Option<HWND>,
+    release_capture: bool,
+    start_live_timer: Option<HWND>,
+    stop_live_timer: Option<HWND>,
+    start_caret_timer: Option<HWND>,
+    stop_caret_timer: Option<HWND>,
+    hide_explorer_tooltips_pid: u32,
+}
+
+impl DeferredWinOps {
+    fn execute(self) {
+        if self.hide_explorer_tooltips_pid != 0 {
+            hide_explorer_tooltips(self.hide_explorer_tooltips_pid);
+        }
+        unsafe {
+            if let Some(h) = self.stop_live_timer {
+                let _ = KillTimer(Some(h), TIMER_LIVE_TICK);
+            }
+            if let Some(h) = self.stop_caret_timer {
+                let _ = KillTimer(Some(h), TIMER_CARET_BLINK);
+            }
+            if self.release_capture {
+                let _ = ReleaseCapture();
+            }
+            if let Some(h) = self.hide_preview {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+            if let Some(h) = self.hide_flyout {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+            if let Some((h, rc, wants_focus)) = self.show_flyout {
+                let flags = if wants_focus {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE
+                };
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    rc.left,
+                    rc.top + 16,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    flags,
+                );
+            }
+            if let Some((h, rc)) = self.show_preview {
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    rc.left,
+                    rc.top + 10,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            if let Some(h) = self.focus_hwnd {
+                force_foreground(h);
+            }
+            if let Some(h) = self.set_capture {
+                let _ = SetCapture(h);
+            }
+            if let Some(h) = self.start_live_timer {
+                let _ = SetTimer(Some(h), TIMER_LIVE_TICK, 1000, None);
+            }
+            if let Some(h) = self.start_caret_timer {
+                let _ = SetTimer(Some(h), TIMER_CARET_BLINK, 530, None);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static UI_STATE: std::cell::RefCell<Option<Box<UiThreadState>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let Ok(renderer) = FlyoutRenderer::new() else {
+        unsafe { CoUninitialize(); }
+        return;
+    };
+    let search_index = SearchIndex::spawn_background();
+
+    register_flyout_classes();
+    let flyout_hwnd = create_flyout_window(FLYOUT_CLASS, false);
+    let preview_hwnd = create_flyout_window(PREVIEW_CLASS, true);
+    if flyout_hwnd.is_invalid() || preview_hwnd.is_invalid() {
+        unsafe { CoUninitialize(); }
+        return;
+    }
+
+    shared.flyout_hwnd.store(flyout_hwnd.0 as isize, Ordering::Release);
+    shared.preview_hwnd.store(preview_hwnd.0 as isize, Ordering::Release);
+    renderer.set_icon_notify_hwnd(flyout_hwnd);
+
+    let past = Instant::now() - Duration::from_secs(5);
+    let st = Box::new(UiThreadState {
+        shared: Arc::clone(&shared),
+        renderer,
+        search_index,
+        flyout_hwnd,
+        preview_hwnd,
+        active: ActiveFlyout::None,
+        active_rect: RECT::default(),
+        active_bg: Vec::new(),
+        active_bg_rect: RECT::default(),
+        active_bg_cfg_sig: 0,
+        active_bg_gen: 0,
+        active_bg_luma: 40.0,
+        cached_start_bg: None,
+        anim_start: None,
+        preview: PreviewState::empty(),
+        preview_bg: Vec::new(),
+        preview_bg_rect: RECT::default(),
+        preview_bg_cfg_sig: 0,
+        preview_bg_gen: 0,
+        preview_bg_luma: 40.0,
+        preview_anim_start: None,
+        preview_pinned_until: None,
+        preview_leave_since: None,
+        last_preview_closed: past,
+        last_preview_switch: past,
+        last_hover_pt: POINT { x: i32::MIN, y: i32::MIN },
+        was_on_taskbar_icons: false,
+        last_buttons_gen: 0,
+        last_buttons_refresh_req: past,
+        hover_candidate: None,
+        last_open_tick: past,
+        last_closed: None,
+        last_live_bg: Instant::now(),
+        prev_foreground: HWND::default(),
+        focus_retry_pending: false,
+        caret_timer_active: false,
+    });
+
+    UI_STATE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = Some(st);
+        }
+    });
+
+    // Proactively enable in-process DWMWA_CLOAK on Explorer's TaskListThumbnailWnd when previews are enabled.
+    if are_previews_enabled(&shared) {
+        previews::set_native_thumbnail_cloaked(true);
+    }
+
+    // Install lightweight EVENT_OBJECT_SHOW-only hook for Explorer `tooltips_class32` suppression.
+    // Never hook EVENT_OBJECT_LOCATIONCHANGE globally (causes OS-wide message storms on the UI thread).
+    let tooltip_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(thumb_winevent_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+
+    // High-resolution waitable timer drives 240Hz entrance animations (4ms) & 30 FPS live glass backdrop (30ms) with 0% idle CPU.
+    let hres_timer = unsafe {
+        CreateWaitableTimerExW(
+            None,
+            PCWSTR::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            0x001F_0003,
+        )
+        .ok()
+    };
+
+    unsafe {
+        let _ = SetTimer(Some(flyout_hwnd), TIMER_HOVER_POLL, 60, None);
+        let _ = SetTimer(Some(flyout_hwnd), TIMER_HEARTBEAT, 250, None);
+    }
+
+    shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
+    shared.watchdog_armed.store(true, Ordering::Release);
+
+    let mut msg = MSG::default();
+    let mut running = true;
+    while running {
+        shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    running = false;
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if !running {
+            break;
+        }
+
+        let wait_ms = with_ui(|st| st.next_highres_wait_ms()).flatten();
+        unsafe {
+            if let (Some(ms), Some(timer)) = (wait_ms, hres_timer) {
+                let due: i64 = -(ms * 10_000);
+                let _ = SetWaitableTimer(timer, &due, 0, None, None, false);
+                let res = MsgWaitForMultipleObjects(Some(&[timer]), false, INFINITE, QS_ALLINPUT);
+                shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
+                if res == WAIT_OBJECT_0 {
+                    let ops = with_ui(|st| st.tick_highres()).unwrap_or_default();
+                    ops.execute();
+                }
+            } else {
+                let _ = MsgWaitForMultipleObjects(None, false, 400, QS_ALLINPUT);
+                shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
+            }
+        }
+    }
+
+    shared.watchdog_armed.store(false, Ordering::Release);
+    // Drop UI_STATE BEFORE DestroyWindow so synchronous WM_DESTROY/WM_NCDESTROY never contends with RefCell.
+    UI_STATE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+
+    unsafe {
+        if let Some(timer) = hres_timer {
+            let _ = CloseHandle(timer);
+        }
+        if !tooltip_hook.is_invalid() {
+            let _ = UnhookWinEvent(tooltip_hook);
+        }
+        previews::set_native_thumbnail_cloaked(false);
+        let _ = DestroyWindow(preview_hwnd);
+        let _ = DestroyWindow(flyout_hwnd);
+    }
+
+    shared.flyout_hwnd.store(0, Ordering::Release);
+    shared.preview_hwnd.store(0, Ordering::Release);
+    unsafe {
+        CoUninitialize();
+    }
+}
+
+unsafe extern "system" fn thumb_winevent_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_obj: i32,
+    _id_child: i32,
+    _tid: u32,
+    _time: u32,
+) {
+    if event != EVENT_OBJECT_SHOW {
+        return;
+    }
+    let Some(shared) = SHARED.get() else {
+        return;
+    };
+    let previews_on = are_previews_enabled(shared);
+    let flyout_open = shared.flyout_visible.load(Ordering::Acquire);
+    let preview_open = shared.preview_visible.load(Ordering::Acquire);
+    if !previews_on && !flyout_open && !preview_open {
+        return;
+    }
+    let cls = win32_api::get_class_name(hwnd);
+    if cls == "tooltips_class32" {
+        let suppress_tooltip = flyout_open
+            || preview_open
+            || (previews_on && {
+                let mut pt = POINT::default();
+                unsafe { GetCursorPos(&mut pt) }.is_ok()
+                    && shared
+                        .hook_rects
+                        .try_read()
+                        .is_some_and(|snap| snap.taskbar.contains(pt))
+            });
+        if suppress_tooltip {
+            let exp_pid = shared.explorer_pid.load(Ordering::Acquire);
+            if exp_pid != 0 {
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == exp_pid {
+                        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn with_ui<R>(f: impl FnOnce(&mut UiThreadState) -> R) -> Option<R> {
+    UI_STATE.with(|cell| cell.try_borrow_mut().ok()?.as_deref_mut().map(f))
+}
+
+impl UiThreadState {
+    fn cfg(&self) -> Config {
+        self.shared.cfg.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn open_flyout(&mut self, kind: FlyoutKind) -> DeferredWinOps {
+        let mut ops = DeferredWinOps::default();
+        // Toggle close if clicking the same active flyout, or suppress instant re-open after toggle-close.
+        if self.active.kind() == Some(kind) && self.last_open_tick.elapsed() > Duration::from_millis(120) {
+            return self.close_flyout();
+        }
+        if let Some((closed_kind, at)) = self.last_closed
+            && closed_kind == kind
+            && at.elapsed() < Duration::from_millis(150)
+        {
+            self.last_closed = None;
+            return ops;
+        }
+        ops.hide_preview = self.close_preview().hide_preview;
+
+        // Remember foreground window before focusing flyout (for Language layout switching).
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_invalid() && fg != self.flyout_hwnd && fg != self.preview_hwnd {
+            let cls = win32_api::get_class_name(fg);
+            if !matches!(cls.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TaskbarFlow_TrayMirror") {
+                self.prev_foreground = fg;
+            }
+        }
+
+        let ax = self.shared.anchor_x.load(Ordering::Acquire);
+        let ay = self.shared.anchor_y.load(Ordering::Acquire);
+        let ru = self.cfg().ui_lang == "ru";
+
+        self.active = match kind {
+            FlyoutKind::Volume => ActiveFlyout::Volume(VolumeState::refresh_new()),
+            FlyoutKind::Clock => ActiveFlyout::Clock(ClockState::new()),
+            FlyoutKind::Network => ActiveFlyout::Network(NetworkState::refresh_new()),
+            FlyoutKind::TrayOverflow => {
+                let st = TrayOverflowState::refresh_new();
+                st.prewarm_icons(&mut self.renderer);
+                ActiveFlyout::TrayOverflow(st)
+            }
+            FlyoutKind::StartMenu => {
+                let st = StartMenuState::open_fresh(&self.search_index);
+                st.prewarm_icons(&mut self.renderer);
+                ActiveFlyout::StartMenu(st)
+            }
+            FlyoutKind::Language => ActiveFlyout::Language(LanguageState::refresh_new(self.prev_foreground, ru)),
+        };
+
+        self.layout_active(ax, ay);
+        self.prepare_instant_active_bg(kind == FlyoutKind::StartMenu);
+        self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
+        self.request_backdrop(SLOT_FLYOUT, true);
+        self.anim_start = Some(Instant::now());
+        self.last_open_tick = Instant::now();
+        self.last_live_bg = Instant::now();
+        self.shared.flyout_visible.store(true, Ordering::Release);
+        self.shared.flyout_captured.store(false, Ordering::Release);
+
+        // Render complete frame once at alpha=1, offset=+16px so DWM caches surface, then animate at 240Hz via pos+alpha only.
+        self.redraw_active(1, 16);
+        let wants_focus = matches!(kind, FlyoutKind::StartMenu | FlyoutKind::Language);
+        self.focus_retry_pending = wants_focus;
+
+        ops.hide_explorer_tooltips_pid = self.shared.explorer_pid.load(Ordering::Acquire);
+        ops.show_flyout = Some((self.flyout_hwnd, self.active_rect, wants_focus));
+        if wants_focus {
+            ops.focus_hwnd = Some(self.flyout_hwnd);
+        }
+        if matches!(kind, FlyoutKind::Clock | FlyoutKind::Network | FlyoutKind::Volume) {
+            ops.start_live_timer = Some(self.flyout_hwnd);
+        } else {
+            ops.stop_live_timer = Some(self.flyout_hwnd);
+        }
+        self.sync_caret_timer(&mut ops);
+        ops
+    }
+
+    fn sync_caret_timer(&mut self, ops: &mut DeferredWinOps) {
+        let want = matches!(&self.active, ActiveFlyout::StartMenu(s) if s.wants_caret_timer());
+        if want && !self.caret_timer_active {
+            self.caret_timer_active = true;
+            ops.start_caret_timer = Some(self.flyout_hwnd);
+        } else if !want && self.caret_timer_active {
+            self.caret_timer_active = false;
+            ops.stop_caret_timer = Some(self.flyout_hwnd);
+        }
+    }
+
+    fn next_highres_wait_ms(&self) -> Option<i64> {
+        let start_scrolling = matches!(&self.active, ActiveFlyout::StartMenu(s) if s.is_scrolling());
+        if self.anim_start.is_some() || self.preview_anim_start.is_some() || start_scrolling {
+            return Some(4); // ~250Hz for butter-smooth 240Hz entrance & scroll animations
+        }
+        if !matches!(self.active, ActiveFlyout::None) {
+            return Some(50); // ~20 FPS async Liquid Glass backdrop updates while open
+        }
+        if self.shared.preview_visible.load(Ordering::Acquire) {
+            return Some(50);
+        }
+        None
+    }
+
+    fn tick_highres(&mut self) -> DeferredWinOps {
+        let mut ops = DeferredWinOps::default();
+        if let Some(start) = self.anim_start {
+            let t = (start.elapsed().as_secs_f32() / ANIM_DURATION_SECS).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(4);
+            let alpha = (255.0 * ease).round().clamp(1.0, 255.0) as u8;
+            let slide = ((1.0 - ease) * 16.0).round() as i32;
+            self.renderer.present_pos_alpha(
+                self.flyout_hwnd,
+                self.active_rect.left,
+                self.active_rect.top + slide,
+                alpha,
+            );
+            if self.focus_retry_pending && self.last_open_tick.elapsed() >= Duration::from_millis(55) {
+                self.focus_retry_pending = false;
+                if unsafe { GetForegroundWindow() } != self.flyout_hwnd {
+                    ops.focus_hwnd = Some(self.flyout_hwnd);
+                }
+            }
+            if t >= 1.0 {
+                self.anim_start = None;
+                self.last_live_bg = Instant::now();
+                if self.focus_retry_pending {
+                    self.focus_retry_pending = false;
+                    if unsafe { GetForegroundWindow() } != self.flyout_hwnd {
+                        ops.focus_hwnd = Some(self.flyout_hwnd);
+                    }
+                }
+            }
+            return ops;
+        }
+
+        if let Some(start) = self.preview_anim_start {
+            let rect = self.preview.window_rect;
+            let t = (start.elapsed().as_secs_f32() / PREVIEW_ANIM_SECS).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(4);
+            let alpha = (255.0 * ease).round().clamp(1.0, 255.0) as u8;
+            let slide = ((1.0 - ease) * 10.0).round() as i32;
+            self.renderer.present_pos_alpha(self.preview_hwnd, rect.left, rect.top + slide, alpha);
+            if t >= 1.0 {
+                self.preview_anim_start = None;
+                self.last_live_bg = Instant::now();
+            }
+            return ops;
+        }
+
+        // During Start Menu scroll / scrollbar drag / middle-mouse scroll, skip backdrop capture for locked 240Hz smoothness.
+        if let ActiveFlyout::StartMenu(s) = &mut self.active
+            && s.is_scrolling()
+        {
+            if s.tick_scroll() {
+                self.redraw_active(255, 0);
+            }
+            return ops;
+        }
+
+        if self.last_live_bg.elapsed() < LIVE_BG_INTERVAL {
+            return ops;
+        }
+        self.last_live_bg = Instant::now();
+
+        if !matches!(self.active, ActiveFlyout::None) {
+            self.request_backdrop(SLOT_FLYOUT, false);
+        } else if self.shared.preview_visible.load(Ordering::Acquire) && !self.preview.items.is_empty() {
+            self.request_backdrop(SLOT_PREVIEW, false);
+        }
+        ops
+    }
+
+    fn layout_active(&mut self, ax: i32, ay: i32) {
+        let (w, h) = match &self.active {
+            ActiveFlyout::Volume(s) => s.desired_size(),
+            ActiveFlyout::Clock(s) => s.desired_size(),
+            ActiveFlyout::Network(s) => s.desired_size(),
+            ActiveFlyout::TrayOverflow(s) => s.desired_size(),
+            ActiveFlyout::StartMenu(s) => s.desired_size(),
+            ActiveFlyout::Language(s) => s.desired_size(),
+            ActiveFlyout::None => return,
+        };
+        let work = monitor_work_area(ax, ay);
+        let is_start = matches!(self.active, ActiveFlyout::StartMenu(_));
+        let x = if is_start && ax < work.left + 120 {
+            work.left + 12
+        } else {
+            (ax - w / 2).clamp(work.left + 10, (work.right - w - 10).max(work.left + 10))
+        };
+        let y = (work.bottom - h - 10).max(work.top + 10);
+        self.active_rect = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        self.shared.active_l.store(self.active_rect.left, Ordering::Release);
+        self.shared.active_t.store(self.active_rect.top, Ordering::Release);
+        self.shared.active_r.store(self.active_rect.right, Ordering::Release);
+        self.shared.active_b.store(self.active_rect.bottom, Ordering::Release);
+    }
+
+    fn prepare_instant_active_bg(&mut self, is_start: bool) {
+        let cfg = self.cfg();
+        let sig = liquid_glass::flyout_cfg_sig(&cfg, cfg.flyout_rounding);
+        let w = (self.active_rect.right - self.active_rect.left).max(1) as usize;
+        let h = (self.active_rect.bottom - self.active_rect.top).max(1) as usize;
+        let expected_len = w * h * 4;
+        if self.active_bg_rect == self.active_rect
+            && self.active_bg_cfg_sig == sig
+            && self.active_bg.len() == expected_len
+        {
+            return;
+        }
+        if is_start
+            && let Some((rc, s, buf, luma)) = self.cached_start_bg.take()
+        {
+            if rc == self.active_rect && s == sig && buf.len() == expected_len {
+                let old = std::mem::replace(&mut self.active_bg, buf);
+                self.shared.backdrop.return_buffer(SLOT_FLYOUT, old);
+                self.active_bg_rect = rc;
+                self.active_bg_cfg_sig = s;
+                self.active_bg_luma = luma;
+                return;
+            }
+            self.shared.backdrop.return_buffer(SLOT_FLYOUT, buf);
+        }
+        self.active_bg_luma = liquid_glass::render_instant_flyout_fallback(
+            self.active_rect,
+            &cfg,
+            cfg.flyout_rounding,
+            &mut self.active_bg,
+        );
+        self.active_bg_rect = self.active_rect;
+        self.active_bg_cfg_sig = sig;
+    }
+
+    fn request_backdrop(&self, slot: usize, force: bool) {
+        let cfg = self.cfg();
+        let (generation, rect, exclude_hwnd) = if slot == SLOT_FLYOUT {
+            (self.active_bg_gen, self.active_rect, self.flyout_hwnd.0 as isize)
+        } else {
+            (self.preview_bg_gen, self.preview.window_rect, self.preview_hwnd.0 as isize)
+        };
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        self.shared.backdrop.submit(
+            slot,
+            BackdropRequest {
+                generation,
+                rect,
+                exclude_hwnd,
+                radius: cfg.flyout_rounding,
+                cfg,
+                force,
+            },
+        );
+    }
+
+    fn apply_ready_backdrop(&mut self, slot: usize) {
+        let Some(res) = self.shared.backdrop.take_ready(slot) else {
+            return;
+        };
+        if slot == SLOT_FLYOUT {
+            if res.generation != self.active_bg_gen
+                || res.rect != self.active_rect
+                || matches!(self.active, ActiveFlyout::None)
+            {
+                self.shared.backdrop.return_buffer(SLOT_FLYOUT, res.bg_buf);
+                return;
+            }
+            let old = std::mem::replace(&mut self.active_bg, res.bg_buf);
+            self.shared.backdrop.return_buffer(SLOT_FLYOUT, old);
+            self.active_bg_rect = res.rect;
+            self.active_bg_cfg_sig = res.cfg_sig;
+            self.active_bg_luma = res.luma;
+            if let Some(start) = self.anim_start {
+                let t = (start.elapsed().as_secs_f32() / ANIM_DURATION_SECS).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(4);
+                let alpha = (255.0 * ease).round().clamp(1.0, 255.0) as u8;
+                let slide = ((1.0 - ease) * 16.0).round() as i32;
+                self.redraw_active(alpha, slide);
+            } else {
+                self.redraw_active(255, 0);
+            }
+        } else if slot == SLOT_PREVIEW {
+            if res.generation != self.preview_bg_gen
+                || res.rect != self.preview.window_rect
+                || !self.shared.preview_visible.load(Ordering::Acquire)
+                || self.preview.items.is_empty()
+            {
+                self.shared.backdrop.return_buffer(SLOT_PREVIEW, res.bg_buf);
+                return;
+            }
+            let old = std::mem::replace(&mut self.preview_bg, res.bg_buf);
+            self.shared.backdrop.return_buffer(SLOT_PREVIEW, old);
+            self.preview_bg_rect = res.rect;
+            self.preview_bg_cfg_sig = res.cfg_sig;
+            self.preview_bg_luma = res.luma;
+            if let Some(start) = self.preview_anim_start {
+                let t = (start.elapsed().as_secs_f32() / PREVIEW_ANIM_SECS).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(4);
+                let alpha = (255.0 * ease).round().clamp(1.0, 255.0) as u8;
+                let slide = ((1.0 - ease) * 10.0).round() as i32;
+                self.redraw_preview(alpha, slide);
+            } else {
+                self.redraw_preview(255, 0);
+            }
+        }
+    }
+
+    fn redraw_active(&mut self, alpha: u8, slide_y: i32) {
+        let w = self.active_rect.right - self.active_rect.left;
+        let h = self.active_rect.bottom - self.active_rect.top;
+        if w <= 0 || h <= 0 || matches!(self.active, ActiveFlyout::None) {
+            return;
+        }
+        let cfg = self.cfg();
+        self.renderer.set_backdrop_luma(self.active_bg_luma);
+        if !self.renderer.begin_frame(w, h, &self.active_bg) {
+            return;
+        }
+        match &self.active {
+            ActiveFlyout::Volume(s) => s.render(&mut self.renderer, &cfg, w, h),
+            ActiveFlyout::Clock(s) => s.render(&mut self.renderer, &cfg, w, h),
+            ActiveFlyout::Network(s) => s.render(&mut self.renderer, &cfg, w, h),
+            ActiveFlyout::TrayOverflow(s) => s.render(&mut self.renderer, &cfg, w, h),
+            ActiveFlyout::StartMenu(s) => s.render(&mut self.renderer, &cfg, w, h),
+            ActiveFlyout::Language(s) => s.render(&mut self.renderer, &cfg, w, h),
+            ActiveFlyout::None => {}
+        }
+        self.renderer
+            .end_and_present(self.flyout_hwnd, self.active_rect.left, self.active_rect.top + slide_y, alpha);
+    }
+
+    fn close_flyout(&mut self) -> DeferredWinOps {
+        let mut ops = DeferredWinOps::default();
+        let Some(prev_kind) = self.active.kind() else {
+            return ops;
+        };
+        if prev_kind == FlyoutKind::StartMenu
+            && self.active_bg_rect == self.active_rect
+            && !self.active_bg.is_empty()
+        {
+            let buf = std::mem::take(&mut self.active_bg);
+            if let Some((_, _, old, _)) = self.cached_start_bg.replace((
+                self.active_bg_rect,
+                self.active_bg_cfg_sig,
+                buf,
+                self.active_bg_luma,
+            )) {
+                self.shared.backdrop.return_buffer(SLOT_FLYOUT, old);
+            }
+            self.active_bg_rect = RECT::default();
+        }
+        self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
+        self.last_closed = Some((prev_kind, Instant::now()));
+        self.active = ActiveFlyout::None;
+        self.anim_start = None;
+        self.focus_retry_pending = false;
+        self.caret_timer_active = false;
+        self.shared.flyout_visible.store(false, Ordering::Release);
+        self.shared.flyout_captured.store(false, Ordering::Release);
+        ops.stop_live_timer = Some(self.flyout_hwnd);
+        ops.stop_caret_timer = Some(self.flyout_hwnd);
+        ops.release_capture = true;
+        ops.hide_flyout = Some(self.flyout_hwnd);
+        ops
+    }
+
+    fn show_preview(&mut self, label: String, anchor_rect: RECT) -> DeferredWinOps {
+        let mut ops = DeferredWinOps::default();
+        let work = monitor_work_area(anchor_rect.left, anchor_rect.top);
+        let Some(rect) = self.preview.load_for_group(self.preview_hwnd, label, anchor_rect, work) else {
+            return self.close_preview();
+        };
+        let cfg = self.cfg();
+        let sig = liquid_glass::flyout_cfg_sig(&cfg, cfg.flyout_rounding);
+        let expected_len = ((rect.right - rect.left).max(1) as usize)
+            * ((rect.bottom - rect.top).max(1) as usize)
+            * 4;
+        if self.preview_bg_rect != rect
+            || self.preview_bg_cfg_sig != sig
+            || self.preview_bg.len() != expected_len
+        {
+            self.preview_bg_luma = liquid_glass::render_instant_flyout_fallback(
+                rect,
+                &cfg,
+                cfg.flyout_rounding,
+                &mut self.preview_bg,
+            );
+            self.preview_bg_rect = rect;
+            self.preview_bg_cfg_sig = sig;
+        }
+        self.preview_bg_gen = self.preview_bg_gen.wrapping_add(1);
+        self.request_backdrop(SLOT_PREVIEW, true);
+        self.shared.preview_l.store(rect.left, Ordering::Release);
+        self.shared.preview_t.store(rect.top, Ordering::Release);
+        self.shared.preview_r.store(rect.right, Ordering::Release);
+        self.shared.preview_b.store(rect.bottom, Ordering::Release);
+        self.shared.preview_visible.store(true, Ordering::Release);
+        self.preview_leave_since = None;
+        self.last_preview_switch = Instant::now();
+        self.preview_anim_start = Some(Instant::now());
+        self.redraw_preview(1, 10);
+        ops.hide_explorer_tooltips_pid = self.shared.explorer_pid.load(Ordering::Acquire);
+        ops.show_preview = Some((self.preview_hwnd, rect));
+        ops
+    }
+
+    fn redraw_preview(&mut self, alpha: u8, slide_y: i32) {
+        let rect = self.preview.window_rect;
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 0 || h <= 0 || self.preview.items.is_empty() {
+            return;
+        }
+        let cfg = self.cfg();
+        self.renderer.set_backdrop_luma(self.preview_bg_luma);
+        if !self.renderer.begin_frame(w, h, &self.preview_bg) {
+            return;
+        }
+        self.preview.render(&mut self.renderer, &cfg);
+        self.renderer.end_and_present(self.preview_hwnd, rect.left, rect.top + slide_y, alpha);
+    }
+
+    fn close_preview(&mut self) -> DeferredWinOps {
+        let mut ops = DeferredWinOps::default();
+        self.preview_bg_gen = self.preview_bg_gen.wrapping_add(1);
+        self.preview_pinned_until = None;
+        self.preview_anim_start = None;
+        self.preview_leave_since = None;
+        if !self.shared.preview_visible.swap(false, Ordering::AcqRel) {
+            return ops;
+        }
+        self.last_preview_closed = Instant::now();
+        self.preview.unregister_all();
+        self.preview.items.clear();
+        ops.hide_preview = Some(self.preview_hwnd);
+        ops
+    }
+
+    fn hit_cached_taskbar_button(&self, pt: POINT) -> Option<(String, RECT)> {
+        if !previews::is_point_on_taskbar_surface(pt.x, pt.y) {
+            return None;
+        }
+        let guard = self.shared.rects.try_read().ok()?;
+        let btn = previews::find_taskbar_button_at(&guard.taskbar_buttons, pt.x, pt.y)?;
+        Some((btn.label.clone(), btn.rect))
+    }
+
+    fn poll_hover_preview(&mut self) -> DeferredWinOps {
+        if !are_previews_enabled(&self.shared) || !matches!(self.active, ActiveFlyout::None) {
+            self.hover_candidate = None;
+            self.was_on_taskbar_icons = false;
+            return self.close_preview();
+        }
+        // Never fight Windows Alt+Tab / Win+Tab task view overlays.
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_invalid() {
+            let fg_cls = win32_api::get_class_name(fg);
+            if matches!(
+                fg_cls.as_str(),
+                "MultitaskingViewFrame" | "XamlExplorerHostIslandWindow" | "TaskSwitcherWnd" | "ForegroundStaging"
+            ) {
+                self.hover_candidate = None;
+                return self.close_preview();
+            }
+        }
+        // Cooldown right after a click on the taskbar so previews never interfere with window activation.
+        let last_click = self.shared.last_taskbar_click_ms.load(Ordering::Acquire);
+        if last_click != 0 && mono_ms().saturating_sub(last_click) < TASKBAR_CLICK_PREVIEW_COOLDOWN_MS {
+            self.hover_candidate = None;
+            return self.close_preview();
+        }
+        if let Some(until) = self.preview_pinned_until {
+            if Instant::now() < until {
+                return DeferredWinOps::default();
+            }
+            self.preview_pinned_until = None;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return DeferredWinOps::default();
+        }
+        let moved = (pt.x - self.last_hover_pt.x).abs() > 2 || (pt.y - self.last_hover_pt.y).abs() > 2;
+        if moved {
+            self.last_hover_pt = pt;
+        }
+
+        // Keep preview open while cursor is inside preview card, its anchor button, or the vertical bridge between them.
+        if self.shared.preview_visible.load(Ordering::Acquire) {
+            // Direct seamless switch when sliding cursor onto a sibling taskbar icon (zero close/reopen flicker).
+            if moved
+                && self.last_preview_switch.elapsed() >= PREVIEW_SWITCH_DEBOUNCE
+                && let Some((lbl, r)) = self.hit_cached_taskbar_button(pt)
+                && lbl != self.preview.group_label
+            {
+                self.preview_leave_since = None;
+                return self.show_preview(lbl, r);
+            }
+            let pr = self.preview.window_rect;
+            let ar = self.preview.anchor_rect;
+            if is_point_in_preview_zone(pt, pr, ar) {
+                self.preview_leave_since = None;
+                return DeferredWinOps::default();
+            }
+            // Hysteresis prevents open-close flickering when cursor brushes the edge for a single frame.
+            match self.preview_leave_since {
+                None => {
+                    self.preview_leave_since = Some(Instant::now());
+                    return DeferredWinOps::default();
+                }
+                Some(since) if since.elapsed() < PREVIEW_LEAVE_DEBOUNCE => {
+                    return DeferredWinOps::default();
+                }
+                Some(_) => {
+                    self.hover_candidate = None;
+                    return self.close_preview();
+                }
+            }
+        }
+
+        // Brief cooldown after closing prevents immediate re-open oscillation on the exact same pixel.
+        if self.last_preview_closed.elapsed() < PREVIEW_CLOSE_COOLDOWN {
+            return DeferredWinOps::default();
+        }
+
+        // Non-blocking check that cursor is inside the taskbar icon strip (taskbar minus Start/Tray/Clock).
+        let over_taskbar_icons = self
+            .shared
+            .rects
+            .try_read()
+            .map(|r| {
+                let on_bar = r.taskbar_rects.iter().any(|rc| pt_in_rect(pt, *rc));
+                if !on_bar {
+                    return false;
+                }
+                let on_reserved = r.start_rects.iter().any(|rc| pt_in_rect(pt, *rc))
+                    || r.notify_rects.iter().any(|rc| pt_in_rect(pt, *rc))
+                    || r.clock_rects.iter().any(|rc| pt_in_rect(pt, *rc))
+                    || r.chevron_rects.iter().any(|rc| pt_in_rect(pt, *rc))
+                    || r.language_rects.iter().any(|rc| pt_in_rect(pt, *rc))
+                    || r.volume_rects.iter().any(|rc| pt_in_rect(pt, *rc))
+                    || r.network_rects.iter().any(|rc| pt_in_rect(pt, *rc));
+                !on_reserved
+            })
+            .unwrap_or(false);
+        if !over_taskbar_icons {
+            self.hover_candidate = None;
+            self.was_on_taskbar_icons = false;
+            return DeferredWinOps::default();
+        }
+
+        // On entering the taskbar icon strip, ensure native thumbnail cloak is synced (non-blocking)
+        // and kick an async button-rect refresh so newly opened/shifted buttons are up to date in ~2ms.
+        if !self.was_on_taskbar_icons {
+            self.was_on_taskbar_icons = true;
+            previews::set_native_thumbnail_cloaked(true);
+            if self.last_buttons_refresh_req.elapsed() >= Duration::from_millis(400) {
+                self.last_buttons_refresh_req = Instant::now();
+                self.shared.request_rects_refresh();
+            }
+        }
+
+        let delay = Duration::from_millis(u64::from(self.cfg().flyout_preview_delay_ms));
+        let cur_gen = self.shared.buttons_gen.load(Ordering::Acquire);
+        let need_hit = moved || cur_gen != self.last_buttons_gen;
+
+        if !need_hit {
+            if let Some((lbl, rect, since)) = self.hover_candidate.clone()
+                && since.elapsed() >= delay
+            {
+                self.hover_candidate = None;
+                return self.show_preview(lbl, rect);
+            }
+            return DeferredWinOps::default();
+        }
+        self.last_buttons_gen = cur_gen;
+
+        let Some((lbl, rect)) = self.hit_cached_taskbar_button(pt) else {
+            self.hover_candidate = None;
+            if moved && self.last_buttons_refresh_req.elapsed() >= Duration::from_millis(500) {
+                self.last_buttons_refresh_req = Instant::now();
+                self.shared.request_rects_refresh();
+            }
+            return DeferredWinOps::default();
+        };
+
+        match &self.hover_candidate {
+            Some((prev_lbl, _, since)) if prev_lbl == &lbl => {
+                if since.elapsed() >= delay {
+                    let l = lbl.clone();
+                    self.hover_candidate = None;
+                    return self.show_preview(l, rect);
+                }
+            }
+            _ => {
+                self.hover_candidate = Some((lbl, rect, Instant::now()));
+            }
+        }
+        DeferredWinOps::default()
+    }
+}
+
+fn is_point_in_preview_zone(pt: POINT, pr: RECT, ar: RECT) -> bool {
+    let in_card = pt.x >= pr.left - 10 && pt.x <= pr.right + 10 && pt.y >= pr.top - 10 && pt.y <= pr.bottom + 10;
+    let in_anchor = pt.x >= ar.left - 8 && pt.x <= ar.right + 8 && pt.y >= ar.top - 6 && pt.y <= ar.bottom + 6;
+    let bridge_l = pr.left.min(ar.left) - 8;
+    let bridge_r = pr.right.max(ar.right) + 8;
+    let bridge_t = pr.bottom.min(ar.top);
+    let bridge_b = ar.top.max(pr.bottom);
+    let in_bridge = pt.x >= bridge_l && pt.x <= bridge_r && pt.y >= bridge_t && pt.y <= bridge_b + 4;
+    in_card || in_anchor || in_bridge
+}
+
+unsafe extern "system" fn flyout_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CMD_OPEN => {
+            if let Some(kind) = FlyoutKind::from_usize(wparam.0) {
+                let ops = with_ui(|st| st.open_flyout(kind)).unwrap_or_default();
+                ops.execute();
+            }
+            LRESULT(0)
+        }
+        WM_CMD_OPEN_START_AT_CURSOR => {
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let work = monitor_work_area(pt.x, pt.y);
+            let ops = with_ui(|st| {
+                st.shared.anchor_x.store(work.left + 32, Ordering::Release);
+                st.shared.anchor_y.store(work.bottom, Ordering::Release);
+                st.open_flyout(FlyoutKind::StartMenu)
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_CMD_CLOSE => {
+            let ops = with_ui(|st| {
+                let mut o = st.close_flyout();
+                let o2 = st.close_preview();
+                if o2.hide_preview.is_some() {
+                    o.hide_preview = o2.hide_preview;
+                }
+                o
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_CMD_REFRESH_RECTS => {
+            if let Some(shared) = SHARED.get() {
+                shared.request_rects_refresh();
+            }
+            LRESULT(0)
+        }
+        WM_CMD_BACKDROP_READY => {
+            let _ = with_ui(|st| st.apply_ready_backdrop(wparam.0));
+            LRESULT(0)
+        }
+        WM_CMD_ICONS_READY => {
+            let _ = with_ui(|st| {
+                if st.renderer.drain_ready_icons() {
+                    if !matches!(st.active, ActiveFlyout::None) {
+                        if let Some(start) = st.anim_start {
+                            let t = (start.elapsed().as_secs_f32() / ANIM_DURATION_SECS).clamp(0.0, 1.0);
+                            let ease = 1.0 - (1.0 - t).powi(4);
+                            let alpha = (255.0 * ease).round().clamp(1.0, 255.0) as u8;
+                            let slide = ((1.0 - ease) * 16.0).round() as i32;
+                            st.redraw_active(alpha, slide);
+                        } else {
+                            st.redraw_active(255, 0);
+                        }
+                    } else if st.shared.preview_visible.load(Ordering::Acquire) {
+                        if let Some(start) = st.preview_anim_start {
+                            let t = (start.elapsed().as_secs_f32() / PREVIEW_ANIM_SECS).clamp(0.0, 1.0);
+                            let ease = 1.0 - (1.0 - t).powi(4);
+                            let alpha = (255.0 * ease).round().clamp(1.0, 255.0) as u8;
+                            let slide = ((1.0 - ease) * 10.0).round() as i32;
+                            st.redraw_preview(alpha, slide);
+                        } else {
+                            st.redraw_preview(255, 0);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CMD_OPEN_PREVIEW => {
+            let ops = with_ui(|st| {
+                let mut o = st.close_flyout();
+                let cached_btn = st.shared.rects.try_read().ok().and_then(|r| {
+                    r.taskbar_buttons
+                        .iter()
+                        .find(|b| b.has_popup && !previews::find_windows_for_taskbar_button(&b.label).is_empty())
+                        .cloned()
+                });
+                if let Some(btn) = cached_btn {
+                    st.preview_pinned_until = Some(Instant::now() + Duration::from_secs(6));
+                    o.show_preview = st.show_preview(btn.label, btn.rect).show_preview;
+                } else if let Some(lbl) = previews::first_live_window_label() {
+                    let anchor = st
+                        .shared
+                        .rects
+                        .try_read()
+                        .ok()
+                        .and_then(|r| r.tasklist_rects.first().copied())
+                        .unwrap_or(RECT {
+                            left: 600,
+                            top: 1040,
+                            right: 648,
+                            bottom: 1080,
+                        });
+                    let sample_rect = RECT {
+                        left: (anchor.left + anchor.right) / 2 - 24,
+                        top: anchor.top,
+                        right: (anchor.left + anchor.right) / 2 + 24,
+                        bottom: anchor.bottom,
+                    };
+                    st.preview_pinned_until = Some(Instant::now() + Duration::from_secs(6));
+                    o.show_preview = st.show_preview(lbl, sample_rect).show_preview;
+                }
+                o
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_CMD_CONFIG => {
+            let ops = with_ui(|st| {
+                let cfg = st.cfg();
+                let mut ops = DeferredWinOps::default();
+                let previews_on = !cfg.paused && cfg.flyout_previews;
+                previews::set_native_thumbnail_cloaked(previews_on);
+                if !previews_on {
+                    ops = st.close_preview();
+                }
+                if !matches!(st.active, ActiveFlyout::None) {
+                    let ax = st.shared.anchor_x.load(Ordering::Acquire);
+                    let ay = st.shared.anchor_y.load(Ordering::Acquire);
+                    let is_start = matches!(st.active, ActiveFlyout::StartMenu(_));
+                    st.layout_active(ax, ay);
+                    st.prepare_instant_active_bg(is_start);
+                    st.active_bg_gen = st.active_bg_gen.wrapping_add(1);
+                    st.request_backdrop(SLOT_FLYOUT, true);
+                    st.redraw_active(255, 0);
+                }
+                ops
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_CMD_SHUTDOWN => {
+            let ops = with_ui(|st| {
+                let mut o = st.close_flyout();
+                let o2 = st.close_preview();
+                if o2.hide_preview.is_some() {
+                    o.hide_preview = o2.hide_preview;
+                }
+                o
+            })
+            .unwrap_or_default();
+            ops.execute();
+            unsafe { PostQuitMessage(0); }
+            LRESULT(0)
+        }
+        WM_CMD_HOVER_CHECK => {
+            let ops = with_ui(|st| st.poll_hover_preview()).unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                let ops = with_ui(|st| {
+                    // Keep TrayOverflow open when an app's right-click context menu takes foreground;
+                    // outside clicks are dismissed cleanly by `ll_mouse_proc`.
+                    if matches!(st.active, ActiveFlyout::TrayOverflow(_)) {
+                        return DeferredWinOps::default();
+                    }
+                    if st.last_open_tick.elapsed() > Duration::from_millis(260) {
+                        st.close_flyout()
+                    } else {
+                        DeferredWinOps::default()
+                    }
+                })
+                .unwrap_or_default();
+                ops.execute();
+            } else {
+                let needs_focus = with_ui(|st| {
+                    matches!(st.active, ActiveFlyout::StartMenu(_) | ActiveFlyout::Language(_))
+                })
+                .unwrap_or(false);
+                if needs_focus {
+                    unsafe {
+                        let _ = SetFocus(Some(hwnd));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let id = wparam.0;
+            if id == TIMER_HEARTBEAT {
+                if let Some(shared) = SHARED.get() {
+                    shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
+                }
+                previews::pulse_thumbnail_heartbeat();
+                return LRESULT(0);
+            }
+            let ops = with_ui(|st| match id {
+                TIMER_LIVE_TICK => {
+                    match &mut st.active {
+                        ActiveFlyout::Clock(_) => st.redraw_active(255, 0),
+                        ActiveFlyout::Network(net) => {
+                            let prev_h = net.desired_size().1;
+                            net.tick_refresh();
+                            if net.desired_size().1 != prev_h {
+                                let ax = st.shared.anchor_x.load(Ordering::Acquire);
+                                let ay = st.shared.anchor_y.load(Ordering::Acquire);
+                                st.layout_active(ax, ay);
+                                st.prepare_instant_active_bg(false);
+                                st.active_bg_gen = st.active_bg_gen.wrapping_add(1);
+                                st.request_backdrop(SLOT_FLYOUT, true);
+                            }
+                            st.redraw_active(255, 0);
+                        }
+                        ActiveFlyout::Volume(vol) if vol.drag_target.is_none() => {
+                            vol.refresh();
+                            st.redraw_active(255, 0);
+                        }
+                        _ => {}
+                    }
+                    DeferredWinOps::default()
+                }
+                TIMER_CARET_BLINK => {
+                    if let ActiveFlyout::StartMenu(s) = &st.active
+                        && s.wants_caret_timer()
+                        && st.anim_start.is_none()
+                    {
+                        st.redraw_active(255, 0);
+                    }
+                    DeferredWinOps::default()
+                }
+                TIMER_HOVER_POLL => st.poll_hover_preview(),
+                _ => DeferredWinOps::default(),
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = unpack_xy(lparam);
+            let _ = with_ui(|st| {
+                let w = st.active_rect.right - st.active_rect.left;
+                let changed = match &mut st.active {
+                    ActiveFlyout::Volume(s) => s.on_mouse_move(x, y, w),
+                    ActiveFlyout::Clock(s) => { s.on_mouse_move(x, y); true }
+                    ActiveFlyout::Network(s) => { s.on_mouse_move(x, y); true }
+                    ActiveFlyout::TrayOverflow(s) => s.on_mouse_move(x, y),
+                    ActiveFlyout::StartMenu(s) => s.on_mouse_move(x, y, w, Some(&st.renderer)),
+                    ActiveFlyout::Language(s) => { s.on_mouse_move(x, y); true }
+                    ActiveFlyout::None => false,
+                };
+                if changed && st.anim_start.is_none() {
+                    st.redraw_active(255, 0);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = unpack_xy(lparam);
+            let right = msg == WM_RBUTTONDOWN;
+            let dbl = msg == WM_LBUTTONDBLCLK;
+            let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+            let ops = with_ui(|st| {
+                let mut ops = DeferredWinOps::default();
+                if matches!(st.active, ActiveFlyout::StartMenu(_) | ActiveFlyout::Language(_)) {
+                    ops.focus_hwnd = Some(hwnd);
+                }
+                let w = st.active_rect.right - st.active_rect.left;
+                let h = st.active_rect.bottom - st.active_rect.top;
+                let sx = st.active_rect.left + x;
+                let sy = st.active_rect.top + y;
+                match &mut st.active {
+                    ActiveFlyout::Volume(s) if !right => match s.on_mouse_down(x, y, w, h) {
+                        VolumeAction::Redraw => {
+                            if s.drag_target.is_some() {
+                                st.shared.flyout_captured.store(true, Ordering::Release);
+                                ops.set_capture = Some(hwnd);
+                            }
+                            st.redraw_active(255, 0);
+                        }
+                        VolumeAction::ResizeRedraw => {
+                            let ax = st.shared.anchor_x.load(Ordering::Acquire);
+                            let ay = st.shared.anchor_y.load(Ordering::Acquire);
+                            st.layout_active(ax, ay);
+                            st.prepare_instant_active_bg(false);
+                            st.active_bg_gen = st.active_bg_gen.wrapping_add(1);
+                            st.request_backdrop(SLOT_FLYOUT, true);
+                            st.redraw_active(255, 0);
+                        }
+                        VolumeAction::Close => return st.close_flyout(),
+                        VolumeAction::None => {}
+                    },
+                    ActiveFlyout::Clock(s) if !right => {
+                        if s.on_mouse_down(x, y, w) {
+                            st.redraw_active(255, 0);
+                        }
+                    }
+                    ActiveFlyout::Network(s) if !right => {
+                        if s.on_mouse_down(x, y, w, h) {
+                            return st.close_flyout();
+                        }
+                    }
+                    ActiveFlyout::TrayOverflow(s) => {
+                        if s.on_click(x, y, sx, sy, right, dbl) && !right {
+                            return st.close_flyout();
+                        }
+                    }
+                    ActiveFlyout::StartMenu(s) => {
+                        let act = s.on_mouse_down(x, y, w, h, right, dbl, shift, Some(&st.renderer));
+                        st.sync_caret_timer(&mut ops);
+                        match act {
+                            StartAction::Redraw => st.redraw_active(255, 0),
+                            StartAction::CaptureRedraw => {
+                                st.shared.flyout_captured.store(true, Ordering::Release);
+                                ops.set_capture = Some(hwnd);
+                                st.redraw_active(255, 0);
+                            }
+                            StartAction::ReleaseRedraw => {
+                                st.shared.flyout_captured.store(false, Ordering::Release);
+                                ops.release_capture = true;
+                                st.redraw_active(255, 0);
+                            }
+                            StartAction::Close => return st.close_flyout(),
+                            StartAction::None => {}
+                        }
+                    }
+                    ActiveFlyout::Language(s) if !right => {
+                        if s.on_mouse_down(x, y, w, h) {
+                            return st.close_flyout();
+                        }
+                    }
+                    _ => {}
+                }
+                ops
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let ops = with_ui(|st| {
+                let mut ops = DeferredWinOps::default();
+                match &mut st.active {
+                    ActiveFlyout::Volume(s) => {
+                        s.on_mouse_up();
+                        st.shared.flyout_captured.store(false, Ordering::Release);
+                        ops.release_capture = true;
+                        st.redraw_active(255, 0);
+                    }
+                    ActiveFlyout::StartMenu(s) => {
+                        if matches!(s.on_mouse_up(), StartAction::ReleaseRedraw) {
+                            st.shared.flyout_captured.store(false, Ordering::Release);
+                            ops.release_capture = true;
+                            st.redraw_active(255, 0);
+                        }
+                    }
+                    _ => {}
+                }
+                ops
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            let (x, y) = unpack_xy(lparam);
+            let mut started_mid = false;
+            let ops = with_ui(|st| {
+                let mut ops = DeferredWinOps::default();
+                let w = st.active_rect.right - st.active_rect.left;
+                if let ActiveFlyout::StartMenu(s) = &mut st.active
+                    && matches!(s.on_middle_down(x, y, w), StartAction::CaptureRedraw)
+                {
+                    st.shared.flyout_captured.store(true, Ordering::Release);
+                    ops.set_capture = Some(hwnd);
+                    started_mid = true;
+                    st.redraw_active(255, 0);
+                }
+                ops
+            })
+            .unwrap_or_default();
+            ops.execute();
+            if started_mid {
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, IDC_SIZENS) {
+                        let _ = SetCursor(Some(cur));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let mut stopped_mid = false;
+            let ops = with_ui(|st| {
+                let mut ops = DeferredWinOps::default();
+                if let ActiveFlyout::StartMenu(s) = &mut st.active
+                    && matches!(s.on_middle_up(), StartAction::ReleaseRedraw)
+                {
+                    st.shared.flyout_captured.store(false, Ordering::Release);
+                    ops.release_capture = true;
+                    stopped_mid = true;
+                    st.redraw_active(255, 0);
+                }
+                ops
+            })
+            .unwrap_or_default();
+            ops.execute();
+            if stopped_mid {
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                        let _ = SetCursor(Some(cur));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            let (sx, sy) = unpack_xy(lparam);
+            let _ = with_ui(|st| {
+                let w = st.active_rect.right - st.active_rect.left;
+                let lx = sx - st.active_rect.left;
+                let ly = sy - st.active_rect.top;
+                match &mut st.active {
+                    ActiveFlyout::Volume(s) => {
+                        s.on_wheel(delta);
+                        st.redraw_active(255, 0);
+                    }
+                    ActiveFlyout::Clock(s) => {
+                        s.on_wheel(delta);
+                        st.redraw_active(255, 0);
+                    }
+                    ActiveFlyout::StartMenu(s) => {
+                        s.on_mouse_move(lx, ly, w, None);
+                        if s.on_wheel(delta) {
+                            st.redraw_active(255, 0);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
+            let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+            let ops = with_ui(|st| {
+                let w = st.active_rect.right - st.active_rect.left;
+                if vk == VK_ESCAPE {
+                    if let ActiveFlyout::StartMenu(s) = &mut st.active {
+                        if s.close_context_menu() {
+                            st.redraw_active(255, 0);
+                            return DeferredWinOps::default();
+                        }
+                        if s.on_middle_up() == StartAction::ReleaseRedraw {
+                            st.shared.flyout_captured.store(false, Ordering::Release);
+                            st.redraw_active(255, 0);
+                            return DeferredWinOps {
+                                release_capture: true,
+                                ..Default::default()
+                            };
+                        }
+                        if !s.query().is_empty() {
+                            s.clear_query(&st.search_index);
+                            let mut ops = DeferredWinOps::default();
+                            st.sync_caret_timer(&mut ops);
+                            st.redraw_active(255, 0);
+                            return ops;
+                        }
+                    }
+                    return st.close_flyout();
+                }
+                if let ActiveFlyout::StartMenu(s) = &mut st.active {
+                    if vk == VK_UP && s.move_selection(-1) {
+                        st.redraw_active(255, 0);
+                    } else if vk == VK_DOWN && s.move_selection(1) {
+                        st.redraw_active(255, 0);
+                    } else if vk == VK_RETURN {
+                        if s.launch_selected(ctrl) {
+                            return st.close_flyout();
+                        }
+                    } else if s.on_key_down(vk.0, ctrl, shift, &st.search_index) {
+                        s.sync_search_scroll(&st.renderer, w);
+                        let mut ops = DeferredWinOps::default();
+                        st.sync_caret_timer(&mut ops);
+                        st.redraw_active(255, 0);
+                        return ops;
+                    }
+                } else if let ActiveFlyout::Language(s) = &mut st.active {
+                    if vk == VK_UP && s.move_selection(-1) {
+                        st.redraw_active(255, 0);
+                    } else if vk == VK_DOWN && s.move_selection(1) {
+                        st.redraw_active(255, 0);
+                    } else if vk == VK_RETURN && s.activate_selected() {
+                        return st.close_flyout();
+                    }
+                }
+                DeferredWinOps::default()
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                let ops = with_ui(|st| {
+                    let mut ops = DeferredWinOps::default();
+                    let w = st.active_rect.right - st.active_rect.left;
+                    if let ActiveFlyout::StartMenu(s) = &mut st.active
+                        && s.on_char(ch, &st.search_index)
+                    {
+                        s.sync_search_scroll(&st.renderer, w);
+                        st.sync_caret_timer(&mut ops);
+                        st.redraw_active(255, 0);
+                    }
+                    ops
+                })
+                .unwrap_or_default();
+                ops.execute();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let _ = with_ui(|st| {
+                st.shared.flyout_captured.store(false, Ordering::Release);
+                let mut changed = false;
+                match &mut st.active {
+                    ActiveFlyout::Volume(s) => {
+                        if s.drag_target.is_some() {
+                            s.on_mouse_up();
+                            changed = true;
+                        }
+                    }
+                    ActiveFlyout::StartMenu(s) => {
+                        if s.on_mouse_up() == StartAction::ReleaseRedraw {
+                            changed = true;
+                        }
+                        if s.on_middle_up() == StartAction::ReleaseRedraw {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if changed && st.anim_start.is_none() {
+                    st.redraw_active(255, 0);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let cursor_id = with_ui(|st| {
+                if let ActiveFlyout::StartMenu(s) = &st.active {
+                    if s.is_middle_scrolling() {
+                        return IDC_SIZENS;
+                    }
+                    let w = st.active_rect.right - st.active_rect.left;
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok()
+                        && s.is_over_search_bar_at(pt.x - st.active_rect.left, pt.y - st.active_rect.top, w)
+                    {
+                        return IDC_IBEAM;
+                    }
+                }
+                IDC_ARROW
+            })
+            .unwrap_or(IDC_ARROW);
+            unsafe {
+                if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                    let _ = SetCursor(Some(cur));
+                }
+            }
+            LRESULT(1)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn preview_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SETCURSOR => {
+            unsafe {
+                if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                    let _ = SetCursor(Some(cur));
+                }
+            }
+            LRESULT(1)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = unpack_xy(lparam);
+            let _ = with_ui(|st| {
+                if st.preview.on_mouse_move(x, y) && st.preview_anim_start.is_none() {
+                    st.redraw_preview(255, 0);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+            let (x, y) = unpack_xy(lparam);
+            let middle = msg == WM_MBUTTONDOWN;
+            let ops = with_ui(|st| match st.preview.on_click(x, y, middle) {
+                PreviewClickResult::Activated => {
+                    st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+                    st.close_preview()
+                }
+                PreviewClickResult::ClosedWindow => {
+                    st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+                    st.close_preview()
+                }
+                PreviewClickResult::None => DeferredWinOps::default(),
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+// ============================================================================
+// Ultra-lightweight Lock-Free Low-Level Input Hook Thread (<0.05ms per callback)
+// ============================================================================
+
+fn install_ll_hooks() {
+    let (mouse_hook, kbd_hook) = unsafe {
+        let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0).unwrap_or(HHOOK::default());
+        let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_kbd_proc), None, 0).unwrap_or(HHOOK::default());
+        (mh, kh)
+    };
+    MOUSE_HOOK_RAW.store(mouse_hook.0 as isize, Ordering::Release);
+    KBD_HOOK_RAW.store(kbd_hook.0 as isize, Ordering::Release);
+}
+
+fn run_input_hook_thread(shared: Arc<SharedFlyoutState>) {
+    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    shared.hook_thread_id.store(tid, Ordering::Release);
+
+    install_ll_hooks();
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.is_invalid() && msg.message == WM_CMD_REINSTALL_HOOKS {
+                if !shared.shutdown_requested.load(Ordering::Acquire)
+                    && !shared.manual_emergency_stop.load(Ordering::Acquire)
+                    && MOUSE_HOOK_RAW.load(Ordering::Acquire) == 0
+                    && KBD_HOOK_RAW.load(Ordering::Acquire) == 0
+                {
+                    install_ll_hooks();
+                    shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
+                    shared.watchdog_armed.store(true, Ordering::Release);
+                }
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        emergency_unhook_all();
+    }
+    shared.hook_thread_id.store(0, Ordering::Release);
+}
+
+unsafe extern "system" fn ll_kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && let Some(shared) = SHARED.get()
+    {
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        // Ignore our own injected keys (0xE8 Win-mask) so they never mutate WIN_KEY_DOWN / WIN_COMBO_USED.
+        if (kb.flags.0 & LLKHF_INJECTED_MASK) != 0 {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+        let vk = VIRTUAL_KEY(kb.vkCode as u16);
+        let msg_u32 = wparam.0 as u32;
+
+        // Emergency kill-switch hotkey: Ctrl+Alt+Shift+Backspace -> instant unhook + taskbar restore!
+        if vk == VK_BACK && matches!(msg_u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
+            let alt = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+            let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+            if ctrl && alt && shift {
+                shared.manual_emergency_stop.store(true, Ordering::Release);
+                emergency_recovery_now(shared, "hotkey Ctrl+Alt+Shift+Backspace");
+                return LRESULT(1);
+            }
+        }
+
+        if is_kind_enabled(shared, FlyoutKind::StartMenu) {
+            let is_win = vk == VK_LWIN || vk == VK_RWIN;
+            if is_win {
+                if matches!(msg_u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                    if !WIN_KEY_DOWN.swap(true, Ordering::AcqRel) {
+                        WIN_COMBO_USED.store(false, Ordering::Release);
+                    }
+                } else if matches!(msg_u32, WM_KEYUP | WM_SYSKEYUP) {
+                    let was_down = WIN_KEY_DOWN.swap(false, Ordering::AcqRel);
+                    let combo = WIN_COMBO_USED.swap(false, Ordering::AcqRel);
+                    let shift_held = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+                    if was_down && !combo && !shift_held {
+                        // Inject unassigned mask key (0xE8) while Win is still logically held so Explorer
+                        // cancels native Start, then let the real Win KEYUP pass through so Win never sticks.
+                        inject_win_mask_key();
+                        let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                        if !hwnd.is_invalid() {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(hwnd),
+                                    WM_CMD_OPEN_START_AT_CURSOR,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if WIN_KEY_DOWN.load(Ordering::Acquire) && matches!(msg_u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                WIN_COMBO_USED.store(true, Ordering::Release);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Ultra-fast lock-free path (<0.05ms, zero mutexes, zero RwLocks).
+    if code < 0 {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    let msg_u32 = wparam.0 as u32;
+    if msg_u32 == WM_LBUTTONUP {
+        if SUPPRESS_NEXT_LBUTTONUP.swap(false, Ordering::AcqRel) {
+            return LRESULT(1);
+        }
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    if msg_u32 == WM_MOUSEWHEEL {
+        if let Some(shared) = SHARED.get()
+            && shared.flyout_visible.load(Ordering::Acquire)
+        {
+            let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let pt = ms.pt;
+            let ar = RECT {
+                left: shared.active_l.load(Ordering::Acquire),
+                top: shared.active_t.load(Ordering::Acquire),
+                right: shared.active_r.load(Ordering::Acquire),
+                bottom: shared.active_b.load(Ordering::Acquire),
+            };
+            if pt_in_rect(pt, ar) {
+                let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                if !hwnd.is_invalid() {
+                    let lp = (((pt.y as u16) as usize) << 16) | ((pt.x as u16) as usize);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_MOUSEWHEEL,
+                            WPARAM(ms.mouseData as usize),
+                            LPARAM(lp as isize),
+                        );
+                    }
+                    return LRESULT(1);
+                }
+            }
+        }
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    let is_down = matches!(
+        msg_u32,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+    );
+    if !is_down {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
+    let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+    let pt = ms.pt;
+    let Some(shared) = SHARED.get() else {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    };
+
+    let flyout_open = shared.flyout_visible.load(Ordering::Acquire);
+    let preview_open = shared.preview_visible.load(Ordering::Acquire);
+
+    // Lock-free atomic bounds check: if click is inside our visible flyout (or pointer is captured for drag), pass normally.
+    if flyout_open {
+        if shared.flyout_captured.load(Ordering::Acquire) {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+        let ar = RECT {
+            left: shared.active_l.load(Ordering::Acquire),
+            top: shared.active_t.load(Ordering::Acquire),
+            right: shared.active_r.load(Ordering::Acquire),
+            bottom: shared.active_b.load(Ordering::Acquire),
+        };
+        if pt_in_rect(pt, ar) {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+    }
+
+    // Close preview immediately on any click outside its card bounds.
+    if preview_open {
+        let pr = RECT {
+            left: shared.preview_l.load(Ordering::Acquire),
+            top: shared.preview_t.load(Ordering::Acquire),
+            right: shared.preview_r.load(Ordering::Acquire),
+            bottom: shared.preview_b.load(Ordering::Acquire),
+        };
+        if !pt_in_rect(pt, pr) {
+            let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+            if !hwnd.is_invalid() {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CMD_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    // Wait-free seqlock snapshot for taskbar hit targets (0 locks, <50ns).
+    if let Some(snap) = shared.hook_rects.try_read() {
+        let shift_held = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+        if msg_u32 == WM_LBUTTONDOWN && !shift_held {
+            let hit_kind = if snap.start.contains(pt) {
+                Some(FlyoutKind::StartMenu)
+            } else if snap.clock.contains(pt) {
+                Some(FlyoutKind::Clock)
+            } else if snap.chevron.contains(pt) {
+                Some(FlyoutKind::TrayOverflow)
+            } else if snap.volume.contains(pt) {
+                Some(FlyoutKind::Volume)
+            } else if snap.network.contains(pt) {
+                Some(FlyoutKind::Network)
+            } else if snap.language.contains(pt) {
+                Some(FlyoutKind::Language)
+            } else {
+                None
+            };
+
+            if let Some(kind) = hit_kind
+                && try_open_from_mirror(kind, pt.x, pt.y)
+            {
+                SUPPRESS_NEXT_LBUTTONUP.store(true, Ordering::Release);
+                return LRESULT(1);
+            }
+        }
+        // Any click on the taskbar icon strip triggers a preview cooldown so previews never interfere with window activation.
+        if snap.taskbar.contains(pt) {
+            shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+        }
+    }
+
+    // Click landed anywhere outside our open flyout -> dismiss immediately!
+    if flyout_open {
+        let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CMD_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+struct ThreadInputGuard {
+    cur_tid: u32,
+    target_tid: u32,
+    attached: bool,
+}
+
+impl ThreadInputGuard {
+    fn attach(cur_tid: u32, target_hwnd: HWND) -> Self {
+        if target_hwnd.is_invalid() || win32_api::is_hung_window(target_hwnd) {
+            return Self {
+                cur_tid,
+                target_tid: 0,
+                attached: false,
+            };
+        }
+        let target_tid = unsafe { GetWindowThreadProcessId(target_hwnd, None) };
+        let attached = target_tid != 0
+            && target_tid != cur_tid
+            && unsafe { AttachThreadInput(cur_tid, target_tid, true).as_bool() };
+        Self {
+            cur_tid,
+            target_tid,
+            attached,
+        }
+    }
+}
+
+impl Drop for ThreadInputGuard {
+    fn drop(&mut self) {
+        if self.attached {
+            unsafe {
+                let _ = AttachThreadInput(self.cur_tid, self.target_tid, false);
+            }
+        }
+    }
+}
+
+fn force_foreground(hwnd: HWND) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let cur_tid = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        {
+            let _guard = ThreadInputGuard::attach(cur_tid, fg);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+
+        if GetForegroundWindow() != hwnd {
+            let shell = GetShellWindow();
+            if shell != fg {
+                let _guard = ThreadInputGuard::attach(cur_tid, shell);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetActiveWindow(hwnd);
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+}
+
+pub fn classify_tray_tooltip(raw: &str) -> Option<FlyoutKind> {
+    let lower = raw.to_lowercase();
+    if lower.contains("динамик")
+        || lower.contains("колонк")
+        || lower.contains("наушник")
+        || lower.contains("громкост")
+        || lower.contains("без звука")
+        || lower.contains("звук")
+        || lower.contains("speaker")
+        || lower.contains("volume")
+        || lower.contains("audio")
+        || lower.contains("headphone")
+        || lower.contains("headset")
+        || lower.contains("sound")
+    {
+        return Some(FlyoutKind::Volume);
+    }
+    if lower.contains("сеть")
+        || lower.contains("интернет")
+        || lower.contains("доступ к интернету")
+        || lower.contains("без доступа")
+        || lower.contains("подключение")
+        || lower.contains("network")
+        || lower.contains("internet")
+        || lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("ethernet")
+    {
+        return Some(FlyoutKind::Network);
+    }
+    None
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct TbButtonHit64 {
+    i_bitmap: i32,
+    id_command: i32,
+    fs_state: u8,
+    fs_style: u8,
+    _pad: [u8; 6],
+    dw_data: usize,
+    i_string: isize,
+}
+
+fn collect_tray_toolbar_targets(tb: HWND, volume_rects: &mut Vec<RECT>, network_rects: &mut Vec<RECT>) {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(tb, Some(&mut pid));
+        if pid == 0 {
+            return;
+        }
+        let mut count_res = 0usize;
+        if SendMessageTimeoutW(
+            tb,
+            TB_BUTTONCOUNT,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            250,
+            Some(&mut count_res),
+        )
+        .0 == 0
+            || count_res == 0
+        {
+            return;
+        }
+        let count = count_res.min(48);
+        let Ok(proc_h) = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, false, pid) else {
+            return;
+        };
+        let remote = VirtualAllocEx(proc_h, None, 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if remote.is_null() {
+            let _ = CloseHandle(proc_h);
+            return;
+        }
+
+        for i in 0..count {
+            let mut ok_btn = 0usize;
+            if SendMessageTimeoutW(
+                tb,
+                TB_GETBUTTON,
+                WPARAM(i),
+                LPARAM(remote as isize),
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut ok_btn),
+            )
+            .0 == 0
+                || ok_btn == 0
+            {
+                continue;
+            }
+            let mut btn = TbButtonHit64::default();
+            if ReadProcessMemory(
+                proc_h,
+                remote,
+                (&mut btn as *mut TbButtonHit64) as *mut c_void,
+                std::mem::size_of::<TbButtonHit64>(),
+                None,
+            )
+            .is_err()
+                || (btn.fs_state & 0x08) != 0
+            {
+                continue;
+            }
+
+            let mut ok_rc = 0usize;
+            if SendMessageTimeoutW(
+                tb,
+                TB_GETITEMRECT,
+                WPARAM(i),
+                LPARAM(remote as isize),
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut ok_rc),
+            )
+            .0 == 0
+                || ok_rc == 0
+            {
+                continue;
+            }
+            let mut item_rc = RECT::default();
+            if ReadProcessMemory(
+                proc_h,
+                remote,
+                (&mut item_rc as *mut RECT) as *mut c_void,
+                std::mem::size_of::<RECT>(),
+                None,
+            )
+            .is_err()
+                || item_rc.right <= item_rc.left
+                || item_rc.bottom <= item_rc.top
+            {
+                continue;
+            }
+            let mut tl = POINT {
+                x: item_rc.left,
+                y: item_rc.top,
+            };
+            let mut br = POINT {
+                x: item_rc.right,
+                y: item_rc.bottom,
+            };
+            let _ = ClientToScreen(tb, &mut tl);
+            let _ = ClientToScreen(tb, &mut br);
+            let screen_rc = RECT {
+                left: tl.x,
+                top: tl.y,
+                right: br.x,
+                bottom: br.y,
+            };
+
+            let mut tooltip = String::new();
+            let mut text_res = 0usize;
+            if SendMessageTimeoutW(
+                tb,
+                TB_GETBUTTONTEXTW,
+                WPARAM(btn.id_command as usize),
+                LPARAM(remote as isize),
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut text_res),
+            )
+            .0 != 0
+                && text_res > 0
+                && text_res < 256
+            {
+                let mut tbuf = [0u16; 256];
+                if ReadProcessMemory(
+                    proc_h,
+                    remote,
+                    tbuf.as_mut_ptr() as *mut c_void,
+                    text_res * 2,
+                    None,
+                )
+                .is_ok()
+                {
+                    tooltip = String::from_utf16_lossy(&tbuf[..text_res])
+                        .trim_end_matches('\0')
+                        .to_string();
+                }
+            }
+
+            let kind = classify_tray_tooltip(&tooltip).or_else(|| {
+                // Background STA thread fallback when TB_GETBUTTONTEXTW is empty (never on UI thread or WH_MOUSE_LL).
+                let cx = (screen_rc.left + screen_rc.right) / 2;
+                let cy = (screen_rc.top + screen_rc.bottom) / 2;
+                win32_api::accessible_name_at(cx, cy)
+                    .and_then(|name| classify_tray_tooltip(&name))
+            });
+
+            match kind {
+                Some(FlyoutKind::Volume) => volume_rects.push(screen_rc),
+                Some(FlyoutKind::Network) => network_rects.push(screen_rc),
+                _ => {}
+            }
+        }
+
+        let _ = VirtualFreeEx(proc_h, remote, 0, MEM_RELEASE);
+        let _ = CloseHandle(proc_h);
+    }
+}
+
+fn inject_win_mask_key() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0xE8),
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0xE8),
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn refresh_hit_rects(shared: &SharedFlyoutState) {
+    let mut cached = CachedHitRects::default();
+    let mut taskbars = win32_api::enumerate_taskbar_windows();
+    // Ensure primary monitor taskbars come first so default anchors always prefer primary display.
+    taskbars.sort_by_key(|&(_, is_primary)| !is_primary);
+    for (tray, is_primary) in taskbars {
+        if let Some(r) = win32_api::get_window_rect(tray) {
+            cached.taskbar_rects.push(r);
+        }
+        if let Some(start) = win32_api::find_child_by_class(tray, "Start")
+            && let Some(r) = win32_api::get_window_rect(start)
+        {
+            cached.start_rects.push(r);
+        }
+        let tl_hwnd = if is_primary {
+            win32_api::find_child_by_class(tray, "ReBarWindow32")
+                .and_then(|r| win32_api::find_child_by_class(r, "MSTaskSwWClass"))
+                .and_then(|s| win32_api::find_child_by_class(s, "MSTaskListWClass"))
+        } else {
+            win32_api::find_child_by_class(tray, "WorkerW")
+                .and_then(|w| win32_api::find_child_by_class(w, "MSTaskListWClass"))
+        }
+        .or_else(|| win32_api::find_child_by_class(tray, "MSTaskListWClass"));
+        if let Some(tl) = tl_hwnd {
+            if let Some(r) = win32_api::get_window_rect(tl) {
+                cached.tasklist_rects.push(r);
+            }
+            cached
+                .taskbar_buttons
+                .extend(win32_api::enumerate_tasklist_buttons(tl));
+        }
+        if is_primary {
+            if let Some(notify) = win32_api::find_child_by_class(tray, "TrayNotifyWnd") {
+                if let Some(nr) = win32_api::get_window_rect(notify) {
+                    cached.notify_rects.push(nr);
+                }
+                if let Some(clk) = win32_api::find_child_by_class(notify, "TrayClockWClass")
+                    && let Some(r) = win32_api::get_window_rect(clk)
+                {
+                    cached.clock_rects.push(r);
+                }
+                if let Some(chev) = win32_api::find_child_by_class(notify, "Button")
+                    && let Some(r) = win32_api::get_window_rect(chev)
+                {
+                    cached.chevron_rects.push(r);
+                }
+                if let Some(lang) = win32_api::find_child_by_class(notify, "TrayInputIndicatorWClass")
+                    && let Some(r) = win32_api::get_window_rect(lang)
+                {
+                    cached.language_rects.push(r);
+                }
+                if let Some(sys_pager) = win32_api::find_child_by_class(notify, "SysPager")
+                    && let Some(tb) = win32_api::find_child_by_class(sys_pager, "ToolbarWindow32")
+                {
+                    collect_tray_toolbar_targets(tb, &mut cached.volume_rects, &mut cached.network_rects);
+                }
+                if let Some(tb) = win32_api::find_child_by_class(notify, "ToolbarWindow32") {
+                    collect_tray_toolbar_targets(tb, &mut cached.volume_rects, &mut cached.network_rects);
+                }
+            }
+        } else if let Some(clk) = win32_api::find_child_by_class(tray, "ClockButton")
+            && let Some(r) = win32_api::get_window_rect(clk)
+        {
+            cached.clock_rects.push(r);
+        }
+    }
+    shared.hook_rects.store(HookRectSnapshot::from_cached(&cached));
+    if let Ok(mut g) = shared.rects.write() {
+        *g = cached;
+    }
+    shared.buttons_gen.fetch_add(1, Ordering::AcqRel);
+}
+
+fn register_flyout_classes() {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc1 = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(flyout_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: arrow,
+            lpszClassName: FLYOUT_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc1);
+        let wc2 = WNDCLASSW {
+            lpfnWndProc: Some(preview_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: arrow,
+            lpszClassName: PREVIEW_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc2);
+    }
+}
+
+fn create_flyout_window(class: PCWSTR, no_activate: bool) -> HWND {
+    let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    if no_activate {
+        ex |= WS_EX_NOACTIVATE;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        CreateWindowExW(
+            ex,
+            class,
+            windows::core::w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .unwrap_or_default()
+    }
+}
+
+fn monitor_work_area(x: i32, y: i32) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return mi.rcWork;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    }
+}
+
+fn pt_in_rect(pt: POINT, r: RECT) -> bool {
+    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+fn unpack_xy(lp: LPARAM) -> (i32, i32) {
+    let v = lp.0 as u32;
+    ((v & 0xFFFF) as i16 as i32, ((v >> 16) & 0xFFFF) as i16 as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_tooltip_classification_covers_ru_and_en() {
+        assert_eq!(
+            classify_tray_tooltip("Динамики (Realtek High Definition Audio): 52%"),
+            Some(FlyoutKind::Volume)
+        );
+        assert_eq!(
+            classify_tray_tooltip("Speakers (USB Audio): Muted"),
+            Some(FlyoutKind::Volume)
+        );
+        assert_eq!(
+            classify_tray_tooltip("Сеть 2\nДоступ к интернету"),
+            Some(FlyoutKind::Network)
+        );
+        assert_eq!(
+            classify_tray_tooltip("Ethernet - Internet access"),
+            Some(FlyoutKind::Network)
+        );
+        assert_eq!(classify_tray_tooltip("Telegram Desktop"), None);
+    }
+
+    #[test]
+    fn preview_zone_includes_card_anchor_and_bridge() {
+        let pr = RECT { left: 400, top: 840, right: 640, bottom: 1020 };
+        let ar = RECT { left: 500, top: 1040, right: 548, bottom: 1080 };
+        // Inside card
+        assert!(is_point_in_preview_zone(POINT { x: 520, y: 900 }, pr, ar));
+        // Inside anchor button
+        assert!(is_point_in_preview_zone(POINT { x: 524, y: 1060 }, pr, ar));
+        // Inside vertical gap/bridge between card and taskbar button
+        assert!(is_point_in_preview_zone(POINT { x: 524, y: 1030 }, pr, ar));
+        // Clamped card where anchor extends slightly past card right edge
+        let clamped_pr = RECT { left: 1650, top: 840, right: 1910, bottom: 1020 };
+        let edge_ar = RECT { left: 1870, top: 1040, right: 1918, bottom: 1080 };
+        assert!(is_point_in_preview_zone(POINT { x: 1915, y: 1060 }, clamped_pr, edge_ar));
+        // Far away
+        assert!(!is_point_in_preview_zone(POINT { x: 100, y: 100 }, pr, ar));
+    }
+
+    #[test]
+    fn seqlock_and_enabled_flags_roundtrip() {
+        let seq = HookRectsSeqLock::new();
+        let mut cached = CachedHitRects::default();
+        cached.start_rects.push(RECT { left: 0, top: 1040, right: 48, bottom: 1080 });
+        cached.taskbar_rects.push(RECT { left: 0, top: 1040, right: 1920, bottom: 1080 });
+        seq.store(HookRectSnapshot::from_cached(&cached));
+        let snap = seq.try_read().expect("seqlock readable");
+        assert!(snap.start.contains(POINT { x: 10, y: 1060 }));
+        assert!(!snap.start.contains(POINT { x: 200, y: 1060 }));
+        assert!(snap.taskbar.contains(POINT { x: 500, y: 1060 }));
+
+        let mut cfg = Config::default();
+        cfg.paused = false;
+        cfg.flyout_start = true;
+        cfg.flyout_previews = true;
+        let flags = pack_enabled_flags(&cfg);
+        assert_eq!(flags & FLAG_PAUSED, 0);
+        assert_ne!(flags & FLAG_START, 0);
+        assert_ne!(flags & FLAG_PREVIEWS, 0);
+    }
+
+    #[test]
+    fn flyout_kind_from_name_parses_aliases() {
+        assert_eq!(FlyoutKind::from_name("volume"), Some(FlyoutKind::Volume));
+        assert_eq!(FlyoutKind::from_name("clock"), Some(FlyoutKind::Clock));
+        assert_eq!(FlyoutKind::from_name("network"), Some(FlyoutKind::Network));
+        assert_eq!(FlyoutKind::from_name("overflow"), Some(FlyoutKind::TrayOverflow));
+        assert_eq!(FlyoutKind::from_name("language"), Some(FlyoutKind::Language));
+        assert_eq!(FlyoutKind::from_name("lang"), Some(FlyoutKind::Language));
+        assert_eq!(FlyoutKind::from_name("start"), Some(FlyoutKind::StartMenu));
+        assert_eq!(FlyoutKind::from_name("unknown"), None);
+    }
+}

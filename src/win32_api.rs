@@ -48,6 +48,7 @@ use windows::core::{BOOL, Interface, PCWSTR};
 pub const ROLE_SYSTEM_TOOLBAR: i32 = 22;
 const ROLE_SYSTEM_WHITESPACE: i32 = 59;
 const STATE_SYSTEM_INVISIBLE: i32 = 0x8000;
+const STATE_SYSTEM_HASPOPUP: i32 = 0x4000_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -345,6 +346,7 @@ pub fn emergency_restore_taskbars() {
             set_window_visible(t, true);
         }
     }
+    crate::flyouts::previews::set_native_thumbnail_cloaked(false);
 }
 
 /// Returns true when an auto-hide taskbar is currently tucked off-screen (<= 6px visible inside monitor).
@@ -625,6 +627,8 @@ fn is_shell_or_desktop_class(cls: &str) -> bool {
             | "Windows.UI.Core.CoreWindow"
             | "TaskListThumbnailWnd"
             | "TaskbarFlow_LiquidGlass"
+            | "TaskbarFlow_LiquidFlyout"
+            | "TaskbarFlow_LiquidPreview"
             | "TaskbarFlow_TrayMirror"
     )
 }
@@ -963,6 +967,107 @@ pub fn accessible_from_window(hwnd: HWND) -> Option<IAccessible> {
 pub struct IconsBounds {
     pub start_offset: i32,
     pub span: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskbarButtonInfo {
+    pub label: String,
+    pub rect: RECT,
+    pub has_popup: bool,
+}
+
+/// Queries the MSAA accessible name at screen point `(sx, sy)` (for STA background threads only).
+pub fn accessible_name_at(sx: i32, sy: i32) -> Option<String> {
+    let mut acc = None;
+    let mut var = VARIANT::default();
+    // SAFETY: Standard MSAA point query on STA background thread.
+    unsafe {
+        if windows::Win32::UI::Accessibility::AccessibleObjectFromPoint(
+            windows::Win32::Foundation::POINT { x: sx, y: sy },
+            &mut acc,
+            &mut var,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let acc = acc?;
+        let name = acc.get_accName(&var).ok()?.to_string();
+        if name.trim().is_empty() { None } else { Some(name) }
+    }
+}
+
+/// Enumerates visible icon buttons inside `MSTaskListWClass` with exact screen rects & MSAA labels.
+/// Must be called from an STA COM background thread (never from the flyout UI thread).
+pub fn enumerate_tasklist_buttons(tasklist_hwnd: HWND) -> Vec<TaskbarButtonInfo> {
+    let Some(acc) = accessible_from_window(tasklist_hwnd) else {
+        return Vec::new();
+    };
+    let toolbar_owned;
+    let toolbar = if is_toolbar_role(&acc) {
+        &acc
+    } else {
+        let Some(tb) = find_toolbar_child(&acc) else {
+            return Vec::new();
+        };
+        toolbar_owned = tb;
+        &toolbar_owned
+    };
+    // SAFETY: Query child count on toolbar IAccessible.
+    let Ok(count) = (unsafe { toolbar.accChildCount() }) else {
+        return Vec::new();
+    };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for child_id in 1..=count {
+        let child_var = VARIANT::from(child_id);
+        // SAFETY: Valid 1-based child_id on toolbar IAccessible.
+        if let Ok(role_var) = unsafe { toolbar.get_accRole(&child_var) }
+            && i32::try_from(&role_var).ok() == Some(ROLE_SYSTEM_WHITESPACE)
+        {
+            continue;
+        }
+        // SAFETY: Valid 1-based child_id on toolbar IAccessible.
+        let state_bits = unsafe { toolbar.get_accState(&child_var) }
+            .ok()
+            .and_then(|v| i32::try_from(&v).ok())
+            .unwrap_or(0);
+        if (state_bits & STATE_SYSTEM_INVISIBLE) != 0 {
+            continue;
+        }
+        let mut l = 0i32;
+        let mut t = 0i32;
+        let mut w = 0i32;
+        let mut h = 0i32;
+        // SAFETY: Valid 1-based child_id on toolbar IAccessible.
+        if unsafe { toolbar.accLocation(&mut l, &mut t, &mut w, &mut h, &child_var) }.is_err()
+            || !(16..=260).contains(&w)
+            || !(16..=90).contains(&h)
+        {
+            continue;
+        }
+        // SAFETY: Valid 1-based child_id on toolbar IAccessible.
+        let Ok(name_bstr) = (unsafe { toolbar.get_accName(&child_var) }) else {
+            continue;
+        };
+        let label = name_bstr.to_string();
+        if label.trim().is_empty() {
+            continue;
+        }
+        out.push(TaskbarButtonInfo {
+            label,
+            rect: RECT {
+                left: l,
+                top: t,
+                right: l + w,
+                bottom: t + h,
+            },
+            has_popup: (state_bits & STATE_SYSTEM_HASPOPUP) != 0,
+        });
+    }
+    out
 }
 
 /// Measures the exact visual start offset and span of all visible taskbar icon buttons

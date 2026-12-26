@@ -57,7 +57,7 @@ jobs:
           $body = @'
           English | [Русский](#русский)
 
-          Portable Windows 10 (x64) build of TaskbarFlow: taskbar icon centering, flicker-free styling and Liquid Glass, clickable secondary-monitor tray mirror, and a built-in display manager.
+          Portable Windows 10 (x64) build of TaskbarFlow: taskbar icon centering, flicker-free styling and Liquid Glass, native Liquid Glass flyouts (Start menu, Volume, Clock, Network, Language, Tray Overflow) & live DWM window previews, clickable secondary-monitor tray mirror, and a built-in display manager.
 
           ## Install and run
 
@@ -83,7 +83,7 @@ jobs:
 
           ## Русский
 
-          Портативная сборка TaskbarFlow для Windows 10 (x64): центрирование панели задач, стили без чёрных вспышек и Liquid Glass, кликабельное зеркало трея на доп. мониторах и управление экранами.
+          Портативная сборка TaskbarFlow для Windows 10 (x64): центрирование панели задач, стили без чёрных вспышек и Liquid Glass, нативные Liquid Glass флайауты (Пуск, Громкость, Часы, Сеть, Язык, Скрытые значки) и живые DWM-превью окон, кликабельное зеркало трея на доп. мониторах и управление экранами.
 
           ### Установка и запуск
 

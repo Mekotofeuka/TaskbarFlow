@@ -4,6 +4,8 @@ mod config;
 mod display_mgr;
 mod easings;
 mod engine;
+mod flyout_canvas;
+mod flyouts;
 mod hook_bridge;
 mod ipc_tray;
 mod liquid_glass;
@@ -33,6 +35,7 @@ fn install_panic_hook() {
                 let _ = writeln!(f, "[pid={}] panic: {info}", std::process::id());
             }
         }
+        flyouts::emergency_unhook_all();
         win32_api::emergency_restore_taskbars();
     }));
 }
@@ -51,6 +54,15 @@ fn main() {
 
     if args.iter().any(|a| a == "--stop" || a == "-stop") {
         let _ = ipc_tray::send_ipc(&IpcRequest::StopDaemon);
+        return;
+    }
+
+    if let Some(idx) = args.iter().position(|a| a == "--open-flyout")
+        && let Some(kind) = args.get(idx + 1)
+    {
+        let _ = ipc_tray::send_ipc(&IpcRequest::OpenFlyout {
+            kind: kind.clone(),
+        });
         return;
     }
 

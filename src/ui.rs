@@ -68,6 +68,7 @@ enum UiMessage {
     SetDisplayHdr { device_name: String, enabled: bool },
     ApplyNightLight { enabled: bool, warmth: u32, brightness: u32 },
     RefreshPreviewAssets,
+    OpenFlyout { kind: String },
 }
 
 struct UiMutexGuard(HANDLE);
@@ -514,6 +515,9 @@ pub fn run_ui(config_path: PathBuf) -> anyhow::Result<()> {
                                 let _ = p.send_event(UiUserEvent::PreviewAssetsLoaded(json));
                             }
                         });
+                    }
+                    UiMessage::OpenFlyout { kind } => {
+                        let _ = ipc_tray::send_ipc(&IpcRequest::OpenFlyout { kind });
                     }
                     UiMessage::ResetDefaults => {
                         let mut cfg = Config::default();

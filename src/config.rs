@@ -110,6 +110,16 @@ pub struct Config {
     pub night_light_enabled: bool,
     pub night_light_warmth: u32,
     pub night_light_brightness: u32,
+
+    pub flyout_volume: bool,
+    pub flyout_clock: bool,
+    pub flyout_network: bool,
+    pub flyout_tray_overflow: bool,
+    pub flyout_language: bool,
+    pub flyout_start: bool,
+    pub flyout_previews: bool,
+    pub flyout_rounding: i32,
+    pub flyout_preview_delay_ms: u32,
 }
 
 impl Default for Config {
@@ -161,6 +171,16 @@ impl Default for Config {
             night_light_enabled: false,
             night_light_warmth: 45,
             night_light_brightness: 100,
+
+            flyout_volume: true,
+            flyout_clock: true,
+            flyout_network: true,
+            flyout_tray_overflow: true,
+            flyout_language: true,
+            flyout_start: true,
+            flyout_previews: true,
+            flyout_rounding: 18,
+            flyout_preview_delay_ms: 140,
         }
     }
 }
@@ -216,6 +236,8 @@ impl Config {
         self.startup_delay_sec = self.startup_delay_sec.clamp(0, 60);
         self.night_light_warmth = self.night_light_warmth.clamp(0, 100);
         self.night_light_brightness = self.night_light_brightness.clamp(40, 100);
+        self.flyout_rounding = self.flyout_rounding.clamp(0, 32);
+        self.flyout_preview_delay_ms = self.flyout_preview_delay_ms.clamp(0, 1000);
         if self.ui_lang != "ru" && self.ui_lang != "en" {
             self.ui_lang = default_ui_lang();
         }

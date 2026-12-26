@@ -83,6 +83,7 @@ pub enum IpcRequest {
     StopDaemon,
     StopLegacyTaskbarX,
     SetAutostart { enabled: bool, delay_sec: u32 },
+    OpenFlyout { kind: String },
 }
 
 pub fn telemetry_file_path() -> PathBuf {
@@ -810,6 +811,9 @@ fn handle_ipc(hwnd: HWND, ctx: &DaemonCtx, req: IpcRequest) {
                 let _ = tx.send(EngineCommand::RefreshAutostart);
             });
             write_telemetry_file(ctx);
+        }
+        IpcRequest::OpenFlyout { kind } => {
+            let _ = ctx.engine_tx.send(EngineCommand::OpenFlyout(kind));
         }
     }
 }

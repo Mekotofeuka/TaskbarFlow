@@ -1,6 +1,6 @@
 [package]
 name = "taskbarflow-hook"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 description = "Zero-flicker SetWindowCompositionAttribute IAT hook for Windows 10 Explorer taskbar"
 

@@ -1,0 +1,710 @@
+use crate::config::Config;
+use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
+use std::ffi::c_void;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eConsole,
+    eMultimedia, eRender,
+};
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
+};
+use windows::Win32::System::ProcessStatus::GetModuleBaseNameW;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::core::{GUID, HRESULT, Interface, PCWSTR, PWSTR};
+
+const FLYOUT_W: i32 = 344;
+
+#[derive(Debug, Clone)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppSession {
+    pub pid: u32,
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VolumeState {
+    pub master_vol: f32,
+    pub master_muted: bool,
+    pub devices: Vec<AudioDevice>,
+    pub devices_expanded: bool,
+    pub sessions: Vec<AppSession>,
+    pub drag_target: Option<DragTarget>,
+    pub hover_y: i32,
+    pub hover_x: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragTarget {
+    Master,
+    Session(usize),
+}
+
+impl VolumeState {
+    pub fn refresh_new() -> Self {
+        let mut st = Self {
+            master_vol: 0.5,
+            master_muted: false,
+            devices: Vec::new(),
+            devices_expanded: false,
+            sessions: Vec::new(),
+            drag_target: None,
+            hover_x: -1,
+            hover_y: -1,
+        };
+        st.refresh();
+        st
+    }
+
+    pub fn refresh(&mut self) {
+        let (vol, muted, devices, sessions) = query_audio_state();
+        self.master_vol = vol;
+        self.master_muted = muted;
+        self.devices = devices;
+        self.sessions = sessions;
+    }
+
+    pub fn desired_size(&self) -> (i32, i32) {
+        let mut h = 116; // Header + master slider card
+        if self.devices_expanded {
+            h += (self.devices.len().min(5) as i32) * 34 + 10;
+        }
+        if !self.sessions.is_empty() {
+            h += 28 + (self.sessions.len().min(4) as i32) * 46;
+        }
+        h += 44; // Footer button
+        (FLYOUT_W, h.clamp(160, 480))
+    }
+
+    pub fn render(&self, r: &mut FlyoutRenderer, cfg: &Config, w: i32, h: i32) {
+        let pal = r.palette(cfg);
+        let ru = cfg.ui_lang == "ru";
+        let wf = w as f32;
+
+        // Header: active device pill (click to expand output switcher)
+        let active_name = self
+            .devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.name.as_str())
+            .unwrap_or(if ru { "Аудиоустройство" } else { "Audio output" });
+
+        let hdr_hover = self.hit_rect(14.0, 12.0, wf - 28.0, 34.0);
+        r.fill_rounded_rect(
+            14.0,
+            12.0,
+            wf - 28.0,
+            34.0,
+            10.0,
+            if hdr_hover { pal.card_hover } else { pal.card_bg },
+        );
+        r.draw_text(
+            active_name,
+            26.0,
+            12.0,
+            wf - 74.0,
+            34.0,
+            FontKind::BodyBold,
+            TextAlign::Left,
+            pal.text,
+        );
+        let chev = if self.devices_expanded { "▲" } else { "▼" };
+        r.draw_text(chev, wf - 44.0, 12.0, 24.0, 34.0, FontKind::Xs, TextAlign::Center, pal.muted);
+
+        let mut y = 56.0f32;
+
+        // Optional output devices dropdown
+        if self.devices_expanded {
+            for (idx, dev) in self.devices.iter().take(5).enumerate() {
+                let ry = y + (idx as f32) * 34.0;
+                let hov = self.hit_rect(18.0, ry, wf - 36.0, 30.0);
+                let bg = if dev.is_default {
+                    pal.accent_soft
+                } else if hov {
+                    pal.card_hover
+                } else {
+                    pal.card_bg
+                };
+                r.fill_rounded_rect(18.0, ry, wf - 36.0, 30.0, 8.0, bg);
+                if dev.is_default {
+                    r.fill_circle(30.0, ry + 15.0, 3.5, pal.accent);
+                }
+                r.draw_text(
+                    &dev.name,
+                    40.0,
+                    ry,
+                    wf - 66.0,
+                    30.0,
+                    FontKind::Sm,
+                    TextAlign::Left,
+                    pal.text,
+                );
+            }
+            y += (self.devices.len().min(5) as f32) * 34.0 + 10.0;
+        }
+
+        // Master volume row: mute icon + smooth slider + percentage
+        let mute_hov = self.hit_rect(14.0, y + 4.0, 36.0, 36.0);
+        r.fill_rounded_rect(
+            14.0,
+            y + 4.0,
+            36.0,
+            36.0,
+            10.0,
+            if self.master_muted {
+                pal.accent_soft
+            } else if mute_hov {
+                pal.card_hover
+            } else {
+                pal.card_bg
+            },
+        );
+        draw_speaker_glyph(r, 32.0, y + 22.0, self.master_muted, self.master_vol, pal.text, pal.danger);
+
+        let track_x = 60.0;
+        let track_w = wf - 118.0;
+        let track_y = y + 22.0;
+        draw_slider(
+            r,
+            track_x,
+            track_y,
+            track_w,
+            if self.master_muted { 0.0 } else { self.master_vol },
+            pal,
+            self.drag_target == Some(DragTarget::Master),
+        );
+
+        let pct = format!("{}", (self.master_vol * 100.0).round() as i32);
+        r.draw_text(&pct, wf - 54.0, y + 4.0, 40.0, 36.0, FontKind::Num, TextAlign::Right, pal.text);
+        y += 52.0;
+
+        // Per-app volume mixer
+        if !self.sessions.is_empty() {
+            r.draw_line(18.0, y, wf - 18.0, y, 1.0, pal.divider);
+            y += 6.0;
+            r.draw_text(
+                if ru { "Микшер приложений" } else { "App mixer" },
+                18.0,
+                y,
+                wf - 36.0,
+                20.0,
+                FontKind::Xs,
+                TextAlign::Left,
+                pal.muted,
+            );
+            y += 22.0;
+
+            for (i, sess) in self.sessions.iter().take(4).enumerate() {
+                let sy = y + (i as f32) * 46.0;
+                r.draw_text(&sess.name, 18.0, sy, wf - 74.0, 18.0, FontKind::Sm, TextAlign::Left, pal.text);
+                let spct = format!("{}%", (sess.volume * 100.0).round() as i32);
+                r.draw_text(&spct, wf - 54.0, sy, 36.0, 18.0, FontKind::Xs, TextAlign::Right, pal.muted);
+
+                let smute_hov = self.hit_rect(16.0, sy + 18.0, 24.0, 24.0);
+                if smute_hov || sess.muted {
+                    r.fill_rounded_rect(
+                        16.0,
+                        sy + 18.0,
+                        24.0,
+                        24.0,
+                        6.0,
+                        if sess.muted { pal.accent_soft } else { pal.card_hover },
+                    );
+                }
+                draw_speaker_glyph(
+                    r,
+                    28.0,
+                    sy + 30.0,
+                    sess.muted,
+                    sess.volume,
+                    pal.muted,
+                    pal.danger,
+                );
+                draw_slider(
+                    r,
+                    48.0,
+                    sy + 30.0,
+                    wf - 68.0,
+                    if sess.muted { 0.0 } else { sess.volume },
+                    pal,
+                    self.drag_target == Some(DragTarget::Session(i)),
+                );
+            }
+        }
+
+        // Footer: open Windows sound settings
+        let fy = (h - 38) as f32;
+        r.draw_line(18.0, fy - 4.0, wf - 18.0, fy - 4.0, 1.0, pal.divider);
+        let foot_hov = self.hit_rect(14.0, fy, wf - 28.0, 28.0);
+        if foot_hov {
+            r.fill_rounded_rect(14.0, fy, wf - 28.0, 28.0, 8.0, pal.card_hover);
+        }
+        r.draw_text(
+            if ru { "Параметры звука" } else { "Sound settings" },
+            22.0,
+            fy,
+            wf - 44.0,
+            28.0,
+            FontKind::Sm,
+            TextAlign::Left,
+            pal.muted,
+        );
+    }
+
+    pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, h: i32) -> VolumeAction {
+        let wf = w as f32;
+        let xf = x as f32;
+        let yf = y as f32;
+
+        // Device header toggle
+        if yf >= 12.0 && yf <= 46.0 && xf >= 14.0 && xf <= wf - 14.0 {
+            self.devices_expanded = !self.devices_expanded;
+            return VolumeAction::ResizeRedraw;
+        }
+
+        let mut cy = 56.0f32;
+        if self.devices_expanded {
+            for (idx, dev) in self.devices.iter().take(5).enumerate() {
+                let ry = cy + (idx as f32) * 34.0;
+                if yf >= ry && yf <= ry + 30.0 && xf >= 18.0 && xf <= wf - 18.0 {
+                    let id = dev.id.clone();
+                    let _ = set_default_audio_device(&id);
+                    self.devices_expanded = false;
+                    self.refresh();
+                    return VolumeAction::ResizeRedraw;
+                }
+            }
+            cy += (self.devices.len().min(5) as f32) * 34.0 + 10.0;
+        }
+
+        // Master mute button
+        if yf >= cy + 2.0 && yf <= cy + 42.0 && xf >= 14.0 && xf <= 52.0 {
+            self.master_muted = !self.master_muted;
+            set_master_mute(self.master_muted);
+            return VolumeAction::Redraw;
+        }
+        // Master slider
+        let track_x = 60.0;
+        let track_w = wf - 118.0;
+        if yf >= cy && yf <= cy + 44.0 && xf >= track_x - 8.0 && xf <= track_x + track_w + 8.0 {
+            let v = ((xf - track_x) / track_w).clamp(0.0, 1.0);
+            self.master_vol = v;
+            if self.master_muted && v > 0.01 {
+                self.master_muted = false;
+                set_master_mute(false);
+            }
+            set_master_volume(v);
+            self.drag_target = Some(DragTarget::Master);
+            return VolumeAction::Redraw;
+        }
+        cy += 52.0;
+
+        // App sessions
+        if !self.sessions.is_empty() {
+            cy += 28.0;
+            for i in 0..self.sessions.len().min(4) {
+                let sy = cy + (i as f32) * 46.0;
+                if yf >= sy + 16.0 && yf <= sy + 44.0 {
+                    if xf >= 14.0 && xf <= 42.0 {
+                        self.sessions[i].muted = !self.sessions[i].muted;
+                        let pid = self.sessions[i].pid;
+                        let muted = self.sessions[i].muted;
+                        set_session_mute(pid, muted);
+                        return VolumeAction::Redraw;
+                    }
+                    let sx = 48.0;
+                    let sw = wf - 68.0;
+                    if xf >= sx - 6.0 && xf <= sx + sw + 6.0 {
+                        let v = ((xf - sx) / sw).clamp(0.0, 1.0);
+                        self.sessions[i].volume = v;
+                        let pid = self.sessions[i].pid;
+                        set_session_volume(pid, v);
+                        self.drag_target = Some(DragTarget::Session(i));
+                        return VolumeAction::Redraw;
+                    }
+                }
+            }
+        }
+
+        // Footer settings button
+        let fy = (h - 38) as f32;
+        if yf >= fy && yf <= fy + 30.0 && xf >= 14.0 && xf <= wf - 14.0 {
+            open_shell_uri("ms-settings:sound");
+            return VolumeAction::Close;
+        }
+        VolumeAction::None
+    }
+
+    pub fn on_mouse_move(&mut self, x: i32, y: i32, w: i32) -> bool {
+        self.hover_x = x;
+        self.hover_y = y;
+        let wf = w as f32;
+        let xf = x as f32;
+        match self.drag_target {
+            Some(DragTarget::Master) => {
+                let track_x = 60.0;
+                let track_w = wf - 118.0;
+                let v = ((xf - track_x) / track_w).clamp(0.0, 1.0);
+                self.master_vol = v;
+                set_master_volume(v);
+                true
+            }
+            Some(DragTarget::Session(i)) if i < self.sessions.len() => {
+                let sx = 48.0;
+                let sw = wf - 68.0;
+                let v = ((xf - sx) / sw).clamp(0.0, 1.0);
+                self.sessions[i].volume = v;
+                let pid = self.sessions[i].pid;
+                set_session_volume(pid, v);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    pub fn on_mouse_up(&mut self) {
+        self.drag_target = None;
+    }
+
+    pub fn on_wheel(&mut self, delta: i32) {
+        let step = if delta > 0 { 0.02 } else { -0.02 };
+        self.master_vol = (self.master_vol + step).clamp(0.0, 1.0);
+        if self.master_muted && self.master_vol > 0.01 {
+            self.master_muted = false;
+            set_master_mute(false);
+        }
+        set_master_volume(self.master_vol);
+    }
+
+    fn hit_rect(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let hx = self.hover_x as f32;
+        let hy = self.hover_y as f32;
+        hx >= x && hx <= x + w && hy >= y && hy <= y + h
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeAction {
+    None,
+    Redraw,
+    ResizeRedraw,
+    Close,
+}
+
+fn draw_slider(
+    r: &FlyoutRenderer,
+    x: f32,
+    cy: f32,
+    w: f32,
+    val: f32,
+    pal: ThemePalette,
+    dragging: bool,
+) {
+    let clamped = val.clamp(0.0, 1.0);
+    r.fill_rounded_rect(x, cy - 2.5, w, 5.0, 2.5, pal.track_bg);
+    let fill_w = (w * clamped).max(0.0);
+    if fill_w > 1.0 {
+        r.fill_rounded_rect(x, cy - 2.5, fill_w, 5.0, 2.5, pal.accent);
+    }
+    let kx = x + fill_w;
+    let kr = if dragging { 8.5 } else { 7.0 };
+    r.fill_circle(kx, cy, kr + 1.5, RgbaF::new(1.0, 1.0, 1.0, 0.94));
+    r.fill_circle(kx, cy, kr - 2.0, pal.accent);
+}
+
+fn draw_speaker_glyph(
+    r: &FlyoutRenderer,
+    cx: f32,
+    cy: f32,
+    muted: bool,
+    vol: f32,
+    color: RgbaF,
+    danger: RgbaF,
+) {
+    let c = if muted { danger } else { color };
+    r.fill_rounded_rect(cx - 7.0, cy - 3.5, 4.5, 7.0, 1.0, c);
+    r.draw_line(cx - 3.0, cy - 3.0, cx + 1.5, cy - 6.5, 1.8, c);
+    r.draw_line(cx - 3.0, cy + 3.0, cx + 1.5, cy + 6.5, 1.8, c);
+    r.draw_line(cx + 1.5, cy - 6.5, cx + 1.5, cy + 6.5, 1.8, c);
+    if muted {
+        r.draw_line(cx + 4.0, cy - 3.5, cx + 9.0, cy + 3.5, 1.8, danger);
+        r.draw_line(cx + 9.0, cy - 3.5, cx + 4.0, cy + 3.5, 1.8, danger);
+    } else if vol > 0.05 {
+        r.draw_line(cx + 4.5, cy - 3.0, cx + 4.5, cy + 3.0, 1.6, c);
+        if vol > 0.5 {
+            r.draw_line(cx + 7.5, cy - 5.2, cx + 7.5, cy + 5.2, 1.6, c);
+        }
+    }
+}
+
+pub fn open_shell_uri(uri: &str) {
+    let _ = std::process::Command::new("explorer.exe").arg(uri).spawn();
+}
+
+fn query_audio_state() -> (f32, bool, Vec<AudioDevice>, Vec<AppSession>) {
+    // SAFETY: Standard Core Audio COM calls on STA thread.
+    unsafe {
+        let Ok(enm): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return (0.5, false, Vec::new(), Vec::new());
+        };
+        let default_dev = enm.GetDefaultAudioEndpoint(eRender, eConsole).ok();
+        let default_id = default_dev.as_ref().and_then(|d| device_id(d)).unwrap_or_default();
+
+        let (master_vol, master_muted, sessions) = if let Some(ref dev) = default_dev {
+            let (v, m) = dev
+                .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                .ok()
+                .map(|ep| {
+                    let v = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5);
+                    let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    (v, m)
+                })
+                .unwrap_or((0.5, false));
+            let sess = enumerate_sessions(dev);
+            (v, m, sess)
+        } else {
+            (0.5, false, Vec::new())
+        };
+
+        let mut devices = Vec::new();
+        if let Ok(col) = enm.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            && let Ok(cnt) = col.GetCount()
+        {
+            for i in 0..cnt {
+                if let Ok(dev) = col.Item(i)
+                    && let Some(id) = device_id(&dev)
+                {
+                    let name = device_friendly_name(&dev).unwrap_or_else(|| id.clone());
+                    let is_default = id == default_id;
+                    devices.push(AudioDevice {
+                        id,
+                        name,
+                        is_default,
+                    });
+                }
+            }
+        }
+        (master_vol, master_muted, devices, sessions)
+    }
+}
+
+unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
+    let pw: PWSTR = unsafe { dev.GetId().ok()? };
+    let s = unsafe { pw.to_string().ok() };
+    unsafe {
+        CoTaskMemFree(Some(pw.0 as *const c_void));
+    }
+    s
+}
+
+unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
+    let store = unsafe { dev.OpenPropertyStore(STGM_READ).ok()? };
+    let pv = unsafe { store.GetValue(&PKEY_Device_FriendlyName).ok()? };
+    let pw = unsafe { PropVariantToStringAlloc(&pv).ok()? };
+    let s = unsafe { pw.to_string().ok() };
+    unsafe {
+        CoTaskMemFree(Some(pw.0 as *const c_void));
+    }
+    s
+}
+
+unsafe fn enumerate_sessions(dev: &IMMDevice) -> Vec<AppSession> {
+    let mut out = Vec::new();
+    let Ok(mgr) = (unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
+        return out;
+    };
+    let Ok(enm) = (unsafe { mgr.GetSessionEnumerator() }) else {
+        return out;
+    };
+    let Ok(cnt) = (unsafe { enm.GetCount() }) else {
+        return out;
+    };
+    let mut seen_pids = std::collections::HashSet::new();
+    for i in 0..cnt {
+        let Ok(ctrl) = (unsafe { enm.GetSession(i) }) else {
+            continue;
+        };
+        let Ok(state) = (unsafe { ctrl.GetState() }) else {
+            continue;
+        };
+        if state != AudioSessionStateActive {
+            continue;
+        }
+        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        if unsafe { ctrl2.IsSystemSoundsSession() }.is_ok() {
+            continue;
+        }
+        let Ok(pid) = (unsafe { ctrl2.GetProcessId() }) else {
+            continue;
+        };
+        if pid == 0 || !seen_pids.insert(pid) {
+            continue;
+        }
+        let Ok(vol_if) = ctrl.cast::<ISimpleAudioVolume>() else {
+            continue;
+        };
+        let volume = unsafe { vol_if.GetMasterVolume().unwrap_or(1.0) };
+        let muted = unsafe { vol_if.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
+        let name = process_friendly_name(pid).unwrap_or_else(|| format!("App #{pid}"));
+        out.push(AppSession {
+            pid,
+            name,
+            volume,
+            muted,
+        });
+    }
+    out
+}
+
+fn process_friendly_name(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let len = GetModuleBaseNameW(h, None, &mut buf) as usize;
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        if len == 0 {
+            return None;
+        }
+        let raw = String::from_utf16_lossy(&buf[..len]);
+        let clean = raw
+            .strip_suffix(".exe")
+            .or_else(|| raw.strip_suffix(".EXE"))
+            .unwrap_or(&raw);
+        let mut chars = clean.chars();
+        let first = chars.next()?.to_uppercase().to_string();
+        Some(format!("{first}{}", chars.as_str()))
+    }
+}
+
+fn set_master_volume(v: f32) {
+    unsafe {
+        if let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            && let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole)
+            && let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+        {
+            let _ = ep.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+        }
+    }
+}
+
+fn set_master_mute(muted: bool) {
+    unsafe {
+        if let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            && let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole)
+            && let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+        {
+            let _ = ep.SetMute(muted, std::ptr::null());
+        }
+    }
+}
+
+fn set_session_volume(target_pid: u32, v: f32) {
+    unsafe {
+        let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return;
+        };
+        let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return;
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return;
+        };
+        let Ok(ses_enm) = mgr.GetSessionEnumerator() else {
+            return;
+        };
+        let Ok(cnt) = ses_enm.GetCount() else {
+            return;
+        };
+        for i in 0..cnt {
+            if let Ok(ctrl) = ses_enm.GetSession(i)
+                && let Ok(c2) = ctrl.cast::<IAudioSessionControl2>()
+                && c2.GetProcessId().ok() == Some(target_pid)
+                && let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>()
+            {
+                let _ = vol.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+            }
+        }
+    }
+}
+
+fn set_session_mute(target_pid: u32, muted: bool) {
+    unsafe {
+        let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return;
+        };
+        let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return;
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return;
+        };
+        let Ok(ses_enm) = mgr.GetSessionEnumerator() else {
+            return;
+        };
+        let Ok(cnt) = ses_enm.GetCount() else {
+            return;
+        };
+        for i in 0..cnt {
+            if let Ok(ctrl) = ses_enm.GetSession(i)
+                && let Ok(c2) = ctrl.cast::<IAudioSessionControl2>()
+                && c2.GetProcessId().ok() == Some(target_pid)
+                && let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>()
+            {
+                let _ = vol.SetMute(muted, std::ptr::null());
+            }
+        }
+    }
+}
+
+// Undocumented-but-standard Windows PolicyConfig COM interface used to switch default audio output.
+const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+#[repr(C)]
+struct IPolicyConfigVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    _pad: [*const c_void; 10], // slots 3..12 before SetDefaultEndpoint (slot 13)
+    set_default_endpoint: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT,
+}
+
+fn set_default_audio_device(dev_id: &str) -> bool {
+    let wide: Vec<u16> = dev_id.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Standard COM activation of PolicyConfigClient + SetDefaultEndpoint for Console/Multimedia roles.
+    unsafe {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let hr = windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_POLICY_CONFIG,
+            None,
+            CLSCTX_ALL,
+        )
+        .map(|u: windows::core::IUnknown| {
+            let hr = (u.vtable().QueryInterface)(u.as_raw(), &IID_IPOLICY_CONFIG, &mut raw);
+            hr
+        });
+        if hr.is_err() || raw.is_null() {
+            return false;
+        }
+        let vtbl = &*(*(raw as *const *const IPolicyConfigVtbl));
+        let h1 = (vtbl.set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), eConsole.0);
+        let h2 = (vtbl.set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), eMultimedia.0);
+        let _ = (vtbl.release)(raw);
+        h1.is_ok() || h2.is_ok()
+    }
+}

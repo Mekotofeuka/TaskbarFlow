@@ -1448,6 +1448,93 @@
               </div>
             </div>
           </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title" data-i18n="flyouts_card_title"></div>
+                <div class="card-desc" data-i18n="flyouts_card_desc"></div>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="flyout_vol_label"></span>
+                  <span class="row-hint" data-i18n="flyout_vol_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="flyoutVolume" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="flyout_clock_label"></span>
+                  <span class="row-hint" data-i18n="flyout_clock_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="flyoutClock" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="flyout_net_label"></span>
+                  <span class="row-hint" data-i18n="flyout_net_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="flyoutNetwork" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="flyout_tray_label"></span>
+                  <span class="row-hint" data-i18n="flyout_tray_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="flyoutTrayOverflow" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="flyout_lang_label"></span>
+                  <span class="row-hint" data-i18n="flyout_lang_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="flyoutLanguage" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="flyout_start_label"></span>
+                  <span class="row-hint" data-i18n="flyout_start_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="flyoutStart" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="flyout_prev_label"></span>
+                  <span class="row-hint" data-i18n="flyout_prev_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="flyoutPreviews" /><span class="switch-track"></span></label>
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="grid-2">
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="flyout_rounding_label"></span><span class="slider-val" id="vFlyoutRounding">18 px</span></div>
+                <input type="range" id="flyoutRounding" min="0" max="32" value="18" />
+              </div>
+              <div class="slider-block">
+                <div class="slider-top"><span data-i18n="flyout_delay_label"></span><span class="slider-val" id="vFlyoutDelay">140 мс</span></div>
+                <input type="range" id="flyoutPreviewDelay" min="0" max="600" step="10" value="140" />
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="row" style="flex-wrap:wrap">
+              <div class="row-info">
+                <span class="row-label" data-i18n="flyout_test_label"></span>
+                <span class="row-hint" data-i18n="flyout_test_hint"></span>
+              </div>
+              <div class="fps-pills" id="flyoutTestPills" role="group">
+                <button class="fps-pill" data-flyout="volume" type="button" data-i18n="flyout_btn_vol"></button>
+                <button class="fps-pill" data-flyout="clock" type="button" data-i18n="flyout_btn_clock"></button>
+                <button class="fps-pill" data-flyout="network" type="button" data-i18n="flyout_btn_net"></button>
+                <button class="fps-pill" data-flyout="overflow" type="button" data-i18n="flyout_btn_tray"></button>
+                <button class="fps-pill" data-flyout="language" type="button" data-i18n="flyout_btn_lang"></button>
+                <button class="fps-pill" data-flyout="start" type="button" data-i18n="flyout_btn_start"></button>
+                <button class="fps-pill" data-flyout="preview" type="button" data-i18n="flyout_btn_prev"></button>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- TAB 2: POSITION & ELEMENTS -->
@@ -1765,6 +1852,19 @@ const I18N = {
     rounding: 'Скругление углов', segments: 'Раздельные островки', segments_hint: 'Пуск, иконки и трей как отдельные капсулы',
     opacity_prim: 'Прозрачность (основной)', opacity_sec: 'Прозрачность (доп.)',
     max_style_label: 'Менять стиль при развёрнутом окне', max_style_hint: 'Подменяет материал панели, когда на мониторе открыто окно на весь экран',
+    flyouts_card_title: 'Liquid Flyouts — всплывающие окна',
+    flyouts_card_desc: 'Собственные стеклянные окна без правки файлов Windows. Shift+клик всегда открывает родное окно системы',
+    flyout_vol_label: 'Громкость и микшер', flyout_vol_hint: 'Общая громкость, выбор устройства и ползунки приложений',
+    flyout_clock_label: 'Часы и календарь', flyout_clock_hint: 'Живые часы с секундами и календарь по месяцам',
+    flyout_net_label: 'Сеть и трафик RX/TX', flyout_net_hint: 'Адаптеры, IP-адреса и скорость приёма/отдачи в реальном времени',
+    flyout_tray_label: 'Скрытый трей (^)', flyout_tray_hint: 'Сетка скрытых иконок трея в стиле панели',
+    flyout_lang_label: 'Раскладка клавиатуры', flyout_lang_hint: 'Стеклянное меню переключения языков ввода (РУС/ENG)',
+    flyout_start_label: 'Пуск и поиск (Rust)', flyout_start_hint: 'Быстрый встроенный поиск приложений и файлов с автопереводом раскладки RU↔EN',
+    flyout_prev_label: 'Живые DWM-превью окон', flyout_prev_hint: 'Аппаратные миниатюры окон при наведении на иконки панели',
+    flyout_rounding_label: 'Скругление флайаутов', flyout_delay_label: 'Задержка превью окон',
+    flyout_test_label: 'Быстрая проверка окон', flyout_test_hint: 'Открывает выбранный флайаут прямо сейчас',
+    flyout_btn_vol: 'Громкость', flyout_btn_clock: 'Часы', flyout_btn_net: 'Сеть',
+    flyout_btn_tray: 'Трей', flyout_btn_lang: 'Язык', flyout_btn_start: 'Пуск', flyout_btn_prev: 'Превью',
     pos_card_title: 'Центрирование и смещение',
     dont_center: 'Отключить центрирование', dont_center_hint: 'Иконки остаются слева, работает только оформление панели',
     center_between: 'Центрировать между Пуском и треем', center_between_hint: 'Учитывает ширину области уведомлений справа',
@@ -1875,6 +1975,19 @@ const I18N = {
     rounding: 'Corner radius', segments: 'Floating islands', segments_hint: 'Separate capsules for Start, icons, and tray',
     opacity_prim: 'Primary opacity', opacity_sec: 'Secondary opacity',
     max_style_label: 'Override style on maximized window', max_style_hint: 'Switches taskbar material when a window is maximized on that screen',
+    flyouts_card_title: 'Liquid Flyouts',
+    flyouts_card_desc: 'Native glass flyouts without modifying Windows files. Hold Shift+click to open native Windows flyouts anytime',
+    flyout_vol_label: 'Volume & app mixer', flyout_vol_hint: 'Master volume, output device switcher, and per-app sliders',
+    flyout_clock_label: 'Clock & calendar', flyout_clock_hint: 'Live seconds clock and scrollable monthly calendar',
+    flyout_net_label: 'Network & live RX/TX', flyout_net_hint: 'Active adapters, IP addresses, and live throughput',
+    flyout_tray_label: 'Hidden tray overflow (^)', flyout_tray_hint: 'Glass grid of hidden notification icons',
+    flyout_lang_label: 'Keyboard layout', flyout_lang_hint: 'Liquid Glass input language switcher (RUS/ENG)',
+    flyout_start_label: 'Start & built-in search', flyout_start_hint: 'Fast Rust app & file search with fuzzy match and RU↔EN layout swap',
+    flyout_prev_label: 'Live DWM window previews', flyout_prev_hint: 'Hardware thumbnails when hovering taskbar app buttons',
+    flyout_rounding_label: 'Flyout corner radius', flyout_delay_label: 'Preview hover delay',
+    flyout_test_label: 'Quick preview', flyout_test_hint: 'Opens the selected flyout immediately',
+    flyout_btn_vol: 'Volume', flyout_btn_clock: 'Clock', flyout_btn_net: 'Network',
+    flyout_btn_tray: 'Tray', flyout_btn_lang: 'Language', flyout_btn_start: 'Start', flyout_btn_prev: 'Preview',
     pos_card_title: 'Centering & offset',
     dont_center: 'Disable centering', dont_center_hint: 'Keep icons left-aligned and apply styling only',
     center_between: 'Center between Start and tray', center_between_hint: 'Accounts for notification area width on the right',
@@ -3269,6 +3382,10 @@ function updateSliderLabels() {
   const bright = cfg.night_light_brightness ?? 100;
   document.getElementById('vNightWarmth').textContent = `${warmth} % · ${warmthToKelvin(warmth)}K`;
   document.getElementById('vNightBright').textContent = `${bright} %`;
+  const flRound = cfg.flyout_rounding ?? 18;
+  const flDelay = cfg.flyout_preview_delay_ms ?? 140;
+  document.getElementById('vFlyoutRounding').textContent = `${flRound} px`;
+  document.getElementById('vFlyoutDelay').textContent = `${flDelay} ${ms}`;
 }
 
 function renderTelemetry(tm) {
@@ -3394,6 +3511,15 @@ function hydrateControls() {
   setChk('nightLightToggle', cfg.night_light_enabled);
   setVal('nightLightWarmth', cfg.night_light_warmth ?? 45);
   setVal('nightLightBrightness', cfg.night_light_brightness ?? 100);
+  setChk('flyoutVolume', cfg.flyout_volume ?? true);
+  setChk('flyoutClock', cfg.flyout_clock ?? true);
+  setChk('flyoutNetwork', cfg.flyout_network ?? true);
+  setChk('flyoutTrayOverflow', cfg.flyout_tray_overflow ?? true);
+  setChk('flyoutLanguage', cfg.flyout_language ?? true);
+  setChk('flyoutStart', cfg.flyout_start ?? true);
+  setChk('flyoutPreviews', cfg.flyout_previews ?? true);
+  setVal('flyoutRounding', cfg.flyout_rounding ?? 18);
+  setVal('flyoutPreviewDelay', cfg.flyout_preview_delay_ms ?? 140);
 
   ensureCustomCurveArray();
   applyTranslations();
@@ -3572,6 +3698,15 @@ function bindEvents() {
   bindRange('animSpeed', 'animation_speed_ms');
   bindRange('refreshRate', 'refresh_rate_ms');
   bindRange('batteryRefreshRate', 'on_battery_refresh_ms');
+  bindRange('flyoutRounding', 'flyout_rounding');
+  bindRange('flyoutPreviewDelay', 'flyout_preview_delay_ms');
+
+  document.querySelectorAll('#flyoutTestPills [data-flyout]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      post({ type: 'open_flyout', kind: btn.dataset.flyout });
+    });
+  });
+  bindPillArrowNav(document.getElementById('flyoutTestPills'), '.fps-pill');
 
   // Tint color
   document.getElementById('styleHex').addEventListener('input', e => {
@@ -3609,6 +3744,13 @@ function bindEvents() {
   bindCheck('hideSecTray', 'hide_secondary_tray');
   bindCheck('pauseFullscreen', 'pause_on_fullscreen');
   bindCheck('showTrayIcon', 'show_tray_icon');
+  bindCheck('flyoutVolume', 'flyout_volume');
+  bindCheck('flyoutClock', 'flyout_clock');
+  bindCheck('flyoutNetwork', 'flyout_network');
+  bindCheck('flyoutTrayOverflow', 'flyout_tray_overflow');
+  bindCheck('flyoutLanguage', 'flyout_language');
+  bindCheck('flyoutStart', 'flyout_start');
+  bindCheck('flyoutPreviews', 'flyout_previews');
 
   // Interactive custom curve editor
   bindCurveEditor();

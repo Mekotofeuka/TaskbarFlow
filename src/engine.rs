@@ -1,5 +1,6 @@
 use crate::config::{Config, EngineTelemetry, MonitorTelemetry, TaskbarStyleMode};
 use crate::easings;
+use crate::flyouts::FlyoutHandle;
 use crate::hook_bridge::{HookBridge, TaskbarPolicySpec};
 use crate::liquid_glass::{GlassPill, GlassUpdate, LiquidGlassManager};
 use crate::scheduler::AutostartStatus;
@@ -23,6 +24,7 @@ pub enum EngineCommand {
     ReenumerateTaskbars,
     RefreshAutostart,
     SetSessionLocked(bool),
+    OpenFlyout(String),
     RevertAndPause,
     Shutdown,
 }
@@ -162,6 +164,7 @@ fn run_engine(
     let mut taskbars: HashMap<u64, TaskbarState> = HashMap::new();
     let mut glass = LiquidGlassManager::new();
     let mut tray_mirror = TrayMirrorHandle::new();
+    let flyouts = FlyoutHandle::spawn(cfg.clone());
     let mut hook = HookBridge::new();
     let mut cached_autostart = crate::scheduler::query_status();
     let mut cached_legacy_running = win32_api::is_legacy_taskbarx_running();
@@ -234,6 +237,7 @@ fn run_engine(
                     &mut taskbars,
                     &mut glass,
                     &mut tray_mirror,
+                    &flyouts,
                     &mut hook,
                     &mut cached_autostart,
                     &mut session_locked,
@@ -242,6 +246,7 @@ fn run_engine(
                 ) {
                     CmdAction::Continue => need_sync = true,
                     CmdAction::Exit => {
+                        flyouts.shutdown();
                         cleanup_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook);
                         tray_mirror.shutdown();
                         return;
@@ -257,6 +262,7 @@ fn run_engine(
                         &mut taskbars,
                         &mut glass,
                         &mut tray_mirror,
+                        &flyouts,
                         &mut hook,
                         &mut cached_autostart,
                         &mut session_locked,
@@ -265,6 +271,7 @@ fn run_engine(
                     ) {
                         CmdAction::Continue => need_sync = true,
                         CmdAction::Exit => {
+                            flyouts.shutdown();
                             cleanup_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook);
                             tray_mirror.shutdown();
                             return;
@@ -277,6 +284,7 @@ fn run_engine(
                             &mut taskbars,
                             &mut glass,
                             &mut tray_mirror,
+                            &flyouts,
                             &mut hook,
                             &mut cached_autostart,
                             &mut session_locked,
@@ -285,6 +293,7 @@ fn run_engine(
                         ) {
                             CmdAction::Continue => {}
                             CmdAction::Exit => {
+                                flyouts.shutdown();
                                 cleanup_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook);
                                 tray_mirror.shutdown();
                                 return;
@@ -302,6 +311,7 @@ fn run_engine(
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
+                    flyouts.shutdown();
                     cleanup_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook);
                     tray_mirror.shutdown();
                     return;
@@ -360,6 +370,10 @@ fn run_engine(
         }
 
         if need_sync || force_style {
+            let prev_pos_sig: Vec<(u64, i32, i32)> = taskbars
+                .iter()
+                .map(|(&id, t)| (id, t.target_pos, t.target_span))
+                .collect();
             sync_all(
                 &mut taskbars,
                 &mut glass,
@@ -369,6 +383,15 @@ fn run_engine(
                 &cfg,
                 force_style,
             );
+            let pos_changed = prev_pos_sig.len() != taskbars.len()
+                || prev_pos_sig.iter().any(|&(id, pos, span)| {
+                    taskbars
+                        .get(&id)
+                        .is_none_or(|t| t.target_pos != pos || t.target_span != span)
+                });
+            if pos_changed {
+                flyouts.notify_rects_dirty();
+            }
             last_full_sync = Instant::now();
         } else if live_glass_only {
             refresh_live_glass_only(&taskbars, &mut glass, &cfg, on_battery);
@@ -376,6 +399,9 @@ fn run_engine(
 
         if taskbars.values().any(|t| t.anim_start.is_some()) {
             step_animations(&mut taskbars, &mut glass, &cfg, on_battery);
+            if !taskbars.values().any(|t| t.anim_start.is_some()) {
+                flyouts.notify_rects_dirty();
+            }
             win32_api::dwm_flush();
         } else if last_telemetry_push.elapsed() >= Duration::from_millis(750) {
             let ui_open = win32_api::is_studio_ui_open();
@@ -420,6 +446,7 @@ fn handle_cmd(
     taskbars: &mut HashMap<u64, TaskbarState>,
     glass: &mut LiquidGlassManager,
     tray_mirror: &mut TrayMirrorHandle,
+    flyouts: &FlyoutHandle,
     hook: &mut HookBridge,
     cached_autostart: &mut AutostartStatus,
     session_locked: &mut bool,
@@ -434,6 +461,7 @@ fn handle_cmd(
             let segments_or_round_off = (cfg.taskbar_segments && !new_cfg.taskbar_segments)
                 || (cfg.taskbar_rounding > 0 && new_cfg.taskbar_rounding == 0);
             *cfg = new_cfg;
+            flyouts.update_config(cfg.clone());
             if style_turned_off {
                 hook.clear_policies();
                 for tb in taskbars.values_mut() {
@@ -467,6 +495,7 @@ fn handle_cmd(
         }
         EngineCommand::TrayNotifyChanged => {
             tray_mirror.notify_tray_changed();
+            flyouts.notify_rects_dirty();
             // Re-sync toolbar geometry immediately when TrayNotifyWnd resizes if enabled.
             if cfg.fix_toolbars_on_tray_change {
                 for tb in taskbars.values_mut() {
@@ -482,6 +511,7 @@ fn handle_cmd(
         EngineCommand::ReenumerateTaskbars => {
             taskbars.clear();
             glass.invalidate_wallpaper();
+            flyouts.notify_rects_dirty();
             *need_reenum = true;
             *force_style = true;
             CmdAction::Continue
@@ -500,8 +530,13 @@ fn handle_cmd(
             }
             CmdAction::Continue
         }
+        EngineCommand::OpenFlyout(kind) => {
+            let _ = flyouts.open_by_name(&kind);
+            CmdAction::Continue
+        }
         EngineCommand::RevertAndPause => {
             cfg.paused = true;
+            flyouts.update_config(cfg.clone());
             glass.clear_all();
             tray_mirror.clear_all();
             hook.clear_policies();

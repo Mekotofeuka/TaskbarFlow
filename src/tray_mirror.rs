@@ -2024,6 +2024,39 @@ fn forward_click(
             _ => SlotKey::Other { x_bucket: lx / 16 },
         };
 
+        // Route primary left-clicks on secondary mirrored tray into our Liquid Flyouts unless Shift is held.
+        let shift_held = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                i32::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0),
+            ) < 0
+        };
+        if matches!(kind, ClickKind::Left) && !shift_held {
+            let handled = match cls.as_str() {
+                "Button" => crate::flyouts::try_open_from_mirror(
+                    crate::flyouts::FlyoutKind::TrayOverflow,
+                    click_x,
+                    click_y,
+                ),
+                "TrayClockWClass" => crate::flyouts::try_open_from_mirror(
+                    crate::flyouts::FlyoutKind::Clock,
+                    click_x,
+                    click_y,
+                ),
+                "InputIndicatorButton" | "TrayInputIndicatorWClass" => crate::flyouts::try_open_from_mirror(
+                    crate::flyouts::FlyoutKind::Language,
+                    click_x,
+                    click_y,
+                ),
+                "ToolbarWindow32" => crate::flyouts::try_open_tray_icon_from_mirror(
+                    src_x, src_y, click_x, click_y,
+                ),
+                _ => false,
+            };
+            if handled {
+                return;
+            }
+        }
+
         // Handle repeat-click toggle close & cross-dismiss before opening any new flyout/menu.
         if matches!(kind, ClickKind::Left | ClickKind::Right) {
             match decide_click_action(&slot_key, &mouse_down_popups, mouse_down_active.as_ref()) {

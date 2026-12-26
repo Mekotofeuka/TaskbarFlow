@@ -84,6 +84,7 @@ struct TaskbarState {
     last_effective_style: TaskbarStyleMode,
     last_target_opacity: u8,
     last_applied_style: Option<(TaskbarStyleMode, crate::config::RgbaColor)>,
+    composition_synced: bool,
     last_opacity: Option<u8>,
     last_region_sig: Option<RegionSig>,
     region_initialized: bool,
@@ -526,6 +527,9 @@ fn handle_cmd(
                 tray_mirror.clear_all();
             } else {
                 glass.invalidate_wallpaper();
+                for tb in taskbars.values_mut() {
+                    tb.composition_synced = false;
+                }
                 *force_style = true;
             }
             CmdAction::Continue
@@ -605,6 +609,7 @@ fn discover_taskbars(taskbars: &mut HashMap<u64, TaskbarState>) {
                 last_effective_style: TaskbarStyleMode::Default,
                 last_target_opacity: 100,
                 last_applied_style: None,
+                composition_synced: false,
                 last_opacity: None,
                 last_region_sig: None,
                 region_initialized: false,
@@ -737,6 +742,7 @@ fn sync_all(
                 if tb.last_applied_style.is_some_and(|(m, _)| m != TaskbarStyleMode::Default) {
                     win32_api::reset_taskbar_composition(tb.tray_hwnd);
                 }
+                tb.composition_synced = false;
             } else if effective_style == TaskbarStyleMode::LiquidGlass {
                 // Keep Shell_TrayWnd transparent so icons float cleanly over our optical glass lens.
                 win32_api::apply_accent_style(
@@ -885,6 +891,20 @@ fn sync_all(
                 render_span,
                 primary_tray_w,
             );
+        }
+
+        // On Windows 10, Explorer's primary Shell_TrayWnd can stay solid black after an external
+        // SetWindowCompositionAttribute until Explorer itself rebuilds its DWM backdrop (e.g. when
+        // a maximized window restores). Triggering WM_DWMCOMPOSITIONCHANGED once our WCA hook is
+        // active and the taskbar is exposed forces CTray to rebuild synchronously with zero flicker.
+        if effective_style != TaskbarStyleMode::Default
+            && !autohidden
+            && !tb.fullscreen_covered
+            && !tb.composition_synced
+            && hook.diagnostics().status == "active"
+        {
+            win32_api::notify_composition_changed(tb.tray_hwnd);
+            tb.composition_synced = true;
         }
 
         if effective_style == TaskbarStyleMode::LiquidGlass && !autohidden && !tb.fullscreen_covered {
@@ -1392,6 +1412,7 @@ fn revert_positions_and_styles(taskbars: &mut HashMap<u64, TaskbarState>) {
             }
         }
         tb.last_applied_style = None;
+        tb.composition_synced = false;
         tb.last_opacity = None;
         tb.last_region_sig = None;
         tb.last_hide_start = Some(false);

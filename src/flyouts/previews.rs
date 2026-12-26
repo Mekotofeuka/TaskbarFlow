@@ -304,6 +304,10 @@ fn fit_thumbnail_aspect(ht: isize, dst: RECT) -> RECT {
     }
 }
 
+pub(crate) fn is_taskbar_root_class(cls: &str) -> bool {
+    matches!(cls, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
 /// Fast kernel-side check that screen point `(sx, sy)` is uncovered on a Windows taskbar surface.
 pub fn is_point_on_taskbar_surface(sx: i32, sy: i32) -> bool {
     // SAFETY: Standard Win32 non-blocking hit-test.
@@ -314,7 +318,7 @@ pub fn is_point_on_taskbar_surface(sx: i32, sy: i32) -> bool {
         }
         let root = GetAncestor(hit, GA_ROOT);
         let root_cls = win32_api::get_class_name(if root.is_invalid() { hit } else { root });
-        matches!(root_cls.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+        is_taskbar_root_class(&root_cls)
     }
 }
 

@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-    GetMonitorInfoW, HGDIOBJ, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
-    RGN_OR, SetWindowRgn,
+    GetMonitorInfoW, GetWindowRgnBox, HGDIOBJ, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
+    MonitorFromWindow, RGN_OR, SetWindowRgn,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -147,9 +147,14 @@ impl Drop for OwnedRegion {
 }
 
 pub fn clear_window_region(hwnd: HWND) {
-    // SAFETY: Passing None clears any custom window region and restores default shape.
+    // Skip SetWindowRgn(None, true) when no region is set so Explorer doesn't perform
+    // an unnecessary synchronous redraw on Shell_TrayWnd during startup.
+    // SAFETY: GetWindowRgnBox returns 0 (ERROR) when `hwnd` has no custom region.
     unsafe {
-        let _ = SetWindowRgn(hwnd, None, true);
+        let mut box_rect = RECT::default();
+        if GetWindowRgnBox(hwnd, &mut box_rect).0 != 0 {
+            let _ = SetWindowRgn(hwnd, None, true);
+        }
     }
 }
 

@@ -191,6 +191,24 @@ impl HookRectSnapshot {
             taskbar: RectSlot::from_slice(&c.taskbar_rects),
         }
     }
+
+    fn hit_flyout(&self, pt: POINT) -> Option<FlyoutKind> {
+        if self.start.contains(pt) {
+            Some(FlyoutKind::StartMenu)
+        } else if self.clock.contains(pt) {
+            Some(FlyoutKind::Clock)
+        } else if self.chevron.contains(pt) {
+            Some(FlyoutKind::TrayOverflow)
+        } else if self.volume.contains(pt) {
+            Some(FlyoutKind::Volume)
+        } else if self.network.contains(pt) {
+            Some(FlyoutKind::Network)
+        } else if self.language.contains(pt) {
+            Some(FlyoutKind::Language)
+        } else {
+            None
+        }
+    }
 }
 
 /// Wait-free seqlock for `WH_MOUSE_LL` hit-test rectangles (<50ns read, zero mutex/RwLock contention).
@@ -2718,33 +2736,25 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
     // Wait-free seqlock snapshot for taskbar hit targets (0 locks, <50ns).
     if let Some(snap) = shared.hook_rects.try_read() {
         let shift_held = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
-        if msg_u32 == WM_LBUTTONDOWN && !shift_held {
-            let hit_kind = if snap.start.contains(pt) {
-                Some(FlyoutKind::StartMenu)
-            } else if snap.clock.contains(pt) {
-                Some(FlyoutKind::Clock)
-            } else if snap.chevron.contains(pt) {
-                Some(FlyoutKind::TrayOverflow)
-            } else if snap.volume.contains(pt) {
-                Some(FlyoutKind::Volume)
-            } else if snap.network.contains(pt) {
-                Some(FlyoutKind::Network)
-            } else if snap.language.contains(pt) {
-                Some(FlyoutKind::Language)
-            } else {
-                None
-            };
-
+        let hit_kind = if msg_u32 == WM_LBUTTONDOWN && !shift_held {
+            snap.hit_flyout(pt)
+        } else {
+            None
+        };
+        let in_taskbar = snap.taskbar.contains(pt);
+        // Verify Z-order surface only when a click lands in a taskbar rect so fullscreen
+        // apps/videos and overlapping windows never get intercepted by a hidden taskbar.
+        if (hit_kind.is_some() || in_taskbar) && previews::is_point_on_taskbar_surface(pt.x, pt.y) {
             if let Some(kind) = hit_kind
                 && try_open_from_mirror(kind, pt.x, pt.y)
             {
                 SUPPRESS_NEXT_LBUTTONUP.store(true, Ordering::Release);
                 return LRESULT(1);
             }
-        }
-        // Any click on the taskbar icon strip triggers a preview cooldown so previews never interfere with window activation.
-        if snap.taskbar.contains(pt) {
-            shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+            // Any click on the taskbar icon strip triggers a preview cooldown so previews never interfere with window activation.
+            if in_taskbar {
+                shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+            }
         }
     }
 
@@ -3065,6 +3075,7 @@ fn refresh_hit_rects(shared: &SharedFlyoutState) {
             cached.taskbar_rects.push(r);
         }
         if let Some(start) = win32_api::find_child_by_class(tray, "Start")
+            && unsafe { IsWindowVisible(start).as_bool() }
             && let Some(r) = win32_api::get_window_rect(start)
         {
             cached.start_rects.push(r);
@@ -3087,21 +3098,26 @@ fn refresh_hit_rects(shared: &SharedFlyoutState) {
                 .extend(win32_api::enumerate_tasklist_buttons(tl));
         }
         if is_primary {
-            if let Some(notify) = win32_api::find_child_by_class(tray, "TrayNotifyWnd") {
+            if let Some(notify) = win32_api::find_child_by_class(tray, "TrayNotifyWnd")
+                && unsafe { IsWindowVisible(notify).as_bool() }
+            {
                 if let Some(nr) = win32_api::get_window_rect(notify) {
                     cached.notify_rects.push(nr);
                 }
                 if let Some(clk) = win32_api::find_child_by_class(notify, "TrayClockWClass")
+                    && unsafe { IsWindowVisible(clk).as_bool() }
                     && let Some(r) = win32_api::get_window_rect(clk)
                 {
                     cached.clock_rects.push(r);
                 }
                 if let Some(chev) = win32_api::find_child_by_class(notify, "Button")
+                    && unsafe { IsWindowVisible(chev).as_bool() }
                     && let Some(r) = win32_api::get_window_rect(chev)
                 {
                     cached.chevron_rects.push(r);
                 }
                 if let Some(lang) = win32_api::find_child_by_class(notify, "TrayInputIndicatorWClass")
+                    && unsafe { IsWindowVisible(lang).as_bool() }
                     && let Some(r) = win32_api::get_window_rect(lang)
                 {
                     cached.language_rects.push(r);
@@ -3116,6 +3132,7 @@ fn refresh_hit_rects(shared: &SharedFlyoutState) {
                 }
             }
         } else if let Some(clk) = win32_api::find_child_by_class(tray, "ClockButton")
+            && unsafe { IsWindowVisible(clk).as_bool() }
             && let Some(r) = win32_api::get_window_rect(clk)
         {
             cached.clock_rects.push(r);
@@ -3280,5 +3297,21 @@ mod tests {
         assert_eq!(FlyoutKind::from_name("lang"), Some(FlyoutKind::Language));
         assert_eq!(FlyoutKind::from_name("start"), Some(FlyoutKind::StartMenu));
         assert_eq!(FlyoutKind::from_name("unknown"), None);
+    }
+
+    #[test]
+    fn hook_snapshot_hit_flyout_and_surface_class_guard() {
+        let mut cached = CachedHitRects::default();
+        cached.volume_rects.push(RECT { left: 1780, top: 1040, right: 1810, bottom: 1080 });
+        cached.clock_rects.push(RECT { left: 1840, top: 1040, right: 1910, bottom: 1080 });
+        let snap = HookRectSnapshot::from_cached(&cached);
+        assert_eq!(snap.hit_flyout(POINT { x: 1795, y: 1060 }), Some(FlyoutKind::Volume));
+        assert_eq!(snap.hit_flyout(POINT { x: 1875, y: 1060 }), Some(FlyoutKind::Clock));
+        assert_eq!(snap.hit_flyout(POINT { x: 960, y: 540 }), None);
+
+        assert!(previews::is_taskbar_root_class("Shell_TrayWnd"));
+        assert!(previews::is_taskbar_root_class("Shell_SecondaryTrayWnd"));
+        assert!(!previews::is_taskbar_root_class("Chrome_WidgetWin_1"));
+        assert!(!previews::is_taskbar_root_class("TaskbarFlow_TrayMirror"));
     }
 }

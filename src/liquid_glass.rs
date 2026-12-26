@@ -478,39 +478,17 @@ impl LiquidGlassManager {
                 let blur_r = usize::from(key.blur);
                 if blur_r == 0 {
                     ov.tmp_buf.copy_from_slice(&ov.src_buf);
-                } else if key.segmented && !key.pills.is_empty() {
-                    let margin = usize::from(key.refraction) + blur_r + 4;
-                    let mut spans: Vec<(usize, usize)> = key
-                        .pills
-                        .iter()
-                        .filter_map(|p| {
-                            let s = (p.x1.max(0) as usize).saturating_sub(margin);
-                            let e = ((p.x2.max(0) as usize) + margin).min(w as usize);
-                            (e > s).then_some((s, e))
-                        })
-                        .collect();
-                    spans.sort_unstable_by_key(|&(s, _)| s);
-                    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-                    for (s, e) in spans {
-                        if let Some(last) = merged.last_mut()
-                            && s <= last.1
-                        {
-                            last.1 = last.1.max(e);
-                        } else {
-                            merged.push((s, e));
-                        }
-                    }
-                    separable_box_blur_spans(
+                } else {
+                    // Blur the entire strip so cached `tmp_buf` stays valid as segmented pills
+                    // animate or expand into new X ranges without sampling zeroed pixels.
+                    separable_box_blur(
                         &ov.src_buf,
                         &mut ov.tmp_buf,
                         &mut ov.out_buf,
                         w as usize,
                         h as usize,
                         blur_r,
-                        &merged,
                     );
-                } else {
-                    separable_box_blur(&ov.src_buf, &mut ov.tmp_buf, &mut ov.out_buf, w as usize, h as usize, blur_r);
                 }
                 ov.blurred_valid = true;
                 ov.last_blur = key.blur;
@@ -1278,88 +1256,10 @@ fn sample_bilinear_ch(buf: &[u8], w: usize, fx: f32, fy: f32, ch: usize) -> f32 
     top * (1.0 - ty) + bot * ty
 }
 
-fn separable_box_blur_spans(
-    src: &[u8],
-    dst: &mut [u8],
-    scratch: &mut [u8],
-    w: usize,
-    h: usize,
-    r: usize,
-    spans: &[(usize, usize)],
-) {
-    let r = r.min(12);
-    if w == 0 || h == 0 || r == 0 || spans.is_empty() {
+fn separable_box_blur(src: &[u8], dst: &mut [u8], scratch: &mut [u8], w: usize, h: usize, r: usize) {
+    if w == 0 || h == 0 {
         return;
     }
-    let diam = (r * 2 + 1) as u32;
-    for &(sx0, sx1) in spans {
-        let sx1 = sx1.min(w);
-        if sx1 <= sx0 {
-            continue;
-        }
-        for y in 0..h {
-            let row = y * w;
-            let mut sb = 0u32;
-            let mut sg = 0u32;
-            let mut sr = 0u32;
-            for k in -(r as isize)..=(r as isize) {
-                let cx = (sx0 as isize + k).clamp(0, (w - 1) as isize) as usize;
-                let idx = (row + cx) * 4;
-                sb += u32::from(src[idx]);
-                sg += u32::from(src[idx + 1]);
-                sr += u32::from(src[idx + 2]);
-            }
-            for x in sx0..sx1 {
-                let o = (row + x) * 4;
-                scratch[o] = (sb / diam) as u8;
-                scratch[o + 1] = (sg / diam) as u8;
-                scratch[o + 2] = (sr / diam) as u8;
-                scratch[o + 3] = 255;
-
-                let rem_x = x.saturating_sub(r);
-                let add_x = (x + r + 1).min(w - 1);
-                let ri = (row + rem_x) * 4;
-                let ai = (row + add_x) * 4;
-                sb = sb + u32::from(src[ai]) - u32::from(src[ri]);
-                sg = sg + u32::from(src[ai + 1]) - u32::from(src[ri + 1]);
-                sr = sr + u32::from(src[ai + 2]) - u32::from(src[ri + 2]);
-            }
-        }
-        for x in sx0..sx1 {
-            let mut sb = 0u32;
-            let mut sg = 0u32;
-            let mut sr = 0u32;
-            for dy in 0..=r {
-                let sy = dy.min(h - 1);
-                let idx = (sy * w + x) * 4;
-                sb += u32::from(scratch[idx]);
-                sg += u32::from(scratch[idx + 1]);
-                sr += u32::from(scratch[idx + 2]);
-            }
-            let top_i = x * 4;
-            sb += u32::from(scratch[top_i]) * r as u32;
-            sg += u32::from(scratch[top_i + 1]) * r as u32;
-            sr += u32::from(scratch[top_i + 2]) * r as u32;
-            for y in 0..h {
-                let o = (y * w + x) * 4;
-                dst[o] = (sb / diam) as u8;
-                dst[o + 1] = (sg / diam) as u8;
-                dst[o + 2] = (sr / diam) as u8;
-                dst[o + 3] = 255;
-
-                let add_y = (y + r + 1).min(h - 1);
-                let sub_y = y.saturating_sub(r);
-                let ia = (add_y * w + x) * 4;
-                let is = (sub_y * w + x) * 4;
-                sb = sb + u32::from(scratch[ia]) - u32::from(scratch[is]);
-                sg = sg + u32::from(scratch[ia + 1]) - u32::from(scratch[is + 1]);
-                sr = sr + u32::from(scratch[ia + 2]) - u32::from(scratch[is + 2]);
-            }
-        }
-    }
-}
-
-fn separable_box_blur(src: &[u8], dst: &mut [u8], scratch: &mut [u8], w: usize, h: usize, r: usize) {
     let r = r.min(12);
     let diam = (r * 2 + 1) as u32;
 
@@ -2041,5 +1941,40 @@ mod tests {
         assert!(should_recapture_overlap(&sig_a, &sig_b, true, Duration::from_millis(250), false));
         assert!(should_recapture_overlap(&sig_a, &[], true, Duration::from_millis(10), false));
         assert!(!should_recapture_overlap(&[], &[], true, Duration::from_secs(10), false));
+    }
+
+    #[test]
+    fn full_strip_blur_keeps_moved_pill_non_black() {
+        let (w, h) = (400usize, 40usize);
+        let mut src = vec![0u8; w * h * 4];
+        for px in src.chunks_exact_mut(4) {
+            px.copy_from_slice(&[60, 120, 40, 255]); // BGRA teal backdrop
+        }
+        let mut tmp = vec![0u8; w * h * 4];
+        let mut out = vec![0u8; w * h * 4];
+        separable_box_blur(&src, &mut tmp, &mut out, w, h, 4);
+
+        // Render a segmented pill moved into the middle of the strip without re-blurring.
+        let key = GlassRenderKey {
+            rect: (0, 0, w as i32, h as i32),
+            pills: vec![GlassPill {
+                x1: 140,
+                y1: 1,
+                x2: 260,
+                y2: 39,
+                radius: 12,
+            }],
+            segmented: true,
+            refraction: 10,
+            dispersion: 8,
+            blur: 4,
+            specular: 40,
+            tint: RgbaColor { r: 0, g: 0, b: 0, a: 0 },
+            opacity: 100,
+        };
+        render_liquid_glass_pixels(&tmp, &mut out, w, h, &key);
+        let mid = (20 * w + 200) * 4;
+        assert!(out[mid + 1] > 80, "expected green glass core, got BGRA={:?}", &out[mid..mid + 4]);
+        assert_eq!(out[mid + 3], 255);
     }
 }

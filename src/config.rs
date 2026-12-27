@@ -120,6 +120,8 @@ pub struct Config {
     pub flyout_previews: bool,
     pub flyout_rounding: i32,
     pub flyout_preview_delay_ms: u32,
+    pub start_apps_view: String,
+    pub start_apps_sort: String,
 }
 
 impl Default for Config {
@@ -181,6 +183,8 @@ impl Default for Config {
             flyout_previews: true,
             flyout_rounding: 18,
             flyout_preview_delay_ms: 140,
+            start_apps_view: "all".to_string(),
+            start_apps_sort: "az".to_string(),
         }
     }
 }
@@ -238,6 +242,15 @@ impl Config {
         self.night_light_brightness = self.night_light_brightness.clamp(40, 100);
         self.flyout_rounding = self.flyout_rounding.clamp(0, 32);
         self.flyout_preview_delay_ms = self.flyout_preview_delay_ms.clamp(0, 1000);
+        if !matches!(
+            self.start_apps_view.as_str(),
+            "all" | "frequent" | "recent" | "folders" | "shortcuts" | "system"
+        ) {
+            self.start_apps_view = "all".to_string();
+        }
+        if !matches!(self.start_apps_sort.as_str(), "az" | "za" | "freq") {
+            self.start_apps_sort = "az".to_string();
+        }
         if self.ui_lang != "ru" && self.ui_lang != "en" {
             self.ui_lang = default_ui_lang();
         }

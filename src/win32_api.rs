@@ -1,7 +1,7 @@
 use crate::config::{RgbaColor, TaskbarStyleMode};
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush,
@@ -10,8 +10,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
     GetMonitorInfoW, GetWindowRgnBox, HGDIOBJ, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
-    MonitorFromWindow, RGN_OR, SetWindowRgn,
+    MonitorFromPoint, MonitorFromWindow, RGN_OR, SetWindowRgn,
 };
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -26,22 +27,24 @@ use windows::Win32::UI::Accessibility::{
     AccessibleChildren, AccessibleObjectFromWindow, IAccessible,
 };
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::Win32::UI::Shell::{
+    ITaskbarList2, SetCurrentProcessExplicitAppUserModelID, TaskbarList,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, DisableProcessWindowsGhosting,
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GCLP_HBRBACKGROUND, GW_HWNDNEXT,
     GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
     GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
-    IDI_APPLICATION, IMAGE_ICON, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    IDI_APPLICATION, IMAGE_ICON, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, LoadIconW, LoadImageW, MSG, MSGFLT_ALLOW, OBJID_CLIENT,
-    PM_REMOVE, PeekMessageW, PostMessageW, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_SHOW,
-    SW_SHOWMAXIMIZED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TranslateMessage, WINDOWPLACEMENT,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_DWMCOMPOSITIONCHANGED, WM_SETICON, WM_THEMECHANGED,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_VISIBLE,
+    PM_REMOVE, PeekMessageW, PostMessageW, SM_CXICON, SM_CXSMICON, SW_HIDE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TranslateMessage,
+    WINDOWPLACEMENT, WM_DWMCOLORIZATIONCOLORCHANGED, WM_DWMCOMPOSITIONCHANGED, WM_SETICON,
+    WM_THEMECHANGED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
 
@@ -368,6 +371,13 @@ pub fn is_taskbar_autohidden(tray_hwnd: HWND, tray_rect: RECT) -> bool {
     vis_w <= 6 || vis_h <= 6
 }
 
+pub fn is_window_visible(hwnd: HWND) -> bool {
+    if !is_valid_window(hwnd) {
+        return false;
+    }
+    unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
 pub fn set_window_visible(hwnd: HWND, visible: bool) {
     if !is_valid_window(hwnd) {
         return;
@@ -647,7 +657,21 @@ fn is_shell_flyout_class(cls: &str) -> bool {
             | "Xaml_WindowedPopupClass"
             | "Shell_InputSwitchTopLevelWindow"
             | "TaskListThumbnailWnd"
+            | "TaskbarFlow_LiquidFlyout"
     )
+}
+
+/// Returns the `Shell_TrayWnd` or `Shell_SecondaryTrayWnd` on the monitor containing `(x, y)`.
+pub fn find_taskbar_for_point(x: i32, y: i32) -> Option<HWND> {
+    // SAFETY: Standard read-only Win32 monitor lookup.
+    let target_mon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    if target_mon.is_invalid() {
+        return None;
+    }
+    enumerate_taskbar_windows()
+        .into_iter()
+        .map(|(hwnd, _)| hwnd)
+        .find(|&hwnd| unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } == target_mon)
 }
 
 pub fn is_window_topmost(hwnd: HWND) -> bool {
@@ -656,10 +680,10 @@ pub fn is_window_topmost(hwnd: HWND) -> bool {
 }
 
 pub fn is_above_in_zorder(upper: HWND, lower: HWND) -> bool {
-    // SAFETY: Walks Z-order upwards from `lower` via `GW_HWNDPREV`.
+    // SAFETY: Walks Z-order upwards from `lower` via `GW_HWNDPREV` (demoted taskbar can sit >300 deep).
     unsafe {
         let mut cur = lower;
-        for _ in 0..64 {
+        for _ in 0..512 {
             match GetWindow(cur, GW_HWNDPREV) {
                 Ok(prev) if !prev.is_invalid() => {
                     if prev == upper {
@@ -674,12 +698,79 @@ pub fn is_above_in_zorder(upper: HWND, lower: HWND) -> bool {
     }
 }
 
+/// Notifies Windows Shell's `CGlobalRudeWindowManager` via `ITaskbarList2::MarkFullscreenWindow`
+/// whether `hwnd` should suppress the taskbar's topmost state.
+pub fn mark_fullscreen_window(hwnd: HWND, fullscreen: bool) -> bool {
+    if !is_valid_window(hwnd) {
+        return false;
+    }
+    // SAFETY: Caller threads (engine and flyout UI) initialize STA COM at startup.
+    unsafe {
+        let Ok(tbl) = CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        if tbl.HrInit().is_err() {
+            return false;
+        }
+        tbl.MarkFullscreenWindow(hwnd, fullscreen).is_ok()
+    }
+}
+
+/// Returns visible, non-cloaked top-level windows currently covering `tray_hwnd`'s monitor
+/// in true-fullscreen geometry (candidates tracked by Windows' `CGlobalRudeWindowManager`).
+pub fn find_fullscreen_windows_on_monitor(tray_hwnd: HWND) -> Vec<HWND> {
+    let mut out = Vec::new();
+    if !is_valid_window(tray_hwnd) {
+        return out;
+    }
+    let Some(mon) = monitor_info_for_window(tray_hwnd) else {
+        return out;
+    };
+    let skip_ex =
+        WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+    // SAFETY: Read-only top-level Z-order enumeration and geometry checks.
+    unsafe {
+        let Ok(mut cur) = GetTopWindow(None) else {
+            return out;
+        };
+        for _ in 0..256 {
+            if cur.is_invalid() {
+                break;
+            }
+            if cur != tray_hwnd && IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
+                let mut r = RECT::default();
+                if GetWindowRect(cur, &mut r).is_ok()
+                    && rect_intersects_interior(r, mon.bounds, 16)
+                {
+                    let cls = get_class_name(cur);
+                    if !is_shell_or_desktop_class(&cls) && !is_shell_flyout_class(&cls) {
+                        let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+                        if (ex & skip_ex) == 0
+                            && !is_window_cloaked(cur)
+                            && is_window_true_fullscreen(cur, r, &mon)
+                        {
+                            out.push(cur);
+                        }
+                    }
+                }
+            }
+            match GetWindow(cur, GW_HWNDNEXT) {
+                Ok(next) if !next.is_invalid() => cur = next,
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
 /// Demotes `tray_hwnd` directly behind `behind_hwnd` without stealing focus or blocking Explorer.
 pub fn demote_window_behind(tray_hwnd: HWND, behind_hwnd: HWND) {
     if !is_valid_window(tray_hwnd) || !is_valid_window(behind_hwnd) {
         return;
     }
-    // SAFETY: SWP_ASYNCWINDOWPOS avoids cross-process deadlock on Explorer's taskbar thread.
+    // SAFETY: SWP_NOSENDCHANGING bypasses Explorer CTray's WM_WINDOWPOSCHANGING veto;
+    // SWP_ASYNCWINDOWPOS avoids cross-process deadlock on Explorer's taskbar thread.
     unsafe {
         let _ = SetWindowPos(
             tray_hwnd,
@@ -688,7 +779,7 @@ pub fn demote_window_behind(tray_hwnd: HWND, behind_hwnd: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS,
         );
     }
 }
@@ -698,7 +789,13 @@ pub fn promote_window_topmost(tray_hwnd: HWND) {
     if !is_valid_window(tray_hwnd) {
         return;
     }
-    // SAFETY: SWP_ASYNCWINDOWPOS avoids cross-process deadlock on Explorer's taskbar thread.
+    // SAFETY: SWP_NOSENDCHANGING bypasses Explorer CTray's RudeApp WM_WINDOWPOSCHANGING veto.
+    // Run synchronously when Explorer is responsive so WS_EX_TOPMOST is committed before return
+    // (SWP_ASYNCWINDOWPOS queues below SendMessage and can race with LiquidGlass/RudeApp checks).
+    let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+    if is_hung_window(tray_hwnd) {
+        flags |= SWP_ASYNCWINDOWPOS;
+    }
     unsafe {
         let _ = SetWindowPos(
             tray_hwnd,
@@ -707,7 +804,7 @@ pub fn promote_window_topmost(tray_hwnd: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            flags,
         );
     }
 }
@@ -747,6 +844,13 @@ fn is_true_fullscreen_rect(rect: RECT, bounds: RECT, work: RECT) -> bool {
     covers_monitor && !is_just_work_area
 }
 
+fn is_window_true_fullscreen(hwnd: HWND, rect: RECT, mon: &MonitorInfo) -> bool {
+    let ext = get_extended_frame_bounds(hwnd).unwrap_or(rect);
+    is_true_fullscreen_rect(ext, mon.bounds, mon.work)
+        || (unsafe { !IsZoomed(hwnd).as_bool() }
+            && is_true_fullscreen_rect(rect, mon.bounds, mon.work))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarFullscreenState {
     None,
@@ -784,9 +888,9 @@ pub fn inspect_taskbar_fullscreen(tray_hwnd: HWND) -> TaskbarFullscreenState {
             if IsWindowVisible(fg).as_bool()
                 && !IsIconic(fg).as_bool()
                 && !is_window_cloaked(fg)
-                && let Some(fg_ext) = get_extended_frame_bounds(fg)
-                && rect_center_in(fg_ext, mon.bounds)
-                && !is_true_fullscreen_rect(fg_ext, mon.bounds, mon.work)
+                && let Some(fg_rect) = get_window_rect(fg)
+                && rect_center_in(fg_rect, mon.bounds)
+                && !is_window_true_fullscreen(fg, fg_rect, &mon)
             {
                 return TaskbarFullscreenState::None;
             }
@@ -818,8 +922,7 @@ pub fn inspect_taskbar_fullscreen(tray_hwnd: HWND) -> TaskbarFullscreenState {
                     } else if !is_shell_or_desktop_class(&cls) {
                         let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
                         if (ex & skip_ex) == 0 && !is_window_cloaked(cur) {
-                            let ext = get_extended_frame_bounds(cur).unwrap_or(r);
-                            if is_true_fullscreen_rect(ext, mon.bounds, mon.work) {
+                            if is_window_true_fullscreen(cur, r, &mon) {
                                 return if !seen_tray {
                                     TaskbarFullscreenState::CoveredBehind(cur)
                                 } else if has_reserved_work_area {
@@ -828,6 +931,7 @@ pub fn inspect_taskbar_fullscreen(tray_hwnd: HWND) -> TaskbarFullscreenState {
                                     TaskbarFullscreenState::None
                                 };
                             }
+                            let ext = get_extended_frame_bounds(cur).unwrap_or(r);
                             // A normal non-topmost app window stacked above any fullscreen window
                             // on this monitor means the user brought a desktop window in front.
                             if (ex & WS_EX_TOPMOST.0) == 0
@@ -1292,8 +1396,10 @@ mod tests {
         assert!(is_shell_flyout_class("Windows.UI.Core.CoreWindow"));
         assert!(is_shell_flyout_class("NotifyIconOverflowWindow"));
         assert!(is_shell_flyout_class("#32768"));
+        assert!(is_shell_flyout_class("TaskbarFlow_LiquidFlyout"));
         assert!(!is_shell_flyout_class("Chrome_WidgetWin_1"));
         assert!(is_shell_or_desktop_class("TaskbarFlow_TrayMirror"));
         assert!(is_shell_or_desktop_class("TaskbarFlow_LiquidGlass"));
+        assert!(is_shell_or_desktop_class("TaskbarFlow_LiquidFlyout"));
     }
 }

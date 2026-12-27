@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -31,24 +32,47 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HGDIOBJ, HPALETTE, ReleaseDC, SelectObject,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-    WICBitmapUseAlpha,
+    WICBitmapUseAlpha, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize, IPersistFile, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_ICONONLY, SLGP_RAWPATH, ShellLink,
+    ExtractIconExW, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHFILEINFOW,
+    SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SLGP_RAWPATH, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, HICON, PostMessageW, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
 };
+use windows::Win32::Foundation::GENERIC_READ;
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR};
 
 pub const WM_CMD_ICONS_READY: u32 = WM_APP + 57;
+const ICON_NOTIFY_BATCH_MAX: usize = 4;
+const ICON_NOTIFY_MAX_DELAY: Duration = Duration::from_millis(40);
+
+fn should_flush_icon_batch(batch_count: usize, elapsed: Duration) -> bool {
+    batch_count >= ICON_NOTIFY_BATCH_MAX
+        || (batch_count > 0 && elapsed >= ICON_NOTIFY_MAX_DELAY)
+}
+
+fn post_icons_ready(hwnd: &AtomicIsize, pending: &AtomicBool) {
+    let raw = hwnd.load(Ordering::Acquire);
+    if raw != 0 && !pending.swap(true, Ordering::AcqRel) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut c_void)),
+                WM_CMD_ICONS_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
 
 struct DecodedIcon {
     width: u32,
@@ -85,23 +109,24 @@ impl IconLoader {
                     if res_tx.send(((path, target_px), decoded)).is_err() {
                         break;
                     }
-                    // Coalesce burst requests into a single UI notification per batch.
+                    let mut batch_count = 1usize;
+                    let mut batch_start = Instant::now();
+                    // Flush incrementally so visible tiles appear immediately instead of waiting for all 90+ queued icons.
                     while let Ok((p2, px2)) = req_rx.try_recv() {
                         let d2 = decode_file_icon_pixels(&wic, &p2, px2);
                         if res_tx.send(((p2, px2), d2)).is_err() {
+                            batch_count = 0;
                             break;
                         }
-                    }
-                    let raw = worker_hwnd.load(Ordering::Acquire);
-                    if raw != 0 && !worker_pending.swap(true, Ordering::AcqRel) {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(raw as *mut c_void)),
-                                WM_CMD_ICONS_READY,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                        batch_count += 1;
+                        if should_flush_icon_batch(batch_count, batch_start.elapsed()) {
+                            post_icons_ready(&worker_hwnd, &worker_pending);
+                            batch_count = 0;
+                            batch_start = Instant::now();
                         }
+                    }
+                    if batch_count > 0 {
+                        post_icons_ready(&worker_hwnd, &worker_pending);
                     }
                 }
             }
@@ -989,28 +1014,74 @@ pub fn resolve_lnk_target(lnk_path: &str) -> Option<String> {
     None
 }
 
+/// Normalizes forward slashes to Windows backslashes so Shell/GDI APIs never fail on `/` paths
+/// (e.g. `.lnk` IconLocation written as `E:/folder/tdata/AyuGram-default.ico`).
+pub(crate) fn normalize_win_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.starts_with("shell:") {
+        trimmed.to_string()
+    } else {
+        trimmed.replace('/', "\\")
+    }
+}
+
 fn decode_file_icon_pixels(
     wic: &IWICImagingFactory,
     path: &str,
     target_px: u32,
 ) -> Option<DecodedIcon> {
-    if path.starts_with("shell:")
-        && let Some(px) = decode_shell_item_pixels(wic, path, target_px)
+    let norm = normalize_win_path(path);
+    if norm.starts_with("shell:") {
+        return decode_shell_item_pixels(wic, &norm, target_px, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            .or_else(|| decode_shell_item_pixels(wic, &norm, target_px, SIIGBF_BIGGERSIZEOK));
+    }
+
+    let candidates: Vec<(String, i32)> = if norm.to_ascii_lowercase().ends_with(".lnk") {
+        let mut cands = resolve_lnk_icon_candidates(&norm);
+        cands.push((norm.clone(), 0));
+        cands
+    } else {
+        vec![(norm, 0)]
+    };
+
+    for (cand, icon_idx) in candidates {
+        if let Some(px) = decode_candidate_icon_pixels(wic, &cand, icon_idx, target_px) {
+            return Some(px);
+        }
+    }
+    None
+}
+
+fn decode_candidate_icon_pixels(
+    wic: &IWICImagingFactory,
+    path: &str,
+    icon_idx: i32,
+    target_px: u32,
+) -> Option<DecodedIcon> {
+    let lower = path.to_ascii_lowercase();
+    if (lower.ends_with(".ico") || lower.ends_with(".png") || lower.ends_with(".bmp"))
+        && let Some(px) = decode_wic_image_file(wic, path, target_px)
     {
         return Some(px);
     }
 
-    let resolved_path = if path.to_ascii_lowercase().ends_with(".lnk") {
-        resolve_lnk_icon_source(path).unwrap_or_else(|| path.to_string())
-    } else {
-        path.to_string()
-    };
-
-    if let Some(px) = decode_shell_item_pixels(wic, &resolved_path, target_px) {
+    if icon_idx != 0
+        && let Some(px) = decode_extracted_icon_pixels(wic, path, icon_idx, target_px)
+    {
         return Some(px);
     }
 
-    let wide = HSTRING::from(resolved_path.as_str());
+    if let Some(px) = decode_shell_item_pixels(wic, path, target_px, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) {
+        return Some(px);
+    }
+
+    if (lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".ico"))
+        && let Some(px) = decode_extracted_icon_pixels(wic, path, icon_idx, target_px)
+    {
+        return Some(px);
+    }
+
+    let wide = HSTRING::from(path);
     let mut shfi = SHFILEINFOW::default();
     unsafe {
         let res = SHGetFileInfoW(
@@ -1026,6 +1097,122 @@ fn decode_file_icon_pixels(
         let px = decode_hicon_pixels(wic, shfi.hIcon, target_px);
         let _ = DestroyIcon(shfi.hIcon);
         px
+    }
+}
+
+fn decode_extracted_icon_pixels(
+    wic: &IWICImagingFactory,
+    path: &str,
+    icon_idx: i32,
+    target_px: u32,
+) -> Option<DecodedIcon> {
+    let wide = HSTRING::from(path);
+    let mut large = HICON::default();
+    unsafe {
+        let count = ExtractIconExW(PCWSTR(wide.as_ptr()), icon_idx, Some(&mut large), None, 1);
+        if count == 0 || large.is_invalid() {
+            return None;
+        }
+        let px = decode_hicon_pixels(wic, large, target_px);
+        let _ = DestroyIcon(large);
+        px
+    }
+}
+
+fn decode_wic_image_file(
+    wic: &IWICImagingFactory,
+    path: &str,
+    target_px: u32,
+) -> Option<DecodedIcon> {
+    let wide = HSTRING::from(path);
+    unsafe {
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame_count = decoder.GetFrameCount().unwrap_or(1).max(1);
+        // Pick the best matching frame from multi-size `.ico` files (closest >= target_px, or largest).
+        let mut best_idx = 0u32;
+        let mut best_score = i64::MAX;
+        for idx in 0..frame_count {
+            if let Ok(frame) = decoder.GetFrame(idx) {
+                let mut fw = 0u32;
+                let mut fh = 0u32;
+                if frame.GetSize(&mut fw, &mut fh).is_ok() && fw > 0 && fh > 0 {
+                    let dim = fw.max(fh) as i64;
+                    let tgt = target_px as i64;
+                    let score = if dim >= tgt {
+                        dim - tgt
+                    } else {
+                        10_000 + (tgt - dim)
+                    };
+                    if score < best_score {
+                        best_score = score;
+                        best_idx = idx;
+                    }
+                }
+            }
+        }
+        let frame = decoder.GetFrame(best_idx).ok()?;
+        let src: IWICBitmapSource = frame.cast().ok()?;
+        scale_wic_source_to_pbgra(wic, &src, target_px)
+    }
+}
+
+fn scale_wic_source_to_pbgra(
+    wic: &IWICImagingFactory,
+    src: &IWICBitmapSource,
+    target_px: u32,
+) -> Option<DecodedIcon> {
+    unsafe {
+        let mut bw = 0u32;
+        let mut bh = 0u32;
+        src.GetSize(&mut bw, &mut bh).ok()?;
+        if bw == 0 || bh == 0 {
+            return None;
+        }
+        let conv = wic.CreateFormatConverter().ok()?;
+        if bw != target_px || bh != target_px {
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(src, target_px, target_px, WICBitmapInterpolationModeFant)
+                .ok()?;
+            conv.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        } else {
+            conv.Initialize(
+                src,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        }
+        let stride = target_px * 4;
+        let mut bgra = vec![0u8; (stride * target_px) as usize];
+        conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+        // Reject completely transparent bitmaps so fallback sources get a chance.
+        if !bgra.chunks_exact(4).any(|p| p[3] > 8) {
+            return None;
+        }
+        Some(DecodedIcon {
+            width: target_px,
+            height: target_px,
+            bgra,
+        })
     }
 }
 
@@ -1084,12 +1271,21 @@ fn decode_hicon_pixels(
     }
 }
 
-fn resolve_lnk_icon_source(lnk_path: &str) -> Option<String> {
+fn resolve_lnk_icon_candidates(lnk_path: &str) -> Vec<(String, i32)> {
+    let mut out = Vec::new();
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let pf: IPersistFile = link.cast().ok()?;
+        let Ok(link): windows::core::Result<IShellLinkW> =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        else {
+            return out;
+        };
+        let Ok(pf): windows::core::Result<IPersistFile> = link.cast() else {
+            return out;
+        };
         let wide = HSTRING::from(lnk_path);
-        pf.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        if pf.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_err() {
+            return out;
+        }
 
         let mut icon_buf = [0u16; 520];
         let mut icon_idx = 0i32;
@@ -1097,9 +1293,9 @@ fn resolve_lnk_icon_source(lnk_path: &str) -> Option<String> {
             let len = icon_buf.iter().position(|&c| c == 0).unwrap_or(icon_buf.len());
             if len > 0 {
                 let s = String::from_utf16_lossy(&icon_buf[..len]);
-                let expanded = expand_env_vars(&s);
-                if std::path::Path::new(&expanded).exists() && icon_idx == 0 {
-                    return Some(expanded);
+                let expanded = normalize_win_path(&expand_env_vars(&s));
+                if !expanded.is_empty() && std::path::Path::new(&expanded).exists() {
+                    out.push((expanded, icon_idx));
                 }
             }
         }
@@ -1109,14 +1305,17 @@ fn resolve_lnk_icon_source(lnk_path: &str) -> Option<String> {
             let len = target_buf.iter().position(|&c| c == 0).unwrap_or(target_buf.len());
             if len > 0 {
                 let s = String::from_utf16_lossy(&target_buf[..len]);
-                let expanded = expand_env_vars(&s);
-                if std::path::Path::new(&expanded).exists() {
-                    return Some(expanded);
+                let expanded = normalize_win_path(&expand_env_vars(&s));
+                if !expanded.is_empty()
+                    && std::path::Path::new(&expanded).exists()
+                    && !out.iter().any(|(p, _)| p.eq_ignore_ascii_case(&expanded))
+                {
+                    out.push((expanded, 0));
                 }
             }
         }
     }
-    None
+    out
 }
 
 fn expand_env_vars(s: &str) -> String {
@@ -1139,6 +1338,7 @@ fn decode_shell_item_pixels(
     wic: &IWICImagingFactory,
     path: &str,
     target_px: u32,
+    flags: windows::Win32::UI::Shell::SIIGBF,
 ) -> Option<DecodedIcon> {
     unsafe {
         let wide = HSTRING::from(path);
@@ -1148,53 +1348,15 @@ fn decode_shell_item_pixels(
             cx: target_px as i32,
             cy: target_px as i32,
         };
-        let hbmp = factory.GetImage(sz, SIIGBF_ICONONLY).ok()?;
+        let hbmp = factory.GetImage(sz, flags).ok()?;
         if hbmp.is_invalid() {
             return None;
         }
         let wic_res = wic.CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUseAlpha);
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
         let wic_bmp = wic_res.ok()?;
-        let mut bw = 0u32;
-        let mut bh = 0u32;
-        wic_bmp.GetSize(&mut bw, &mut bh).ok()?;
-        if bw == 0 || bh == 0 {
-            return None;
-        }
-        let conv = wic.CreateFormatConverter().ok()?;
-        if bw != target_px || bh != target_px {
-            let scaler = wic.CreateBitmapScaler().ok()?;
-            scaler
-                .Initialize(&wic_bmp, target_px, target_px, WICBitmapInterpolationModeFant)
-                .ok()?;
-            conv.Initialize(
-                &scaler,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .ok()?;
-        } else {
-            conv.Initialize(
-                &wic_bmp,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .ok()?;
-        }
-        let stride = target_px * 4;
-        let mut bgra = vec![0u8; (stride * target_px) as usize];
-        conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
-        Some(DecodedIcon {
-            width: target_px,
-            height: target_px,
-            bgra,
-        })
+        let src: IWICBitmapSource = wic_bmp.cast().ok()?;
+        scale_wic_source_to_pbgra(wic, &src, target_px)
     }
 }
 
@@ -1251,5 +1413,60 @@ mod tests {
         let dark = ThemePalette::for_backdrop(&cfg, 35.0);
         assert!(bright.text.r < 0.2 && bright.text.g < 0.2, "bright glass needs dark ink");
         assert!(dark.text.r > 0.9 && dark.text.g > 0.9, "dark glass needs bright ink");
+    }
+
+    #[test]
+    fn normalize_win_path_converts_forward_slashes_preserving_shell_uris() {
+        assert_eq!(
+            normalize_win_path("E:/telegram_soft/tdata/AyuGram-default.ico"),
+            r"E:\telegram_soft\tdata\AyuGram-default.ico"
+        );
+        assert_eq!(
+            normalize_win_path("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        );
+    }
+
+    #[test]
+    fn icon_loader_flushes_incrementally_by_count_or_time() {
+        assert!(!should_flush_icon_batch(0, Duration::from_millis(100)));
+        assert!(!should_flush_icon_batch(3, Duration::from_millis(10)));
+        assert!(should_flush_icon_batch(4, Duration::from_millis(1)));
+        assert!(should_flush_icon_batch(1, Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn decode_file_icon_pixels_decodes_system_exe_and_existing_start_links() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let wic: IWICImagingFactory = unsafe {
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .expect("WIC factory")
+        };
+
+        let notepad = std::env::var("WINDIR")
+            .map(|w| format!(r"{w}\System32\notepad.exe"))
+            .unwrap_or_else(|_| r"C:\Windows\System32\notepad.exe".to_string());
+        let decoded = decode_file_icon_pixels(&wic, &notepad, 34)
+            .expect("notepad.exe icon must decode");
+        assert!(decoded.width > 0 && decoded.height > 0);
+        assert!(decoded.bgra.chunks_exact(4).any(|p| p[3] > 8));
+
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let programs = format!(r"{appdata}\Microsoft\Windows\Start Menu\Programs");
+            for name in ["AyuGram.lnk", "T3 Code (Nightly).lnk", "Tor Browser.lnk"] {
+                let p = format!(r"{programs}\{name}");
+                if std::path::Path::new(&p).exists() {
+                    let icon = decode_file_icon_pixels(&wic, &p, 34)
+                        .unwrap_or_else(|| panic!("{name} icon must decode cleanly"));
+                    assert!(icon.bgra.chunks_exact(4).any(|px| px[3] > 8));
+                }
+            }
+        }
+
+        unsafe {
+            CoUninitialize();
+        }
     }
 }

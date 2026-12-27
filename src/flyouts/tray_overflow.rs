@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, TextAlign};
 use crate::win32_api;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -14,10 +15,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::{TB_BUTTONCOUNT, TB_GETBUTTON, TB_GETBUTTONTEXTW};
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ASFW_ANY, FindWindowW, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW,
-    GetWindowThreadProcessId, HICON, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    WM_CONTEXTMENU, WM_GETICON, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
-    WM_RBUTTONUP,
+    ASFW_ANY, AllowSetForegroundWindow, CopyIcon, DestroyIcon, FindWindowW, GCLP_HICON,
+    GCLP_HICONSM, GetClassLongPtrW, GetWindowThreadProcessId, HICON, PostMessageW,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CONTEXTMENU, WM_GETICON, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows::core::PCWSTR;
 
@@ -27,7 +28,7 @@ const TILE_GAP: i32 = 8;
 const PAD: i32 = 14;
 const FOOTER_H: i32 = 24;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct OverflowIcon {
     pub owner_hwnd: HWND,
     pub uid: u32,
@@ -35,7 +36,23 @@ pub struct OverflowIcon {
     pub version: u32,
     pub tooltip: String,
     pub exe_path: String,
+    /// Raw handle reported by explorer's TRAYDATA (used only for change detection, never drawn directly).
+    raw_hicon: u64,
+    /// Process-owned copy via `CopyIcon` so dynamic apps (Proxifier, Telegram) recycling their HICON
+    /// never corrupt or swap icons across processes.
     pub hicon: HICON,
+}
+
+impl Drop for OverflowIcon {
+    fn drop(&mut self) {
+        if !self.hicon.is_invalid() {
+            // SAFETY: `self.hicon` is uniquely owned by this struct (created via `CopyIcon`).
+            unsafe {
+                let _ = DestroyIcon(self.hicon);
+            }
+            self.hicon = HICON::default();
+        }
+    }
 }
 
 pub struct TrayOverflowState {
@@ -46,9 +63,52 @@ pub struct TrayOverflowState {
 impl TrayOverflowState {
     pub fn refresh_new() -> Self {
         Self {
-            icons: read_overflow_icons(),
+            icons: read_overflow_icons(None),
             hover_idx: None,
         }
+    }
+
+    /// Re-reads the live hidden tray toolbar and updates icons in place.
+    /// Removes exited apps immediately (e.g. after right-click -> Close) and refreshes changed icons
+    /// without flickering to stale/recycled foreign HICONs. Returns `true` if anything changed.
+    pub fn refresh_live(&mut self) -> bool {
+        let old_sig: Vec<(isize, u32, u64, String)> = self
+            .icons
+            .iter()
+            .map(|ic| (ic.owner_hwnd.0 as isize, ic.uid, ic.raw_hicon, ic.tooltip.clone()))
+            .collect();
+
+        // Preserve existing owned HICON copies indexed by `(owner_hwnd, uid)` so unchanged or
+        // mid-NIM_MODIFY icons never flicker to a wrong or fallback `.exe` icon.
+        let mut prev_map: HashMap<(isize, u32), (u64, HICON)> =
+            HashMap::with_capacity(self.icons.len());
+        for ic in &mut self.icons {
+            let owned = std::mem::take(&mut ic.hicon);
+            prev_map.insert((ic.owner_hwnd.0 as isize, ic.uid), (ic.raw_hicon, owned));
+        }
+
+        let fresh = read_overflow_icons(Some(&mut prev_map));
+        // Destroy any leftover owned HICONs belonging to icons that exited.
+        for (_, (_, h)) in prev_map {
+            if !h.is_invalid() {
+                unsafe {
+                    let _ = DestroyIcon(h);
+                }
+            }
+        }
+
+        let new_sig: Vec<(isize, u32, u64, String)> = fresh
+            .iter()
+            .map(|ic| (ic.owner_hwnd.0 as isize, ic.uid, ic.raw_hicon, ic.tooltip.clone()))
+            .collect();
+        let changed = old_sig != new_sig;
+        self.icons = fresh;
+        if let Some(hi) = self.hover_idx
+            && hi >= self.icons.len()
+        {
+            self.hover_idx = None;
+        }
+        changed
     }
 
     pub fn prewarm_icons(&self, r: &mut FlyoutRenderer) {
@@ -255,7 +315,9 @@ struct TrayData64 {
     hicon: u64,
 }
 
-fn read_overflow_icons() -> Vec<OverflowIcon> {
+fn read_overflow_icons(
+    mut reuse_owned: Option<&mut HashMap<(isize, u32), (u64, HICON)>>,
+) -> Vec<OverflowIcon> {
     let mut out = Vec::new();
     // SAFETY: Standard cross-process ToolbarWindow32 enumeration matching `tray_mirror.rs`.
     unsafe {
@@ -389,7 +451,28 @@ fn read_overflow_icons() -> Vec<OverflowIcon> {
                     .unwrap_or("")
                     .to_string();
             }
-            let hicon = resolve_owner_icon(owner, td.hicon);
+            let key = (owner.0 as isize, td.uid);
+            let hicon = if let Some(prev_entry) = reuse_owned.as_mut().and_then(|m| m.remove(&key)) {
+                let (prev_raw, prev_owned) = prev_entry;
+                if prev_raw == td.hicon && !prev_owned.is_invalid() {
+                    // Same raw HICON: reuse our already-cloned owned copy (zero flicker, zero GDI churn).
+                    prev_owned
+                } else {
+                    // Icon changed (e.g. Proxifier/Telegram NIM_MODIFY): clone the new one; if transient
+                    // race fails, keep previous valid owned copy instead of flashing wrong `.exe` icon.
+                    let cloned = clone_owner_icon(owner, td.hicon);
+                    if !cloned.is_invalid() {
+                        if !prev_owned.is_invalid() {
+                            let _ = DestroyIcon(prev_owned);
+                        }
+                        cloned
+                    } else {
+                        prev_owned
+                    }
+                }
+            } else {
+                clone_owner_icon(owner, td.hicon)
+            };
             out.push(OverflowIcon {
                 owner_hwnd: owner,
                 uid: td.uid,
@@ -397,6 +480,7 @@ fn read_overflow_icons() -> Vec<OverflowIcon> {
                 version: td.version,
                 tooltip,
                 exe_path,
+                raw_hicon: td.hicon,
                 hicon,
             });
         }
@@ -426,8 +510,18 @@ fn owner_exe_path(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn resolve_owner_icon(owner: HWND, raw_hicon: u64) -> HICON {
-    let direct = HICON(raw_hicon as usize as *mut c_void);
+/// Clones the icon via `CopyIcon` so this process owns an immutable copy that cannot be
+/// destroyed or recycled into another app's icon when the owner updates its tray icon.
+fn clone_owner_icon(owner: HWND, raw_hicon: u64) -> HICON {
+    let try_copy = |h: HICON| -> HICON {
+        if h.is_invalid() {
+            return HICON::default();
+        }
+        // SAFETY: CopyIcon validates the handle and returns a process-owned duplicate or error.
+        unsafe { CopyIcon(h).unwrap_or_default() }
+    };
+
+    let direct = try_copy(HICON(raw_hicon as usize as *mut c_void));
     if !direct.is_invalid() {
         return direct;
     }
@@ -445,15 +539,24 @@ fn resolve_owner_icon(owner: HWND, raw_hicon: u64) -> HICON {
         .0 != 0
             && res != 0
         {
-            return HICON(res as *mut c_void);
+            let c = try_copy(HICON(res as *mut c_void));
+            if !c.is_invalid() {
+                return c;
+            }
         }
         let cls_ico = GetClassLongPtrW(owner, GCLP_HICON);
         if cls_ico != 0 {
-            return HICON(cls_ico as *mut c_void);
+            let c = try_copy(HICON(cls_ico as *mut c_void));
+            if !c.is_invalid() {
+                return c;
+            }
         }
         let cls_sm = GetClassLongPtrW(owner, GCLP_HICONSM);
         if cls_sm != 0 {
-            return HICON(cls_sm as *mut c_void);
+            let c = try_copy(HICON(cls_sm as *mut c_void));
+            if !c.is_invalid() {
+                return c;
+            }
         }
     }
     HICON::default()

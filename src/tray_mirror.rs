@@ -576,6 +576,8 @@ fn is_ignored_occluder_class(cls: &str) -> bool {
             | "Shell_InputSwitchTopLevelWindow"
             | "TaskbarFlow_TrayMirror"
             | "TaskbarFlow_LiquidGlass"
+            | "TaskbarFlow_LiquidFlyout"
+            | "TaskbarFlow_LiquidPreview"
     )
 }
 
@@ -941,11 +943,14 @@ fn capture_tray_premul_into(
         if !ensured {
             return None;
         }
+        let px_len = (w as usize) * (h as usize) * 4;
+        // Clear persistent DIB before PrintWindow so transparent TrayNotifyWnd redraws never
+        // ghost/stack old clock digits when tray width or time text shifts.
+        std::ptr::write_bytes(surf.bits, 0, px_len);
         let ok = PrintWindow(notify, surf.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
         if !ok {
             return None;
         }
-        let px_len = (w as usize) * (h as usize) * 4;
         let pixels = std::slice::from_raw_parts(surf.bits as *const u8, px_len);
         tray_bgra_to_premul_overlay_into(pixels, w as usize, h as usize, 1, out);
         Some((w, h))

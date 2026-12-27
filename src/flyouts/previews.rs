@@ -1,7 +1,8 @@
 use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign};
 use crate::win32_api::{self, TaskbarButtonInfo};
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LocalFree, POINT, RECT,
@@ -24,15 +25,17 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, EnumWindows, FindWindowExW, GA_ROOT,
-    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetWindow, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GW_OWNER, IsIconic,
-    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageCallbackW,
-    SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, ShowWindowAsync,
-    SwitchToThisWindow, WM_CLOSE, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_VISIBLE, WindowFromPoint,
+    AllowSetForegroundWindow, ASFW_ANY, AppendMenuW, BringWindowToTop, CreatePopupMenu,
+    DestroyMenu, EnumWindows, FindWindowExW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, GW_OWNER, IsIconic, IsWindowVisible, IsZoomed, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, PostMessageW, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SendMessageCallbackW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindowAsync, SwitchToThisWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_CANCELMODE, WM_CLOSE, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_VISIBLE, WindowFromPoint,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 
 const CARD_W: i32 = 228;
 const CARD_H: i32 = 166;
@@ -102,19 +105,7 @@ impl PreviewState {
         self.hover_idx = None;
         self.hover_close = None;
 
-        let n = self.items.len() as i32;
-        let total_w = PAD * 2 + n * CARD_W + (n - 1).max(0) * CARD_GAP;
-        let total_h = PAD * 2 + CARD_H;
-
-        let cx = (anchor_rect.left + anchor_rect.right) / 2;
-        let x = (cx - total_w / 2).clamp(work_area.left + 8, (work_area.right - total_w - 8).max(work_area.left + 8));
-        let y = (anchor_rect.top - total_h - 10).max(work_area.top + 8);
-        self.window_rect = RECT {
-            left: x,
-            top: y,
-            right: x + total_w,
-            bottom: y + total_h,
-        };
+        self.compute_window_rect(work_area);
 
         // Register zero-CPU live DWM thumbnails for every matched window.
         for (i, item) in self.items.iter_mut().enumerate() {
@@ -140,6 +131,80 @@ impl PreviewState {
             }
         }
         Some(self.window_rect)
+    }
+
+    fn compute_window_rect(&mut self, work_area: RECT) {
+        let n = self.items.len() as i32;
+        let total_w = PAD * 2 + n * CARD_W + (n - 1).max(0) * CARD_GAP;
+        let total_h = PAD * 2 + CARD_H;
+
+        let cx = (self.anchor_rect.left + self.anchor_rect.right) / 2;
+        let x = (cx - total_w / 2).clamp(
+            work_area.left + 8,
+            (work_area.right - total_w - 8).max(work_area.left + 8),
+        );
+        let y = (self.anchor_rect.top - total_h - 10).max(work_area.top + 8);
+        self.window_rect = RECT {
+            left: x,
+            top: y,
+            right: x + total_w,
+            bottom: y + total_h,
+        };
+    }
+
+    /// Removes one card (after sending `WM_CLOSE` to its window) and relayouts remaining thumbnails in place.
+    /// Returns `None` if no cards remain (caller should close the preview window).
+    pub fn remove_item_at(&mut self, idx: usize, work_area: RECT) -> Option<RECT> {
+        if idx >= self.items.len() {
+            return (!self.items.is_empty()).then_some(self.window_rect);
+        }
+        let removed = self.items.remove(idx);
+        if removed.thumb_handle != 0 {
+            unsafe {
+                let _ = DwmUnregisterThumbnail(removed.thumb_handle);
+            }
+        }
+        self.hover_idx = None;
+        self.hover_close = None;
+        if self.items.is_empty() {
+            return None;
+        }
+        self.compute_window_rect(work_area);
+        for (i, item) in self.items.iter_mut().enumerate() {
+            let dst = card_thumb_rect(i);
+            if item.thumb_handle != 0 {
+                let fit_dst = fit_thumbnail_aspect(item.thumb_handle, dst);
+                item.fit_rect = fit_dst;
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION
+                        | DWM_TNP_VISIBLE
+                        | DWM_TNP_OPACITY
+                        | DWM_TNP_SOURCECLIENTAREAONLY,
+                    rcDestination: fit_dst,
+                    opacity: 255,
+                    fVisible: BOOL(1),
+                    fSourceClientAreaOnly: BOOL(1),
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = DwmUpdateThumbnailProperties(item.thumb_handle, &props);
+                }
+            } else {
+                item.fit_rect = dst;
+            }
+        }
+        Some(self.window_rect)
+    }
+
+    pub fn hit_card_index(&self, lx: i32, ly: i32) -> Option<usize> {
+        for i in 0..self.items.len() {
+            let cx = PAD + (i as i32) * (CARD_W + CARD_GAP);
+            let cy = PAD;
+            if lx >= cx && lx <= cx + CARD_W && ly >= cy && ly <= cy + CARD_H {
+                return Some(i);
+            }
+        }
+        None
     }
 
     pub fn render(&self, r: &mut FlyoutRenderer, cfg: &Config) {
@@ -239,17 +304,15 @@ impl PreviewState {
         self.on_mouse_move(lx, ly);
         if let Some(i) = self.hover_close
             && !middle
-            && let Some(item) = self.items.get(i)
+            && self.items.get(i).is_some()
         {
-            close_target_window(item.hwnd);
-            return PreviewClickResult::ClosedWindow;
+            return PreviewClickResult::CloseIndex(i);
         }
         if let Some(i) = self.hover_idx
             && let Some(item) = self.items.get(i)
         {
             if middle {
-                close_target_window(item.hwnd);
-                return PreviewClickResult::ClosedWindow;
+                return PreviewClickResult::CloseIndex(i);
             }
             activate_target_window(item.hwnd);
             return PreviewClickResult::Activated;
@@ -268,7 +331,131 @@ impl Drop for PreviewState {
 pub enum PreviewClickResult {
     None,
     Activated,
-    ClosedWindow,
+    CloseIndex(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMenuAction {
+    None,
+    Restore,
+    Minimize,
+    Maximize,
+    CloseOne,
+    CloseAll,
+}
+
+const CMD_RESTORE: usize = 101;
+const CMD_MINIMIZE: usize = 102;
+const CMD_MAXIMIZE: usize = 103;
+const CMD_CLOSE_ONE: usize = 104;
+const CMD_CLOSE_ALL: usize = 105;
+
+/// Displays a native Win32 context menu for a preview card at screen point `(sx, sy)`.
+/// Must be called outside any `UI_STATE` borrow because `TrackPopupMenuEx` runs a modal message loop.
+pub fn show_card_context_menu(
+    owner_hwnd: HWND,
+    sx: i32,
+    sy: i32,
+    target_hwnd: HWND,
+    group_count: usize,
+    ru: bool,
+) -> PreviewMenuAction {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return PreviewMenuAction::None;
+        };
+        let minimized = IsIconic(target_hwnd).as_bool();
+        let maximized = IsZoomed(target_hwnd).as_bool();
+
+        let restore_lbl = HSTRING::from(if ru { "Восстановить" } else { "Restore" });
+        let min_lbl = HSTRING::from(if ru { "Свернуть" } else { "Minimize" });
+        let max_lbl = HSTRING::from(if ru { "Развернуть" } else { "Maximize" });
+        let close_lbl = HSTRING::from(if ru { "Закрыть окно" } else { "Close window" });
+
+        let restore_flags = if minimized || maximized { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let min_flags = if !minimized { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let max_flags = if !maximized { MF_STRING } else { MF_STRING | MF_GRAYED };
+
+        let _ = AppendMenuW(menu, restore_flags, CMD_RESTORE, PCWSTR(restore_lbl.as_ptr()));
+        let _ = AppendMenuW(menu, min_flags, CMD_MINIMIZE, PCWSTR(min_lbl.as_ptr()));
+        let _ = AppendMenuW(menu, max_flags, CMD_MAXIMIZE, PCWSTR(max_lbl.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE_ONE, PCWSTR(close_lbl.as_ptr()));
+        if group_count > 1 {
+            let all_txt = if ru {
+                format!("Закрыть все окна ({group_count})")
+            } else {
+                format!("Close all windows ({group_count})")
+            };
+            let all_lbl = HSTRING::from(all_txt);
+            let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE_ALL, PCWSTR(all_lbl.as_ptr()));
+        }
+
+        let _ = SetForegroundWindow(owner_hwnd);
+        let cmd = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0,
+            sx,
+            sy,
+            owner_hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = DestroyMenu(menu);
+
+        match cmd {
+            CMD_RESTORE => PreviewMenuAction::Restore,
+            CMD_MINIMIZE => PreviewMenuAction::Minimize,
+            CMD_MAXIMIZE => PreviewMenuAction::Maximize,
+            CMD_CLOSE_ONE => PreviewMenuAction::CloseOne,
+            CMD_CLOSE_ALL => PreviewMenuAction::CloseAll,
+            _ => PreviewMenuAction::None,
+        }
+    }
+}
+
+/// Parses taskbar button suffix (e.g. `"Проводник — 3 запущенных окна"`, `"Opera - 2 running windows"`)
+/// and returns `true` if it reports 2 or more open windows in the group.
+pub fn is_multi_window_label(raw: &str) -> bool {
+    let s = raw.trim();
+    for sep in ["—", "–", " - "] {
+        if let Some((_, tail)) = s.rsplit_once(sep) {
+            let tl = tail.trim().to_lowercase();
+            if is_running_window_suffix(&tl) {
+                let digits: String = tl.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u32>()
+                    && n >= 2
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Clears any stuck hidden/cloaked native `TaskListThumbnailWnd` popup state in Explorer.
+pub fn dismiss_native_thumbnail_if_visible() {
+    unsafe {
+        let cls = windows::core::w!("TaskListThumbnailWnd");
+        let mut prev = HWND::default();
+        for _ in 0..8 {
+            let next = FindWindowExW(
+                None,
+                if prev.is_invalid() { None } else { Some(prev) },
+                cls,
+                PCWSTR::null(),
+            )
+            .unwrap_or_default();
+            if next.is_invalid() || next == prev {
+                break;
+            }
+            if IsWindowVisible(next).as_bool() {
+                let _ = PostMessageW(Some(next), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            }
+            prev = next;
+        }
+    }
 }
 
 fn card_thumb_rect(idx: usize) -> RECT {
@@ -456,8 +643,41 @@ fn match_windows_for_label(raw_label: &str, all: Vec<PreviewWindowItem>) -> Vec<
     }
 }
 
+#[derive(Default)]
+struct WindowOrderRegistry {
+    next_seq: u64,
+    seen: HashMap<isize, u64>,
+}
+
+impl WindowOrderRegistry {
+    /// Assigns stable oldest-first sequence numbers from a Z-ordered window list (front-to-back).
+    /// First-seen windows are numbered in reverse Z-order (oldest/bottom = smallest seq = leftmost card),
+    /// and existing windows keep their original seq so focus switches never reshuffle preview cards.
+    fn order_oldest_first(&mut self, mut items: Vec<PreviewWindowItem>) -> Vec<PreviewWindowItem> {
+        let live: HashSet<isize> = items.iter().map(|w| w.hwnd.0 as isize).collect();
+        self.seen.retain(|k, _| live.contains(k));
+        for w in items.iter().rev() {
+            let key = w.hwnd.0 as isize;
+            self.seen.entry(key).or_insert_with(|| {
+                self.next_seq += 1;
+                self.next_seq
+            });
+        }
+        items.sort_by_key(|w| self.seen.get(&(w.hwnd.0 as isize)).copied().unwrap_or(u64::MAX));
+        items
+    }
+}
+
+static WINDOW_ORDER_REGISTRY: OnceLock<Mutex<WindowOrderRegistry>> = OnceLock::new();
+
 pub fn find_windows_for_taskbar_button(raw_label: &str) -> Vec<PreviewWindowItem> {
-    match_windows_for_label(raw_label, enumerate_taskbar_app_windows())
+    let all = enumerate_taskbar_app_windows();
+    let ordered = WINDOW_ORDER_REGISTRY
+        .get_or_init(|| Mutex::new(WindowOrderRegistry::default()))
+        .lock()
+        .map(|mut reg| reg.order_oldest_first(all))
+        .unwrap_or_default();
+    match_windows_for_label(raw_label, ordered)
 }
 
 fn enumerate_taskbar_app_windows() -> Vec<PreviewWindowItem> {
@@ -550,7 +770,7 @@ fn exe_stem(path: &str) -> &str {
         .unwrap_or("")
 }
 
-fn activate_target_window(hwnd: HWND) {
+pub fn activate_target_window(hwnd: HWND) {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         if IsIconic(hwnd).as_bool() {
@@ -564,7 +784,31 @@ fn activate_target_window(hwnd: HWND) {
     }
 }
 
-fn close_target_window(hwnd: HWND) {
+pub fn restore_target_window(hwnd: HWND) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        SwitchToThisWindow(hwnd, true);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn minimize_target_window(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+    }
+}
+
+pub fn maximize_target_window(hwnd: HWND) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        SwitchToThisWindow(hwnd, true);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn close_target_window(hwnd: HWND) {
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
@@ -883,5 +1127,66 @@ mod tests {
         let matched = match_windows_for_label("Проводник — 1 запущенное окно", windows);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].title, "Загрузки");
+    }
+
+    #[test]
+    fn window_order_keeps_oldest_left_and_stable_on_zorder_change() {
+        let mk = |id: usize, title: &str| PreviewWindowItem {
+            hwnd: HWND(id as *mut _),
+            title: title.to_string(),
+            exe_path: r"C:\Windows\explorer.exe".to_string(),
+            thumb_handle: 0,
+            fit_rect: RECT::default(),
+        };
+        let mut reg = WindowOrderRegistry::default();
+        // EnumWindows returns front-to-back: W3 (newest/active), W2, W1 (oldest).
+        let first = reg.order_oldest_first(vec![mk(3, "W3"), mk(2, "W2"), mk(1, "W1")]);
+        assert_eq!(
+            first.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(),
+            vec!["W1", "W2", "W3"]
+        );
+        // After user clicks W1 (now frontmost in Z-order) and opens W4: W1..W3 stay in place, W4 appends on right.
+        let second = reg.order_oldest_first(vec![mk(1, "W1"), mk(4, "W4"), mk(3, "W3"), mk(2, "W2")]);
+        assert_eq!(
+            second.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(),
+            vec!["W1", "W2", "W3", "W4"]
+        );
+    }
+
+    #[test]
+    fn multi_window_label_detects_two_or_more_windows() {
+        assert!(!is_multi_window_label("Проводник\u{00A0}—1 запущенное окно"));
+        assert!(is_multi_window_label("Проводник\u{00A0}—3 запущенных окна"));
+        assert!(is_multi_window_label("Opera GX - 2 running windows"));
+        assert!(!is_multi_window_label("Discord"));
+    }
+
+    #[test]
+    fn remove_item_at_keeps_preview_open_until_last_window_closed() {
+        let mut st = PreviewState::empty();
+        st.anchor_rect = RECT { left: 400, top: 1040, right: 448, bottom: 1080 };
+        st.items = vec![
+            PreviewWindowItem {
+                hwnd: HWND(1 as *mut _),
+                title: "First".into(),
+                exe_path: String::new(),
+                thumb_handle: 0,
+                fit_rect: RECT::default(),
+            },
+            PreviewWindowItem {
+                hwnd: HWND(2 as *mut _),
+                title: "Second".into(),
+                exe_path: String::new(),
+                thumb_handle: 0,
+                fit_rect: RECT::default(),
+            },
+        ];
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let r1 = st.remove_item_at(0, work);
+        assert!(r1.is_some(), "preview should remain open with 1 card left");
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].title, "Second");
+        let r2 = st.remove_item_at(0, work);
+        assert!(r2.is_none(), "preview should close when last card is removed");
     }
 }

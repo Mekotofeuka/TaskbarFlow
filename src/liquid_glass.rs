@@ -5,9 +5,10 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, COLORONCOLOR,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HDC, HGDIOBJ, PaintDesktop, ReleaseDC, SelectObject, SetViewportOrgEx,
+    HDC, HGDIOBJ, PaintDesktop, ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode,
+    SetViewportOrgEx, StretchBlt,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1373,6 +1374,80 @@ pub fn flyout_cfg_sig(cfg: &Config, radius: i32) -> u64 {
         ^ u64::from(is_dark)
 }
 
+/// Ultra-fast (<0.2ms) 16×16 screen color sample behind `rect` so the very first frame of a
+/// Liquid Glass flyout/preview matches real backdrop brightness (eliminates dark→light flash).
+pub fn sample_screen_avg_color(rect: RECT) -> Option<(u8, u8, u8)> {
+    let sw = rect.right - rect.left;
+    let sh = rect.bottom - rect.top;
+    if sw <= 0 || sh <= 0 {
+        return None;
+    }
+    const N: i32 = 16;
+    unsafe {
+        let sdc = GetDC(None);
+        if sdc.is_invalid() {
+            return None;
+        }
+        let mdc = CreateCompatibleDC(Some(sdc));
+        if mdc.is_invalid() {
+            let _ = ReleaseDC(None, sdc);
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: N,
+                biHeight: -N,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbm) = CreateDIBSection(Some(mdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mdc);
+            let _ = ReleaseDC(None, sdc);
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(hbm.0));
+            let _ = DeleteDC(mdc);
+            let _ = ReleaseDC(None, sdc);
+            return None;
+        }
+        let old = SelectObject(mdc, HGDIOBJ(hbm.0));
+        let _ = SetStretchBltMode(mdc, COLORONCOLOR);
+        let ok = StretchBlt(mdc, 0, 0, N, N, Some(sdc), rect.left, rect.top, sw, sh, SRCCOPY).as_bool();
+        let out = if ok {
+            let px = std::slice::from_raw_parts(bits as *const u8, (N * N * 4) as usize);
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            let cnt = (N * N) as u64;
+            for c in px.chunks_exact(4) {
+                sb += u64::from(c[0]);
+                sg += u64::from(c[1]);
+                sr += u64::from(c[2]);
+            }
+            Some(((sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8))
+        } else {
+            None
+        };
+        let _ = SelectObject(mdc, old);
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        let _ = DeleteDC(mdc);
+        let _ = ReleaseDC(None, sdc);
+        out
+    }
+}
+
+pub fn sample_screen_luma(rect: RECT) -> Option<f32> {
+    let (r, g, b) = sample_screen_avg_color(rect)?;
+    Some(0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b))
+}
+
 /// Renders a <1ms translucent rounded panel without any `PrintWindow`/DWM IPC so flyouts open instantly
 /// while the background backdrop worker captures live underlying windows asynchronously.
 pub fn render_instant_flyout_fallback(
@@ -1387,19 +1462,42 @@ pub fn render_instant_flyout_fallback(
     if out_bgra.len() != len {
         out_bgra.resize(len, 0);
     }
-    let is_dark = cfg.ui_theme == UiTheme::Dark;
+    let is_opaque = matches!(cfg.taskbar_style, TaskbarStyleMode::Opaque | TaskbarStyleMode::Default);
+    let mut is_dark = cfg.ui_theme == UiTheme::Dark;
     let tint = if cfg.style_color.a > 12 {
         cfg.style_color
+    } else if !is_opaque
+        && let Some((sr, sg, sb)) = sample_screen_avg_color(rect)
+    {
+        let src_luma = 0.299 * f32::from(sr) + 0.587 * f32::from(sg) + 0.114 * f32::from(sb);
+        // Mirror the adaptive bright/dark glass veil from `render_flyout_glass_pixels` so
+        // frame 0 matches the async blurred backdrop seamlessly (zero dark->light flash).
+        if src_luma > 145.0 {
+            is_dark = false;
+            let bright_t = ((src_luma - 145.0) / 110.0).clamp(0.0, 1.0);
+            let veil = 0.28 + 0.16 * bright_t;
+            RgbaColor {
+                r: (f32::from(sr) * (1.0 - veil) + 250.0 * veil).round().clamp(0.0, 255.0) as u8,
+                g: (f32::from(sg) * (1.0 - veil) + 252.0 * veil).round().clamp(0.0, 255.0) as u8,
+                b: (f32::from(sb) * (1.0 - veil) + 255.0 * veil).round().clamp(0.0, 255.0) as u8,
+                a: 224,
+            }
+        } else {
+            is_dark = true;
+            let veil = 0.24;
+            RgbaColor {
+                r: (f32::from(sr) * (1.0 - veil) + 18.0 * veil).round().clamp(0.0, 255.0) as u8,
+                g: (f32::from(sg) * (1.0 - veil) + 22.0 * veil).round().clamp(0.0, 255.0) as u8,
+                b: (f32::from(sb) * (1.0 - veil) + 30.0 * veil).round().clamp(0.0, 255.0) as u8,
+                a: 224,
+            }
+        }
     } else if is_dark {
         RgbaColor { r: 22, g: 26, b: 36, a: 224 }
     } else {
         RgbaColor { r: 242, g: 246, b: 252, a: 224 }
     };
-    let alpha = if matches!(cfg.taskbar_style, TaskbarStyleMode::Opaque | TaskbarStyleMode::Default) {
-        242
-    } else {
-        214
-    };
+    let alpha = if is_opaque { 242 } else { 214 };
     render_solid_rounded_panel(out_bgra, w, h, radius, tint, is_dark, alpha);
     0.299 * f32::from(tint.r) + 0.587 * f32::from(tint.g) + 0.114 * f32::from(tint.b)
 }

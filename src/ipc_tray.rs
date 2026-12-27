@@ -710,9 +710,18 @@ unsafe extern "system" fn daemon_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn sync_start_prefs_from_disk(cfg: &mut Config, path: &PathBuf) {
+    if path.exists() {
+        let disk = Config::load_or_default(path);
+        cfg.start_apps_view = disk.start_apps_view;
+        cfg.start_apps_sort = disk.start_apps_sort;
+    }
+}
+
 fn handle_ipc(hwnd: HWND, ctx: &DaemonCtx, req: IpcRequest) {
     match req {
         IpcRequest::ApplyConfig { mut config } => {
+            sync_start_prefs_from_disk(&mut config, &ctx.config_path);
             config.sanitize();
             let show_tray = config.show_tray_icon;
             if let Ok(mut g) = ctx.config.write() {
@@ -732,6 +741,7 @@ fn handle_ipc(hwnd: HWND, ctx: &DaemonCtx, req: IpcRequest) {
         }
         IpcRequest::SetTheme { theme } => {
             if let Ok(mut g) = ctx.config.write() {
+                sync_start_prefs_from_disk(&mut g, &ctx.config_path);
                 g.ui_theme = theme;
                 let _ = g.save(&ctx.config_path);
                 ctx.config_dirty.store(false, Ordering::Release);
@@ -741,6 +751,7 @@ fn handle_ipc(hwnd: HWND, ctx: &DaemonCtx, req: IpcRequest) {
             if (lang == "ru" || lang == "en")
                 && let Ok(mut g) = ctx.config.write()
             {
+                sync_start_prefs_from_disk(&mut g, &ctx.config_path);
                 g.ui_lang = lang;
                 let _ = g.save(&ctx.config_path);
                 ctx.config_dirty.store(false, Ordering::Release);

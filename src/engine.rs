@@ -136,9 +136,10 @@ impl EngineHandle {
         }));
         let telemetry_clone = Arc::clone(&telemetry);
 
+        let tx_engine = tx.clone();
         let join = thread::Builder::new()
             .name("taskbarflow-engine".to_string())
-            .spawn(move || run_engine(initial_cfg, rx, telemetry_clone))
+            .spawn(move || run_engine(initial_cfg, tx_engine, rx, telemetry_clone))
             .expect("failed to spawn engine thread");
 
         Self {
@@ -158,6 +159,7 @@ impl EngineHandle {
 
 fn run_engine(
     mut cfg: Config,
+    engine_tx: Sender<EngineCommand>,
     rx: Receiver<EngineCommand>,
     telemetry_shared: Arc<RwLock<EngineTelemetry>>,
 ) {
@@ -165,7 +167,7 @@ fn run_engine(
     let mut taskbars: HashMap<u64, TaskbarState> = HashMap::new();
     let mut glass = LiquidGlassManager::new();
     let mut tray_mirror = TrayMirrorHandle::new();
-    let flyouts = FlyoutHandle::spawn(cfg.clone());
+    let flyouts = FlyoutHandle::spawn(cfg.clone(), engine_tx);
     let mut hook = HookBridge::new();
     let mut cached_autostart = crate::scheduler::query_status();
     let mut cached_legacy_running = win32_api::is_legacy_taskbarx_running();
@@ -864,12 +866,16 @@ fn sync_all(
                 tb.fullscreen_covered = true;
             }
             win32_api::TaskbarFullscreenState::CoveredNeedsDemote(fs_hwnd) => {
+                win32_api::mark_fullscreen_window(fs_hwnd, true);
                 win32_api::demote_window_behind(tb.tray_hwnd, fs_hwnd);
                 tb.demoted_for_fullscreen = true;
                 tb.fullscreen_covered = true;
             }
             win32_api::TaskbarFullscreenState::None => {
-                if tb.demoted_for_fullscreen {
+                if tb.demoted_for_fullscreen
+                    || tb.fullscreen_covered
+                    || (!autohidden && !win32_api::is_window_topmost(tb.tray_hwnd))
+                {
                     win32_api::promote_window_topmost(tb.tray_hwnd);
                     tb.demoted_for_fullscreen = false;
                 }
@@ -1122,12 +1128,18 @@ fn sync_visibility(tb: &mut TaskbarState, cfg: &Config) {
         }
         tb.last_hide_start = Some(hide_start);
     }
+    let cls = if tb.is_primary { "TrayNotifyWnd" } else { "ClockButton" };
     if tb.last_hide_tray != Some(hide_tray) {
-        let cls = if tb.is_primary { "TrayNotifyWnd" } else { "ClockButton" };
         if let Some(tray_area) = win32_api::find_child_by_class(tb.tray_hwnd, cls) {
             win32_api::set_window_visible(tray_area, !hide_tray);
         }
         tb.last_hide_tray = Some(hide_tray);
+    } else if hide_tray && !tb.is_primary
+        && let Some(tray_area) = win32_api::find_child_by_class(tb.tray_hwnd, cls)
+        && win32_api::is_window_visible(tray_area)
+    {
+        // Explorer can re-show secondary ClockButton on layout/monitor changes; keep it hidden under our mirror.
+        win32_api::set_window_visible(tray_area, false);
     }
 }
 
@@ -1264,6 +1276,14 @@ fn refresh_live_glass_only(
             || win32_api::is_taskbar_autohidden(tb.tray_hwnd, tb.last_tray_rect)
         {
             continue;
+        }
+        // If Explorer's RudeApp manager asynchronously stripped WS_EX_TOPMOST while a flyout
+        // keeps the monitor non-fullscreen, restore topmost BEFORE LiquidGlass syncs its band.
+        if !win32_api::is_window_topmost(tb.tray_hwnd)
+            && win32_api::inspect_taskbar_fullscreen(tb.tray_hwnd)
+                == win32_api::TaskbarFullscreenState::None
+        {
+            win32_api::promote_window_topmost(tb.tray_hwnd);
         }
         let render_pos = tb.current_pos.round() as i32;
         let render_span = tb.current_span.round() as i32;

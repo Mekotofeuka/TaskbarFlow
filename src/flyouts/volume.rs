@@ -290,21 +290,18 @@ impl VolumeState {
 
         // Master mute button
         if yf >= cy + 2.0 && yf <= cy + 42.0 && xf >= 14.0 && xf <= 52.0 {
-            self.master_muted = !self.master_muted;
-            set_master_mute(self.master_muted);
+            // Keep 0% muted (matches Windows: unmuting at scalar 0.0 would leak min_db audio).
+            if !(self.master_muted && (self.master_vol * 100.0).round() == 0.0) {
+                self.master_muted = !self.master_muted;
+                set_master_mute(self.master_muted);
+            }
             return VolumeAction::Redraw;
         }
         // Master slider
         let track_x = 60.0;
         let track_w = wf - 118.0;
         if yf >= cy && yf <= cy + 44.0 && xf >= track_x - 8.0 && xf <= track_x + track_w + 8.0 {
-            let v = ((xf - track_x) / track_w).clamp(0.0, 1.0);
-            self.master_vol = v;
-            if self.master_muted && v > 0.01 {
-                self.master_muted = false;
-                set_master_mute(false);
-            }
-            set_master_volume(v);
+            self.apply_master_slider((xf - track_x) / track_w);
             self.drag_target = Some(DragTarget::Master);
             return VolumeAction::Redraw;
         }
@@ -317,19 +314,18 @@ impl VolumeState {
                 let sy = cy + (i as f32) * 46.0;
                 if yf >= sy + 16.0 && yf <= sy + 44.0 {
                     if xf >= 14.0 && xf <= 42.0 {
-                        self.sessions[i].muted = !self.sessions[i].muted;
-                        let pid = self.sessions[i].pid;
-                        let muted = self.sessions[i].muted;
-                        set_session_mute(pid, muted);
+                        if !(self.sessions[i].muted && (self.sessions[i].volume * 100.0).round() == 0.0) {
+                            self.sessions[i].muted = !self.sessions[i].muted;
+                            let pid = self.sessions[i].pid;
+                            let muted = self.sessions[i].muted;
+                            set_session_mute(pid, muted);
+                        }
                         return VolumeAction::Redraw;
                     }
                     let sx = 48.0;
                     let sw = wf - 68.0;
                     if xf >= sx - 6.0 && xf <= sx + sw + 6.0 {
-                        let v = ((xf - sx) / sw).clamp(0.0, 1.0);
-                        self.sessions[i].volume = v;
-                        let pid = self.sessions[i].pid;
-                        set_session_volume(pid, v);
+                        self.apply_session_slider(i, (xf - sx) / sw);
                         self.drag_target = Some(DragTarget::Session(i));
                         return VolumeAction::Redraw;
                     }
@@ -355,18 +351,13 @@ impl VolumeState {
             Some(DragTarget::Master) => {
                 let track_x = 60.0;
                 let track_w = wf - 118.0;
-                let v = ((xf - track_x) / track_w).clamp(0.0, 1.0);
-                self.master_vol = v;
-                set_master_volume(v);
+                self.apply_master_slider((xf - track_x) / track_w);
                 true
             }
             Some(DragTarget::Session(i)) if i < self.sessions.len() => {
                 let sx = 48.0;
                 let sw = wf - 68.0;
-                let v = ((xf - sx) / sw).clamp(0.0, 1.0);
-                self.sessions[i].volume = v;
-                let pid = self.sessions[i].pid;
-                set_session_volume(pid, v);
+                self.apply_session_slider(i, (xf - sx) / sw);
                 true
             }
             _ => true,
@@ -379,12 +370,31 @@ impl VolumeState {
 
     pub fn on_wheel(&mut self, delta: i32) {
         let step = if delta > 0 { 0.02 } else { -0.02 };
-        self.master_vol = (self.master_vol + step).clamp(0.0, 1.0);
-        if self.master_muted && self.master_vol > 0.01 {
-            self.master_muted = false;
-            set_master_mute(false);
+        self.apply_master_slider(self.master_vol + step);
+    }
+
+    fn apply_master_slider(&mut self, raw: f32) {
+        let (v, muted) = snap_volume_and_mute(raw);
+        let mute_changed = self.master_muted != muted;
+        let vol_changed = (self.master_vol - v).abs() > 1e-4;
+        self.master_vol = v;
+        self.master_muted = muted;
+        if vol_changed || mute_changed || muted {
+            set_master_volume_and_mute(v, (muted || mute_changed).then_some(muted));
         }
-        set_master_volume(self.master_vol);
+    }
+
+    fn apply_session_slider(&mut self, idx: usize, raw: f32) {
+        let (v, muted) = snap_volume_and_mute(raw);
+        let sess = &mut self.sessions[idx];
+        let mute_changed = sess.muted != muted;
+        let vol_changed = (sess.volume - v).abs() > 1e-4;
+        sess.volume = v;
+        sess.muted = muted;
+        let pid = sess.pid;
+        if vol_changed || mute_changed || muted {
+            set_session_volume_and_mute(pid, v, (muted || mute_changed).then_some(muted));
+        }
     }
 
     fn hit_rect(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -449,7 +459,7 @@ fn draw_speaker_glyph(
 }
 
 pub fn open_shell_uri(uri: &str) {
-    let _ = std::process::Command::new("explorer.exe").arg(uri).spawn();
+    crate::flyouts::search_index::launch_shell_target(uri, true);
 }
 
 fn query_audio_state() -> (f32, bool, Vec<AudioDevice>, Vec<AppSession>) {
@@ -591,13 +601,28 @@ fn process_friendly_name(pid: u32) -> Option<String> {
     }
 }
 
-fn set_master_volume(v: f32) {
+/// Snaps a raw slider scalar to Windows integer percent (`0..=100`) and derives mute state:
+/// `0%` sets scalar `0.0` + `muted = true` (Core Audio `0.0` only attenuates to endpoint `min_db`,
+/// not silence), while any `>= 1%` unmutes immediately.
+fn snap_volume_and_mute(raw: f32) -> (f32, bool) {
+    let pct = (raw.clamp(0.0, 1.0) * 100.0).round() as u8;
+    if pct == 0 {
+        (0.0, true)
+    } else {
+        (f32::from(pct) / 100.0, false)
+    }
+}
+
+fn set_master_volume_and_mute(v: f32, mute: Option<bool>) {
     unsafe {
         if let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
             && let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole)
             && let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
         {
             let _ = ep.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+            if let Some(m) = mute {
+                let _ = ep.SetMute(m, std::ptr::null());
+            }
         }
     }
 }
@@ -613,7 +638,7 @@ fn set_master_mute(muted: bool) {
     }
 }
 
-fn set_session_volume(target_pid: u32, v: f32) {
+fn set_session_volume_and_mute(target_pid: u32, v: f32, mute: Option<bool>) {
     unsafe {
         let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
             return;
@@ -637,6 +662,9 @@ fn set_session_volume(target_pid: u32, v: f32) {
                 && let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>()
             {
                 let _ = vol.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+                if let Some(m) = mute {
+                    let _ = vol.SetMute(m, std::ptr::null());
+                }
             }
         }
     }
@@ -706,5 +734,22 @@ fn set_default_audio_device(dev_id: &str) -> bool {
         let h2 = (vtbl.set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), eMultimedia.0);
         let _ = (vtbl.release)(raw);
         h1.is_ok() || h2.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_zero_snaps_and_mutes_like_windows() {
+        assert_eq!(snap_volume_and_mute(-0.5), (0.0, true));
+        assert_eq!(snap_volume_and_mute(0.0), (0.0, true));
+        // Values that display as "0" must snap to exact 0.0 + muted rather than leaking audio.
+        assert_eq!(snap_volume_and_mute(0.004), (0.0, true));
+        assert_eq!(snap_volume_and_mute(0.005), (0.01, false));
+        assert_eq!(snap_volume_and_mute(0.01), (0.01, false));
+        assert_eq!(snap_volume_and_mute(0.426), (0.43, false));
+        assert_eq!(snap_volume_and_mute(1.2), (1.0, false));
     }
 }

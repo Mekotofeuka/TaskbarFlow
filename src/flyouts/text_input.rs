@@ -6,7 +6,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
 use windows::core::{HSTRING, PCWSTR};
 
 const CF_UNICODETEXT_FMT: u32 = 13;
@@ -363,6 +363,7 @@ pub fn run_as_administrator(path: &str) {
     let verb = HSTRING::from("runas");
     let file = HSTRING::from(path);
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),

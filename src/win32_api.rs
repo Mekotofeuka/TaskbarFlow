@@ -3,9 +3,9 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush,
-    DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
@@ -481,6 +481,22 @@ pub fn dwm_flush() {
     // Guard against 100% CPU busy-spin when session is locked or display is off (DwmFlush returns immediately).
     if !ok || start.elapsed() < std::time::Duration::from_millis(1) {
         std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+}
+
+pub fn set_excluded_from_peek(hwnd: HWND, excluded: bool) {
+    if !is_valid_window(hwnd) {
+        return;
+    }
+    let val: BOOL = BOOL::from(excluded);
+    // SAFETY: DwmSetWindowAttribute copies `val` synchronously; keeps taskbar overlays visible during Aero Peek.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_EXCLUDED_FROM_PEEK,
+            (&val as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
     }
 }
 

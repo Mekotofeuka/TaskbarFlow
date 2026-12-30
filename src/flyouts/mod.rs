@@ -1692,8 +1692,21 @@ impl UiThreadState {
 
     fn open_flyout(&mut self, kind: FlyoutKind) -> DeferredWinOps {
         let mut ops = DeferredWinOps::default();
-        // Toggle close if clicking the same active flyout, or suppress instant re-open after toggle-close.
-        if self.active.kind() == Some(kind) && self.last_open_tick.elapsed() > Duration::from_millis(120) {
+        let ax = self.shared.anchor_x.load(Ordering::Acquire);
+        let ay = self.shared.anchor_y.load(Ordering::Acquire);
+        let same_monitor = if self.active.kind() == Some(kind) {
+            let cur_cx = self.active_rect.left + (self.active_rect.right - self.active_rect.left) / 2;
+            let cur_cy = self.active_rect.top + (self.active_rect.bottom - self.active_rect.top) / 2;
+            monitor_work_area(cur_cx, cur_cy) == monitor_work_area(ax, ay)
+        } else {
+            false
+        };
+        // Toggle close only when clicking the same active flyout on the SAME monitor;
+        // clicking the same icon on another monitor transfers the flyout there instead of closing.
+        if self.active.kind() == Some(kind)
+            && same_monitor
+            && self.last_open_tick.elapsed() > Duration::from_millis(120)
+        {
             let mut close_ops = self.close_flyout();
             if kind == FlyoutKind::StartMenu && !self.prev_foreground.is_invalid() {
                 close_ops.restore_foreground = Some(self.prev_foreground);
@@ -1718,8 +1731,6 @@ impl UiThreadState {
             }
         }
 
-        let ax = self.shared.anchor_x.load(Ordering::Acquire);
-        let ay = self.shared.anchor_y.load(Ordering::Acquire);
         let ru = self.cfg().ui_lang == "ru";
 
         self.active = match kind {
@@ -1795,7 +1806,8 @@ impl UiThreadState {
     }
 
     fn sync_caret_timer(&mut self, ops: &mut DeferredWinOps) {
-        let want = matches!(&self.active, ActiveFlyout::StartMenu(s) if s.wants_caret_timer());
+        let want = matches!(&self.active, ActiveFlyout::StartMenu(s) if s.wants_caret_timer())
+            || matches!(&self.active, ActiveFlyout::Clock(s) if s.wants_caret_timer());
         if want && !self.caret_timer_active {
             self.caret_timer_active = true;
             ops.start_caret_timer = Some(self.flyout_hwnd);
@@ -2399,7 +2411,8 @@ impl UiThreadState {
     }
 
     fn poll_hover_preview(&mut self) -> DeferredWinOps {
-        if !are_previews_enabled(&self.shared) || !matches!(self.active, ActiveFlyout::None) {
+        let preview_allowed = matches!(self.active, ActiveFlyout::None | ActiveFlyout::StartMenu(_));
+        if !are_previews_enabled(&self.shared) || !preview_allowed {
             self.hover_candidate = None;
             self.was_on_taskbar_icons = false;
             return self.close_preview();
@@ -2960,17 +2973,26 @@ unsafe extern "system" fn flyout_wnd_proc(
                         VolumeAction::None => {}
                     },
                     ActiveFlyout::Clock(s) => {
-                        match s.on_mouse_down(x, y, w, right, dbl, ru) {
-                            ClockAction::Redraw => st.redraw_active(255, 0),
-                            ClockAction::ResizeRedraw => st.relayout_and_redraw_active(),
+                        match s.on_mouse_down(x, y, w, right, dbl, shift, ru) {
+                            ClockAction::Redraw => {
+                                st.sync_caret_timer(&mut ops);
+                                st.redraw_active(255, 0);
+                            }
+                            ClockAction::ResizeRedraw => {
+                                st.sync_caret_timer(&mut ops);
+                                st.relayout_and_redraw_active();
+                            }
                             ClockAction::FocusResizeRedraw => {
                                 ops.focus_hwnd = Some(hwnd);
+                                st.sync_caret_timer(&mut ops);
                                 st.relayout_and_redraw_active();
                             }
                             ClockAction::CaptureRedraw => {
+                                let resized = s.desired_size().1 != h;
                                 st.shared.flyout_captured.store(true, Ordering::Release);
                                 ops.set_capture = Some(hwnd);
-                                if s.desired_size().1 != h {
+                                st.sync_caret_timer(&mut ops);
+                                if resized {
                                     st.relayout_and_redraw_active();
                                 } else {
                                     st.redraw_active(255, 0);
@@ -3094,25 +3116,41 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_MBUTTONDOWN => {
             let (x, y) = unpack_xy(lparam);
-            let mut started_mid = false;
+            let mut mid_cursor_dir: Option<i8> = None;
+            let mut stopped_mid = false;
             let ops = with_ui(|st| {
                 let mut ops = DeferredWinOps::default();
                 let w = st.active_rect.right - st.active_rect.left;
-                if let ActiveFlyout::StartMenu(s) = &mut st.active
-                    && matches!(s.on_middle_down(x, y, w), StartAction::CaptureRedraw)
-                {
-                    st.shared.flyout_captured.store(true, Ordering::Release);
-                    ops.set_capture = Some(hwnd);
-                    started_mid = true;
-                    st.redraw_active(255, 0);
+                if let ActiveFlyout::StartMenu(s) = &mut st.active {
+                    match s.on_middle_down(x, y, w) {
+                        StartAction::CaptureRedraw => {
+                            st.shared.flyout_captured.store(true, Ordering::Release);
+                            ops.set_capture = Some(hwnd);
+                            mid_cursor_dir = s.middle_scroll_dir();
+                            st.redraw_active(255, 0);
+                        }
+                        StartAction::ReleaseRedraw => {
+                            st.shared.flyout_captured.store(false, Ordering::Release);
+                            ops.release_capture = true;
+                            stopped_mid = true;
+                            st.redraw_active(255, 0);
+                        }
+                        _ => {}
+                    }
                 }
                 ops
             })
             .unwrap_or_default();
             ops.execute();
-            if started_mid {
+            if let Some(dir) = mid_cursor_dir {
                 unsafe {
-                    if let Some(cur) = autoscroll_v_cursor() {
+                    if let Some(cur) = autoscroll_v_cursor(dir) {
+                        let _ = SetCursor(Some(cur));
+                    }
+                }
+            } else if stopped_mid {
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
                         let _ = SetCursor(Some(cur));
                     }
                 }
@@ -3183,7 +3221,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                             st.redraw_active(255, 0);
                             return DeferredWinOps::default();
                         }
-                        if s.on_middle_up() == StartAction::ReleaseRedraw {
+                        if s.cancel_middle_scroll() == StartAction::ReleaseRedraw {
                             st.shared.flyout_captured.store(false, Ordering::Release);
                             st.redraw_active(255, 0);
                             return DeferredWinOps {
@@ -3323,7 +3361,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                             s.apply_pending_tile_op(&st.search_index);
                             changed = true;
                         }
-                        if s.on_middle_up() == StartAction::ReleaseRedraw {
+                        if s.cancel_middle_scroll() == StartAction::ReleaseRedraw {
                             changed = true;
                         }
                     }
@@ -3336,24 +3374,34 @@ unsafe extern "system" fn flyout_wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let (is_autoscroll, cursor_id) = with_ui(|st| {
-                if let ActiveFlyout::StartMenu(s) = &st.active {
-                    if s.is_middle_scrolling() {
-                        return (true, IDC_ARROW);
+            let (mid_dir, cursor_id) = with_ui(|st| {
+                let w = st.active_rect.right - st.active_rect.left;
+                let h = st.active_rect.bottom - st.active_rect.top;
+                let mut pt = POINT::default();
+                let have_pt = unsafe { GetCursorPos(&mut pt) }.is_ok();
+                let lx = pt.x - st.active_rect.left;
+                let ly = pt.y - st.active_rect.top;
+                match &st.active {
+                    ActiveFlyout::StartMenu(s) => {
+                        if let Some(dir) = s.middle_scroll_dir() {
+                            return (Some(dir), IDC_ARROW);
+                        }
+                        if have_pt && s.is_over_text_input_at(lx, ly, w, h) {
+                            return (None, IDC_IBEAM);
+                        }
                     }
-                    let w = st.active_rect.right - st.active_rect.left;
-                    let mut pt = POINT::default();
-                    if unsafe { GetCursorPos(&mut pt) }.is_ok()
-                        && s.is_over_search_bar_at(pt.x - st.active_rect.left, pt.y - st.active_rect.top, w)
-                    {
-                        return (false, IDC_IBEAM);
+                    ActiveFlyout::Clock(s) if have_pt && s.is_over_text_input_at(lx, ly, w) => {
+                        return (None, IDC_IBEAM);
                     }
+                    _ => {}
                 }
-                (false, IDC_ARROW)
+                (None, IDC_ARROW)
             })
-            .unwrap_or((false, IDC_ARROW));
+            .unwrap_or((None, IDC_ARROW));
             unsafe {
-                if is_autoscroll && let Some(cur) = autoscroll_v_cursor() {
+                if let Some(dir) = mid_dir
+                    && let Some(cur) = autoscroll_v_cursor(dir)
+                {
                     let _ = SetCursor(Some(cur));
                 } else if let Ok(cur) = LoadCursorW(None, cursor_id) {
                     let _ = SetCursor(Some(cur));
@@ -3365,10 +3413,15 @@ unsafe extern "system" fn flyout_wnd_proc(
     }
 }
 
-/// Builds a crisp 32×32 ARGB browser-style vertical autoscroll cursor (▲ ● ▼) once and caches it.
-fn autoscroll_v_cursor() -> Option<HCURSOR> {
-    static CURSOR_RAW: OnceLock<isize> = OnceLock::new();
-    let raw = *CURSOR_RAW.get_or_init(|| unsafe {
+/// Builds crisp 32×32 ARGB browser-style vertical autoscroll cursors (neutral `▲ ● ▼`, up `▲`, down `▼`) once and caches them.
+fn autoscroll_v_cursor(dir: i8) -> Option<HCURSOR> {
+    static CURSORS: [OnceLock<isize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    let slot = match dir {
+        d if d < 0 => 0usize,
+        d if d > 0 => 2usize,
+        _ => 1usize,
+    };
+    let raw = *CURSORS[slot].get_or_init(|| unsafe {
         const S: i32 = 32;
         let sdc = GetDC(None);
         if sdc.is_invalid() {
@@ -3429,22 +3482,31 @@ fn autoscroll_v_cursor() -> Option<HCURSOR> {
                 }
             }
         }
-        // Up triangle (y = 5..=9) and down triangle (y = 22..=26) with white outline + dark fill.
+        let show_up = slot <= 1;
+        let show_dn = slot >= 1;
+        // Up triangle (y = 5..=9) and/or down triangle (y = 22..=26) with white outline + dark fill.
         for row in 0..=4i32 {
             let half = row;
             for dx in -(half + 1)..=(half + 1) {
                 let is_outline = dx.abs() > half || row == 4;
                 let (r, g, b, a) = if is_outline { (255, 255, 255, 245) } else { (22, 26, 34, 255) };
-                set_px(buf, 16 + dx, 5 + row, r, g, b, a);
-                set_px(buf, 16 + dx, 26 - row, r, g, b, a);
+                if show_up {
+                    set_px(buf, 16 + dx, 5 + row, r, g, b, a);
+                }
+                if show_dn {
+                    set_px(buf, 16 + dx, 26 - row, r, g, b, a);
+                }
             }
         }
-        // Dark base line of each triangle.
         for dx in -4..=4i32 {
-            set_px(buf, 16 + dx, 9, 22, 26, 34, 255);
-            set_px(buf, 16 + dx, 10, 255, 255, 255, 235);
-            set_px(buf, 16 + dx, 22, 22, 26, 34, 255);
-            set_px(buf, 16 + dx, 21, 255, 255, 255, 235);
+            if show_up {
+                set_px(buf, 16 + dx, 9, 22, 26, 34, 255);
+                set_px(buf, 16 + dx, 10, 255, 255, 255, 235);
+            }
+            if show_dn {
+                set_px(buf, 16 + dx, 22, 22, 26, 34, 255);
+                set_px(buf, 16 + dx, 21, 255, 255, 255, 235);
+            }
         }
 
         let mask_bmp: HBITMAP = CreateBitmap(S, S, 1, 1, None);
@@ -3516,7 +3578,14 @@ unsafe extern "system" fn preview_wnd_proc(
             let ops = with_ui(|st| match st.preview.on_click(x, y, middle) {
                 PreviewClickResult::Activated => {
                     st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
-                    st.close_preview()
+                    let mut ops = st.close_preview();
+                    if matches!(st.active, ActiveFlyout::StartMenu(_)) {
+                        let f_ops = st.close_flyout();
+                        ops.hide_flyout = f_ops.hide_flyout;
+                        ops.stop_live_timer = f_ops.stop_live_timer;
+                        ops.stop_caret_timer = f_ops.stop_caret_timer;
+                    }
+                    ops
                 }
                 PreviewClickResult::CloseIndex(idx) => st.close_preview_item(idx),
                 PreviewClickResult::None => DeferredWinOps::default(),
@@ -4287,7 +4356,7 @@ fn create_flyout_window(class: PCWSTR, no_activate: bool, owner: Option<HWND>) -
     } else if owner.is_none_or(|h| h.is_invalid()) {
         ex |= WS_EX_TOOLWINDOW;
     }
-    unsafe {
+    let hwnd = unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         CreateWindowExW(
             ex,
@@ -4304,7 +4373,9 @@ fn create_flyout_window(class: PCWSTR, no_activate: bool, owner: Option<HWND>) -
             None,
         )
         .unwrap_or_default()
-    }
+    };
+    win32_api::set_excluded_from_peek(hwnd, true);
+    hwnd
 }
 
 fn monitor_work_area(x: i32, y: i32) -> RECT {

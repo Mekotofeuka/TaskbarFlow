@@ -221,7 +221,24 @@ struct ReminderEditor {
     date: CalDate,
     hour: u8,
     minute: u8,
+    time_input: TextInputState,
+    editing_time: bool,
     input: TextInputState,
+}
+
+impl ReminderEditor {
+    fn sync_time_input(&mut self) {
+        self.time_input = TextInputState::new();
+        self.time_input.insert_str(&format!("{:02}:{:02}", self.hour, self.minute));
+    }
+
+    fn apply_time_input(&mut self) {
+        if let Some((h, m)) = parse_time_str(&self.time_input.text) {
+            self.hour = h;
+            self.minute = m;
+        }
+        self.sync_time_input();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -549,10 +566,60 @@ impl ClockState {
             r.fill_rounded_rect(tx, ty, 24.0, 24.0, 6.0, if minus_hov { pal.card_hover } else { pal.card_bg });
             r.draw_text("−", tx, ty, 24.0, 24.0, FontKind::Sm, TextAlign::Center, pal.text);
 
-            let time_lbl = format!("{:02}:{:02}", ed.hour, ed.minute);
-            let time_hov = self.hit(tx + 28.0, ty, 60.0, 24.0);
-            r.fill_rounded_rect(tx + 28.0, ty, 60.0, 24.0, 6.0, if time_hov { pal.card_hover } else { pal.card_bg });
-            r.draw_text(&time_lbl, tx + 28.0, ty, 60.0, 24.0, FontKind::BodyBold, TextAlign::Center, pal.text);
+            let time_x = tx + 28.0;
+            let time_w = 60.0;
+            let time_hov = self.hit(time_x, ty, time_w, 24.0);
+            r.fill_rounded_rect(
+                time_x,
+                ty,
+                time_w,
+                24.0,
+                6.0,
+                if ed.editing_time {
+                    pal.card_active
+                } else if time_hov {
+                    pal.card_hover
+                } else {
+                    pal.card_bg
+                },
+            );
+            if ed.editing_time {
+                r.stroke_rounded_rect(time_x, ty, time_w, 24.0, 6.0, 1.15, pal.accent);
+                r.push_clip(time_x + 4.0, ty + 2.0, time_w - 8.0, 20.0);
+                if let Some((s, e)) = ed.time_input.selection_range() {
+                    let x1 = r.measure_text_x(&ed.time_input.text, s, FontKind::BodyBold);
+                    let x2 = r.measure_text_x(&ed.time_input.text, e, FontKind::BodyBold);
+                    r.fill_rounded_rect(
+                        time_x + 8.0 + x1,
+                        ty + 4.0,
+                        (x2 - x1).max(2.0),
+                        16.0,
+                        3.0,
+                        pal.accent_soft,
+                    );
+                }
+                r.draw_text(
+                    &ed.time_input.text,
+                    time_x + 8.0,
+                    ty,
+                    time_w - 14.0,
+                    24.0,
+                    FontKind::BodyBold,
+                    TextAlign::Left,
+                    pal.text,
+                );
+                if ed.time_input.is_caret_visible() {
+                    let cx = time_x
+                        + 8.0
+                        + r.measure_text_x(&ed.time_input.text, ed.time_input.caret, FontKind::BodyBold)
+                            .min(time_w - 16.0);
+                    r.draw_line(cx, ty + 5.0, cx, ty + 19.0, 1.4, pal.accent);
+                }
+                r.pop_clip();
+            } else {
+                let time_lbl = format!("{:02}:{:02}", ed.hour, ed.minute);
+                r.draw_text(&time_lbl, time_x, ty, time_w, 24.0, FontKind::BodyBold, TextAlign::Center, pal.text);
+            }
 
             let plus_hov = self.hit(tx + 92.0, ty, 24.0, 24.0);
             r.fill_rounded_rect(tx + 92.0, ty, 24.0, 24.0, 6.0, if plus_hov { pal.card_hover } else { pal.card_bg });
@@ -561,7 +628,15 @@ impl ClockState {
             // Note text input
             let iy = panel_y + 34.0;
             r.fill_rounded_rect(18.0, iy, wf - 36.0, 32.0, 8.0, pal.card_active);
-            r.stroke_rounded_rect(18.0, iy, wf - 36.0, 32.0, 8.0, 1.1, pal.accent);
+            r.stroke_rounded_rect(
+                18.0,
+                iy,
+                wf - 36.0,
+                32.0,
+                8.0,
+                if !ed.editing_time { 1.15 } else { 0.8 },
+                if !ed.editing_time { pal.accent } else { pal.border },
+            );
             if ed.input.text.is_empty() {
                 r.draw_text(
                     if ru { "Текст напоминания... (Enter — сохранить)" } else { "Reminder text... (Enter to save)" },
@@ -574,9 +649,18 @@ impl ClockState {
                     pal.muted,
                 );
             } else {
+                r.push_clip(22.0, iy + 2.0, wf - 44.0, 28.0);
+                if !ed.editing_time
+                    && let Some((s, e)) = ed.input.selection_range()
+                {
+                    let x1 = r.measure_text_x(&ed.input.text, s, FontKind::Sm);
+                    let x2 = r.measure_text_x(&ed.input.text, e, FontKind::Sm);
+                    r.fill_rounded_rect(26.0 + x1, iy + 6.0, (x2 - x1).max(2.0), 20.0, 3.0, pal.accent_soft);
+                }
                 r.draw_text(&ed.input.text, 26.0, iy, wf - 52.0, 32.0, FontKind::Sm, TextAlign::Left, pal.text);
+                r.pop_clip();
             }
-            if ed.input.is_caret_visible() {
+            if !ed.editing_time && ed.input.is_caret_visible() {
                 let cx = 26.0 + r.measure_text_x(&ed.input.text, ed.input.caret, FontKind::Sm).min(wf - 60.0);
                 r.draw_line(cx, iy + 7.0, cx, iy + 25.0, 1.5, pal.accent);
             }
@@ -731,7 +815,26 @@ impl ClockState {
         })
     }
 
-    pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, right: bool, dbl: bool, ru: bool) -> ClockAction {
+    pub fn wants_caret_timer(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    pub fn is_over_text_input_at(&self, x: i32, y: i32, w: i32) -> bool {
+        if self.editor.is_none() {
+            return false;
+        }
+        let wf = w as f32;
+        let xf = x as f32;
+        let yf = y as f32;
+        let panel_y = 358.0f32;
+        let tx = wf - 134.0;
+        let over_time = xf >= tx + 28.0 && xf <= tx + 88.0 && yf >= panel_y + 5.0 && yf <= panel_y + 29.0;
+        let over_note = xf >= 18.0 && xf <= wf - 18.0 && yf >= panel_y + 34.0 && yf <= panel_y + 66.0;
+        over_time || over_note
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, right: bool, dbl: bool, shift: bool, ru: bool) -> ClockAction {
         let wf = w as f32;
         let xf = x as f32;
         let yf = y as f32;
@@ -787,15 +890,17 @@ impl ClockState {
             return ClockAction::None;
         }
 
-        // Calendar grid clicks (left = select / range across months; right or double-click = add reminder!)
+        // Calendar grid clicks:
+        // - Left click: select single date (or extend range only when Shift is held or dragging across days)
+        // - Right click or double-click: open reminder editor for that date
         if let Some(clicked_date) = self.hit_calendar_cell(xf, yf, wf, ru) {
             if right || dbl {
                 self.open_editor_for(clicked_date);
                 return ClockAction::FocusResizeRedraw;
             }
             self.editor = None;
-            if let Some(start) = self.range_start
-                && self.range_end.is_none()
+            if shift
+                && let Some(start) = self.range_start
                 && start != clicked_date
             {
                 self.range_end = Some(clicked_date);
@@ -812,19 +917,45 @@ impl ClockState {
         if let Some(ed) = &mut self.editor {
             let tx = wf - 134.0;
             let ty = panel_y + 5.0;
+            let step_min = if shift { 15 } else { 1 };
             if !right && yf >= ty && yf <= ty + 24.0 {
                 if xf >= tx && xf <= tx + 24.0 {
-                    step_time(&mut ed.hour, &mut ed.minute, -15);
+                    if ed.editing_time {
+                        ed.apply_time_input();
+                    }
+                    step_time(&mut ed.hour, &mut ed.minute, -step_min);
+                    ed.sync_time_input();
                     return ClockAction::Redraw;
                 }
                 if xf >= tx + 28.0 && xf <= tx + 88.0 {
-                    step_time(&mut ed.hour, &mut ed.minute, 60);
-                    return ClockAction::Redraw;
+                    if !ed.editing_time {
+                        ed.sync_time_input();
+                        ed.time_input.select_all();
+                        ed.editing_time = true;
+                    } else if dbl {
+                        ed.time_input.select_all();
+                    }
+                    return ClockAction::FocusResizeRedraw;
                 }
                 if xf >= tx + 92.0 && xf <= tx + 116.0 {
-                    step_time(&mut ed.hour, &mut ed.minute, 15);
+                    if ed.editing_time {
+                        ed.apply_time_input();
+                    }
+                    step_time(&mut ed.hour, &mut ed.minute, step_min);
+                    ed.sync_time_input();
                     return ClockAction::Redraw;
                 }
+            }
+            let iy = panel_y + 34.0;
+            if !right && xf >= 18.0 && xf <= wf - 18.0 && yf >= iy && yf <= iy + 32.0 {
+                if ed.editing_time {
+                    ed.apply_time_input();
+                    ed.editing_time = false;
+                }
+                if dbl {
+                    ed.input.select_all();
+                }
+                return ClockAction::FocusResizeRedraw;
             }
             let by = panel_y + 72.0;
             if !right && yf >= by && yf <= by + 28.0 {
@@ -896,6 +1027,23 @@ impl ClockState {
     }
 
     pub fn on_wheel(&mut self, delta: i32) {
+        if let Some(ed) = &mut self.editor {
+            let panel_y = 358.0f32;
+            let wf = FLYOUT_W as f32;
+            let tx = wf - 134.0;
+            let hx = self.hover_x as f32;
+            let hy = self.hover_y as f32;
+            if hy >= panel_y && hy <= panel_y + 34.0 && hx >= tx - 4.0 && hx <= tx + 120.0 {
+                if ed.editing_time {
+                    ed.apply_time_input();
+                }
+                // Scroll on left half of HH:MM adjusts hours ±1; right half adjusts minutes ±1.
+                let step = if hx < tx + 58.0 { 60 } else { 1 };
+                step_time(&mut ed.hour, &mut ed.minute, if delta > 0 { step } else { -step });
+                ed.sync_time_input();
+                return;
+            }
+        }
         if self.month_picker {
             self.view_year = (self.view_year + if delta > 0 { -1 } else { 1 }).clamp(1970, 2199);
         } else {
@@ -926,57 +1074,125 @@ impl ClockState {
         let Some(ed) = &mut self.editor else {
             return false;
         };
+        if ed.editing_time {
+            if !ch.is_ascii_digit() && !matches!(ch, ':' | '.' | ' ') {
+                return false;
+            }
+            if ed.time_input.selection_range().is_none() && ed.time_input.char_len() >= 5 {
+                return false;
+            }
+            let mut buf = [0u8; 4];
+            let changed = ed.time_input.insert_str(ch.encode_utf8(&mut buf));
+            if let Some((h, m)) = parse_time_str(&ed.time_input.text) {
+                ed.hour = h;
+                ed.minute = m;
+            }
+            return changed;
+        }
         let mut buf = [0u8; 4];
         ed.input.insert_str(ch.encode_utf8(&mut buf))
     }
 
     pub fn on_key_down(&mut self, vk: u16, ctrl: bool, shift: bool) -> ClockAction {
         const VK_BACK: u16 = 0x08;
+        const VK_TAB: u16 = 0x09;
         const VK_RETURN: u16 = 0x0D;
         const VK_END: u16 = 0x23;
         const VK_HOME: u16 = 0x24;
         const VK_LEFT: u16 = 0x25;
+        const VK_UP: u16 = 0x26;
         const VK_RIGHT: u16 = 0x27;
+        const VK_DOWN: u16 = 0x28;
         const VK_DELETE: u16 = 0x2E;
+        const VK_A: u16 = 0x41;
+        const VK_C: u16 = 0x43;
         const VK_V: u16 = 0x56;
+        const VK_X: u16 = 0x58;
 
         let Some(ed) = &mut self.editor else {
             return ClockAction::None;
         };
-        match vk {
-            VK_RETURN => {
-                self.commit_editor();
-                ClockAction::ResizeRedraw
+        if vk == VK_TAB {
+            if ed.editing_time {
+                ed.apply_time_input();
+                ed.editing_time = false;
+            } else {
+                ed.sync_time_input();
+                ed.time_input.select_all();
+                ed.editing_time = true;
             }
-            VK_BACK => {
-                if ed.input.backspace(ctrl) { ClockAction::Redraw } else { ClockAction::None }
+            return ClockAction::Redraw;
+        }
+        if vk == VK_RETURN {
+            if ed.editing_time {
+                ed.apply_time_input();
+                ed.editing_time = false;
+                return ClockAction::Redraw;
             }
-            VK_DELETE => {
-                if ed.input.delete(ctrl) { ClockAction::Redraw } else { ClockAction::None }
+            self.commit_editor();
+            return ClockAction::ResizeRedraw;
+        }
+        if ed.editing_time && (vk == VK_UP || vk == VK_DOWN) {
+            ed.apply_time_input();
+            let step = if shift { 15 } else { 1 };
+            step_time(&mut ed.hour, &mut ed.minute, if vk == VK_UP { step } else { -step });
+            ed.sync_time_input();
+            return ClockAction::Redraw;
+        }
+        let target = if ed.editing_time {
+            &mut ed.time_input
+        } else {
+            &mut ed.input
+        };
+        let changed = match vk {
+            VK_BACK => target.backspace(ctrl),
+            VK_DELETE => target.delete(ctrl),
+            VK_LEFT => target.move_left(shift, ctrl),
+            VK_RIGHT => target.move_right(shift, ctrl),
+            VK_HOME => target.move_home(shift),
+            VK_END => target.move_end(shift),
+            VK_A if ctrl => target.select_all(),
+            VK_C if ctrl => {
+                let sel = target.selected_text();
+                if !sel.is_empty() {
+                    set_clipboard_text(sel);
+                }
+                false
             }
-            VK_LEFT => {
-                if ed.input.move_left(shift, ctrl) { ClockAction::Redraw } else { ClockAction::None }
-            }
-            VK_RIGHT => {
-                if ed.input.move_right(shift, ctrl) { ClockAction::Redraw } else { ClockAction::None }
-            }
-            VK_HOME => {
-                if ed.input.move_home(shift) { ClockAction::Redraw } else { ClockAction::None }
-            }
-            VK_END => {
-                if ed.input.move_end(shift) { ClockAction::Redraw } else { ClockAction::None }
-            }
-            VK_V if ctrl => {
-                if let Some(clip) = get_clipboard_text()
-                    && ed.input.insert_str(&clip)
-                {
-                    ClockAction::Redraw
+            VK_X if ctrl => {
+                let sel = target.selected_text().to_string();
+                if !sel.is_empty() {
+                    set_clipboard_text(&sel);
+                    target.delete_selection()
                 } else {
-                    ClockAction::None
+                    false
                 }
             }
-            _ => ClockAction::None,
+            VK_V if ctrl => {
+                if let Some(clip) = get_clipboard_text() {
+                    if ed.editing_time {
+                        let filtered: String = clip
+                            .chars()
+                            .filter(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ' '))
+                            .take(5)
+                            .collect();
+                        !filtered.is_empty() && target.insert_str(&filtered)
+                    } else {
+                        target.insert_str(&clip)
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed && ed.editing_time
+            && let Some((h, m)) = parse_time_str(&ed.time_input.text)
+        {
+            ed.hour = h;
+            ed.minute = m;
         }
+        if changed { ClockAction::Redraw } else { ClockAction::None }
     }
 
     fn open_editor_for(&mut self, date: CalDate) {
@@ -989,16 +1205,23 @@ impl ClockState {
         };
         self.range_start = Some(date);
         self.range_end = None;
+        let mut time_input = TextInputState::new();
+        time_input.insert_str(&format!("{:02}:{:02}", hour, minute));
         self.editor = Some(ReminderEditor {
             date,
             hour,
             minute,
+            time_input,
+            editing_time: false,
             input: TextInputState::new(),
         });
     }
 
     fn commit_editor(&mut self) {
-        if let Some(ed) = self.editor.take() {
+        if let Some(mut ed) = self.editor.take() {
+            if ed.editing_time {
+                ed.apply_time_input();
+            }
             add_reminder_to_store(ed.date, ed.hour, ed.minute, ed.input.text);
             self.reminders = get_reminders_snapshot();
         }
@@ -1015,6 +1238,25 @@ impl ClockState {
         let hy = self.hover_y as f32;
         hx >= x && hx <= x + w && hy >= y && hy <= y + h
     }
+}
+
+fn parse_time_str(raw: &str) -> Option<(u8, u8)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (h_str, m_str) = if let Some((a, b)) = s.split_once([':', '.', ' ']) {
+        (a.trim(), b.trim())
+    } else if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
+        (&s[..2], &s[2..])
+    } else if s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()) {
+        (&s[..1], &s[1..])
+    } else {
+        return None;
+    };
+    let h: u8 = h_str.parse().ok()?;
+    let m: u8 = m_str.parse().ok()?;
+    (h <= 23 && m <= 59).then_some((h, m))
 }
 
 fn step_time(hour: &mut u8, minute: &mut u8, delta_min: i32) {
@@ -1304,5 +1546,34 @@ mod tests {
         assert_eq!(a.days_between(b), 42);
         assert_eq!(diff_ymd(a, b), (0, 1, 11));
         assert_eq!(count_workdays(a, b), 30);
+    }
+
+    #[test]
+    fn exact_time_parser_and_single_click_date_selection_work() {
+        assert_eq!(parse_time_str("18:41"), Some((18, 41)));
+        assert_eq!(parse_time_str("1841"), Some((18, 41)));
+        assert_eq!(parse_time_str("9:05"), Some((9, 5)));
+        assert_eq!(parse_time_str("24:00"), None);
+        assert_eq!(parse_time_str("18:60"), None);
+
+        let mut st = ClockState::new();
+        st.view_year = 2026;
+        st.view_month = 12;
+        // Normal click on 18th then normal click on 19th must NOT create a range
+        let cell_w = (FLYOUT_W as f32 - 36.0) / 7.0;
+        let click_day = |st: &mut ClockState, col: usize, row: usize, shift: bool| {
+            let x = (18.0 + (col as f32 + 0.5) * cell_w) as i32;
+            let y = (154.0 + (row as f32 + 0.5) * 33.0) as i32;
+            st.on_mouse_down(x, y, FLYOUT_W, false, false, shift, true);
+            st.on_mouse_up();
+        };
+        click_day(&mut st, 4, 2, false); // Dec 18, 2026
+        assert_eq!(st.range_start, Some(CalDate { year: 2026, month: 12, day: 18 }));
+        assert_eq!(st.range_end, None);
+        click_day(&mut st, 5, 2, false); // Dec 19, 2026 (plain click switches single date)
+        assert_eq!(st.range_start, Some(CalDate { year: 2026, month: 12, day: 19 }));
+        assert_eq!(st.range_end, None);
+        click_day(&mut st, 6, 2, true); // Shift+click Dec 20 creates range 19..20
+        assert_eq!(st.range_end, Some(CalDate { year: 2026, month: 12, day: 20 }));
     }
 }

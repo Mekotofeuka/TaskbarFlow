@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
@@ -337,6 +338,9 @@ impl VolumeState {
         let track_w = wf - 118.0;
         if yf >= cy && yf <= cy + 44.0 && xf >= track_x - 8.0 && xf <= track_x + track_w + 8.0 {
             self.apply_master_slider((xf - track_x) / track_w);
+            if !self.master_muted {
+                play_volume_feedback((self.master_vol * 100.0).round() as i32, true);
+            }
             self.drag_target = Some(DragTarget::Master);
             return VolumeAction::Redraw;
         }
@@ -387,6 +391,9 @@ impl VolumeState {
                 let track_x = 60.0;
                 let track_w = wf - 118.0;
                 self.apply_master_slider((xf - track_x) / track_w);
+                if !self.master_muted {
+                    play_volume_feedback((self.master_vol * 100.0).round() as i32, false);
+                }
                 true
             }
             Some(DragTarget::Session(i)) if i < self.sessions.len() => {
@@ -400,12 +407,21 @@ impl VolumeState {
     }
 
     pub fn on_mouse_up(&mut self) {
+        let was_master = matches!(self.drag_target, Some(DragTarget::Master));
         self.drag_target = None;
+        if was_master && !self.master_muted {
+            play_volume_feedback((self.master_vol * 100.0).round() as i32, true);
+        }
     }
 
     pub fn on_wheel(&mut self, delta: i32) {
         let step = if delta > 0 { 0.02 } else { -0.02 };
+        let prev_pct = (self.master_vol * 100.0).round() as i32;
         self.apply_master_slider(self.master_vol + step);
+        let new_pct = (self.master_vol * 100.0).round() as i32;
+        if !self.master_muted && new_pct != prev_pct {
+            play_volume_feedback(new_pct, true);
+        }
     }
 
     fn apply_master_slider(&mut self, raw: f32) {
@@ -436,6 +452,51 @@ impl VolumeState {
         let hx = self.hover_x as f32;
         let hy = self.hover_y as f32;
         hx >= x && hx <= x + w && hy >= y && hy <= y + h
+    }
+}
+
+#[cfg(not(test))]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn PlaySoundW(psz_sound: *const u16, hmod: isize, fdw_sound: u32) -> i32;
+}
+
+/// Plays Windows' native volume feedback chime (`SystemDefault` / `Windows Background.wav`),
+/// immediately interrupting any previous chime so rapid slider adjustments respond like SndVolSSO.
+fn play_volume_feedback(vol_pct: i32, force: bool) {
+    if vol_pct <= 0 {
+        return;
+    }
+    static LAST_PCT: AtomicI32 = AtomicI32::new(-1);
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev_pct = LAST_PCT.load(Ordering::Relaxed);
+    let prev_ms = LAST_MS.load(Ordering::Relaxed);
+    if !force && (vol_pct == prev_pct || now_ms.saturating_sub(prev_ms) < 85) {
+        return;
+    }
+    if force && vol_pct == prev_pct && now_ms.saturating_sub(prev_ms) < 120 {
+        return;
+    }
+    LAST_PCT.store(vol_pct, Ordering::Relaxed);
+    LAST_MS.store(now_ms, Ordering::Relaxed);
+    #[cfg(not(test))]
+    {
+        const SND_ASYNC: u32 = 0x0001;
+        const SND_NODEFAULT: u32 = 0x0002;
+        const SND_ALIAS: u32 = 0x0001_0000;
+        const ALIAS: &[u16] = &[
+            b'S' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+            b'D' as u16, b'e' as u16, b'f' as u16, b'a' as u16, b'u' as u16, b'l' as u16,
+            b't' as u16, 0,
+        ];
+        // SAFETY: NUL-terminated UTF-16 system alias with SND_ASYNC | SND_NODEFAULT (no SND_NOSTOP -> restarts immediately).
+        unsafe {
+            let _ = PlaySoundW(ALIAS.as_ptr(), 0, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+        }
     }
 }
 

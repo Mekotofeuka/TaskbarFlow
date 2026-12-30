@@ -326,8 +326,8 @@ impl LiquidGlassManager {
     }
 
     /// Returns the poll interval (ms) for live wallpaper backdrop updates according to `glass_fps`.
-    /// `0` = Recommended eco adaptive (10 FPS AC / 5 FPS battery while animating, idle otherwise);
-    /// `1` = Static / on-change only (0% idle CPU); `15`/`30`/`60` = fixed target FPS.
+    /// `0` = Eco adaptive (10 FPS AC / 5 FPS battery while live wallpaper animates, 0% idle CPU);
+    /// `1` = Static (1 frame, never re-read); `5..=360` = fixed target FPS.
     pub fn next_live_poll_ms(&self, glass_fps: u32, on_battery: bool) -> Option<u64> {
         if glass_fps == 1 {
             return None;
@@ -336,9 +336,9 @@ impl LiquidGlassManager {
         if !any_live {
             return None;
         }
-        if glass_fps >= 15 {
+        if glass_fps >= 5 {
             let hz = if on_battery { glass_fps.min(15) } else { glass_fps };
-            return Some((1000 / u64::from(hz)).max(16));
+            return Some((1000 / u64::from(hz)).max(4));
         }
         let any_anim = self
             .overlays
@@ -603,7 +603,7 @@ fn create_overlay_window() -> HWND {
 
     // SAFETY: Creates a click-through, non-activating, layered topmost backdrop window (hidden
     // until positioned behind `tray_hwnd`, and demoted to HWND_NOTOPMOST if `tray_hwnd` is not topmost).
-    unsafe {
+    let hwnd = unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -620,7 +620,9 @@ fn create_overlay_window() -> HWND {
             None,
         )
         .unwrap_or_default()
-    }
+    };
+    win32_api::set_excluded_from_peek(hwnd, true);
+    hwnd
 }
 
 /// Finds the wallpaper `WorkerW` sitting behind `SHELLDLL_DefView`.
@@ -887,9 +889,9 @@ fn compose_backdrop_strip(
             true
         } else if glass_fps == 1 {
             false
-        } else if glass_fps >= 15 {
+        } else if glass_fps >= 5 {
             let hz = if on_battery { glass_fps.min(15) } else { glass_fps };
-            ov.last_wp_capture.elapsed() >= Duration::from_millis((1000 / u64::from(hz)).max(16))
+            ov.last_wp_capture.elapsed() >= Duration::from_millis((1000 / u64::from(hz)).max(4))
         } else {
             let active_interval = if on_battery {
                 LIVE_ECO_INTERVAL_BAT

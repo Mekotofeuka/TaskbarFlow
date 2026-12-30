@@ -615,6 +615,7 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                                     &mut cached_capture,
                                     revealed || msg.message == WM_FORCE_REDRAW,
                                 );
+                                ensure_zorder(&windows);
                                 last_redraw = Instant::now();
                             } else {
                                 set_timer_cadence(cmd_hwnd, &mut timer_ms, TIMER_OCCLUDED_MS);
@@ -636,11 +637,11 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                                 continue;
                             }
                             let now = Instant::now();
+                            ensure_zorder(&windows);
                             let due = revealed
                                 || now < fast_until
                                 || last_redraw.elapsed() >= IDLE_REDRAW_AFTER;
                             if due {
-                                ensure_zorder(&windows);
                                 redraw_all(
                                     &mut windows,
                                     &mut capture_surf,
@@ -920,6 +921,7 @@ fn create_mirror_window(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize);
     }
+    win32_api::set_excluded_from_peek(hwnd, true);
     Some(MirrorWindow {
         hwnd,
         target,
@@ -1103,6 +1105,17 @@ fn capture_tray_premul_into(
         }
         let pixels = std::slice::from_raw_parts(surf.bits as *const u8, px_len);
         tray_bgra_to_premul_overlay_into(pixels, w as usize, h as usize, 1, out);
+        // Reject transient empty/blank captures (e.g. mid-DWM reset, Aero Peek, or Win+D) so we
+        // keep the last valid tray image instead of wiping the secondary mirror blank.
+        let visible_px = out
+            .chunks_exact(4)
+            .step_by(4)
+            .filter(|p| p[3] > 8)
+            .take(8)
+            .count();
+        if visible_px < 4 {
+            return None;
+        }
         Some((w, h))
     }
 }

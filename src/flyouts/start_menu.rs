@@ -64,7 +64,22 @@ struct MiddleScrollState {
     origin_x: f32,
     origin_y: f32,
     cur_y: f32,
+    dragged: bool,
+    started_at: Instant,
     last_tick: Instant,
+}
+
+const MIDDLE_SCROLL_DEADZONE: f32 = 14.0;
+
+fn middle_scroll_speed_px_s(dy: f32) -> f32 {
+    let ady = dy.abs();
+    if ady <= MIDDLE_SCROLL_DEADZONE {
+        return 0.0;
+    }
+    let eff = ady - MIDDLE_SCROLL_DEADZONE;
+    // Chromium-like non-linear progressive curve: gentle slow creep right outside the deadzone,
+    // smoothly ramping up to fast scrolling as the cursor moves farther from the anchor.
+    dy.signum() * (eff * 1.35 + eff.powf(2.05) * 0.14).min(3400.0)
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +137,7 @@ enum ContextAction {
     CopyPath,
     PinToStart,
     UnpinFromStart,
+    CreateEmptyFolder,
     CreateFolderWithItem,
     AddToFolderSubmenu,
     OpenFolder(String),
@@ -219,6 +235,21 @@ impl StartContextMenu {
         }
     }
 
+    fn for_empty_tiles(x: f32, y: f32) -> Self {
+        Self {
+            x,
+            y,
+            name: String::new(),
+            target: String::new(),
+            icon_path: String::new(),
+            is_uri: false,
+            is_uwp: false,
+            items: vec![ContextAction::CreateEmptyFolder],
+            folders: Vec::new(),
+            submenu_open: false,
+        }
+    }
+
     fn rect(&self, flyout_w: f32, flyout_h: f32) -> (f32, f32, f32, f32) {
         let w = 256.0f32;
         let h = 12.0 + (self.items.len() as f32) * 32.0;
@@ -303,6 +334,8 @@ pub struct StartMenuState {
     open_folder_id: Option<String>,
     folder_rename_active: bool,
     folder_rename_input: TextInputState,
+    selecting_folder_rename: bool,
+    folder_picker_open: bool,
     pending_tile_op: Option<PendingTileOp>,
     context_menu: Option<StartContextMenu>,
     pub apps_view: StartAppsView,
@@ -364,6 +397,8 @@ impl StartMenuState {
             open_folder_id: None,
             folder_rename_active: false,
             folder_rename_input: TextInputState::new(),
+            selecting_folder_rename: false,
+            folder_picker_open: false,
             pending_tile_op: None,
             context_menu: None,
             apps_view,
@@ -530,8 +565,24 @@ impl StartMenuState {
         !self.input.text.trim().is_empty() || self.drive_filter.is_some()
     }
 
-    pub fn is_middle_scrolling(&self) -> bool {
-        self.middle_scroll.is_some()
+    /// Returns active middle-mouse autoscroll direction: `Some(-1)` up, `Some(0)` neutral, `Some(1)` down.
+    pub fn middle_scroll_dir(&self) -> Option<i8> {
+        let ms = self.middle_scroll?;
+        let dy = ms.cur_y - ms.origin_y;
+        if dy < -MIDDLE_SCROLL_DEADZONE {
+            Some(-1)
+        } else if dy > MIDDLE_SCROLL_DEADZONE {
+            Some(1)
+        } else {
+            Some(0)
+        }
+    }
+
+    pub fn cancel_middle_scroll(&mut self) -> StartAction {
+        if self.middle_scroll.take().is_some() {
+            return StartAction::ReleaseRedraw;
+        }
+        StartAction::None
     }
 
     pub fn wants_caret_timer(&self) -> bool {
@@ -700,38 +751,38 @@ impl StartMenuState {
                 .as_secs_f32()
                 .clamp(0.001, 0.04);
             ms.last_tick = now;
-            let dy = ms.cur_y - ms.origin_y;
-            if dy.abs() > 6.0 {
-                let sign = dy.signum();
-                let mag = dy.abs() - 6.0;
-                let speed = (55.0 + mag * 4.6 + mag * mag * 0.011).min(1150.0);
-                let delta = sign * speed * dt;
+            let speed = middle_scroll_speed_px_s(ms.cur_y - ms.origin_y);
+            if speed != 0.0 {
+                let delta = speed * dt;
                 match ms.col {
                     ScrollColumn::Apps => {
                         let max_px = self.max_apps_scroll_px();
-                        let next = (self.apps_scroll_px + delta).clamp(0.0, max_px);
-                        if (next - self.apps_scroll_px).abs() > 0.05 {
+                        let prev = self.apps_scroll_px;
+                        let next = (prev + delta).clamp(0.0, max_px);
+                        if (next - prev).abs() > 1e-4 {
                             self.apps_scroll_px = next;
                             self.apps_target_px = next;
-                            changed = true;
+                            changed = next.round() != prev.round();
                         }
                     }
                     ScrollColumn::Tiles => {
                         let max_px = self.max_tiles_scroll_px();
-                        let next = (self.tiles_scroll_px + delta).clamp(0.0, max_px);
-                        if (next - self.tiles_scroll_px).abs() > 0.05 {
+                        let prev = self.tiles_scroll_px;
+                        let next = (prev + delta).clamp(0.0, max_px);
+                        if (next - prev).abs() > 1e-4 {
                             self.tiles_scroll_px = next;
                             self.tiles_target_px = next;
-                            changed = true;
+                            changed = next.round() != prev.round();
                         }
                     }
                     ScrollColumn::Results => {
                         let max_px = self.max_results_scroll_px();
-                        let next = (self.results_scroll_px + delta).clamp(0.0, max_px);
-                        if (next - self.results_scroll_px).abs() > 0.05 {
+                        let prev = self.results_scroll_px;
+                        let next = (prev + delta).clamp(0.0, max_px);
+                        if (next - prev).abs() > 1e-4 {
                             self.results_scroll_px = next;
                             self.results_target_px = next;
-                            changed = true;
+                            changed = next.round() != prev.round();
                         }
                     }
                 }
@@ -1492,14 +1543,49 @@ impl StartMenuState {
             return true;
         }
 
+        if self.selecting_folder_rename
+            && let Some(renderer) = r
+        {
+            let (ix, _, iw, _) = Self::folder_rename_box_rect(w, FLYOUT_H);
+            let text_x = ix + 8.0;
+            let text_w = (iw - 16.0).max(20.0);
+            let rel_x = (x as f32) - text_x + self.folder_rename_input.scroll_x;
+            let idx = renderer.hit_test_text_char(&self.folder_rename_input.text, rel_x, FontKind::BodyBold);
+            self.folder_rename_input.set_caret(idx, true);
+            let caret_x = renderer.measure_text_x(
+                &self.folder_rename_input.text,
+                self.folder_rename_input.caret,
+                FontKind::BodyBold,
+            );
+            self.folder_rename_input.ensure_caret_visible(caret_x, text_w);
+            return true;
+        }
+
         if let Some(drag) = self.scroll_drag {
             self.apply_scrollbar_drag(drag.col, drag.grab_offset, y as f32, w);
             return true;
         }
 
         if let Some(ms) = &mut self.middle_scroll {
+            let prev_dir = if ms.cur_y - ms.origin_y < -MIDDLE_SCROLL_DEADZONE {
+                -1i8
+            } else if ms.cur_y - ms.origin_y > MIDDLE_SCROLL_DEADZONE {
+                1i8
+            } else {
+                0i8
+            };
             ms.cur_y = y as f32;
-            return false;
+            if (ms.cur_y - ms.origin_y).abs() > 10.0 {
+                ms.dragged = true;
+            }
+            let next_dir = if ms.cur_y - ms.origin_y < -MIDDLE_SCROLL_DEADZONE {
+                -1i8
+            } else if ms.cur_y - ms.origin_y > MIDDLE_SCROLL_DEADZONE {
+                1i8
+            } else {
+                0i8
+            };
+            return prev_dir != next_dir;
         }
 
         if let Some(mut td) = self.tile_drag.take() {
@@ -1516,8 +1602,9 @@ impl StartMenuState {
                 if let Some((dst_idx, in_merge)) = self.hit_tile_grid(xf, yf, w as f32)
                     && dst_idx != td.src_idx
                 {
+                    let dst_is_folder = matches!(self.tiles.get(dst_idx), Some(StartTileItem::Folder { .. }));
                     td.hover_target_idx = Some(dst_idx);
-                    td.hover_merge = src_is_app && in_merge;
+                    td.hover_merge = src_is_app && (in_merge || dst_is_folder);
                 } else {
                     td.hover_target_idx = None;
                     td.hover_merge = false;
@@ -1562,6 +1649,9 @@ impl StartMenuState {
     }
 
     pub fn on_middle_down(&mut self, x: i32, y: i32, w: i32) -> StartAction {
+        if self.middle_scroll.take().is_some() {
+            return StartAction::ReleaseRedraw;
+        }
         if self.rail_expanded || self.power_menu_open || self.open_folder_id.is_some() {
             return StartAction::None;
         }
@@ -1596,19 +1686,26 @@ impl StartMenuState {
         let Some(col) = col else {
             return StartAction::None;
         };
+        let now = Instant::now();
         self.middle_scroll = Some(MiddleScrollState {
             col,
             origin_x: xf,
             origin_y: yf,
             cur_y: yf,
-            last_tick: Instant::now(),
+            dragged: false,
+            started_at: now,
+            last_tick: now,
         });
         StartAction::CaptureRedraw
     }
 
     pub fn on_middle_up(&mut self) -> StartAction {
-        if self.middle_scroll.take().is_some() {
-            return StartAction::ReleaseRedraw;
+        if let Some(ms) = &self.middle_scroll {
+            // Hold-and-drag stops on release; quick middle-click stays in sticky browser autoscroll until next click/Esc.
+            if ms.dragged || ms.started_at.elapsed() >= std::time::Duration::from_millis(240) {
+                self.middle_scroll = None;
+                return StartAction::ReleaseRedraw;
+            }
         }
         StartAction::None
     }
@@ -1649,6 +1746,7 @@ impl StartMenuState {
                     StartTileItem::Folder { id, .. } => {
                         self.open_folder_id = Some(id);
                         self.folder_rename_active = false;
+                        self.folder_picker_open = false;
                         return StartAction::ReleaseRedraw;
                     }
                 }
@@ -1656,12 +1754,37 @@ impl StartMenuState {
             return StartAction::ReleaseRedraw;
         }
 
-        let was_capturing = self.selecting_search || self.scroll_drag.take().is_some();
+        let was_capturing = self.selecting_search
+            || self.selecting_folder_rename
+            || self.scroll_drag.take().is_some();
         self.selecting_search = false;
+        self.selecting_folder_rename = false;
         if was_capturing {
             return StartAction::ReleaseRedraw;
         }
         StartAction::None
+    }
+
+    fn folder_rename_box_rect(w: i32, h: i32) -> (f32, f32, f32, f32) {
+        let (ox, oy, ow, _) = Self::folder_overlay_rect(w, h);
+        (ox + 12.0, oy + 8.0, ow - 80.0, 28.0)
+    }
+
+    pub fn is_over_text_input_at(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        if self.is_over_search_bar_at(x, y, w) {
+            return true;
+        }
+        if !self.is_search_mode()
+            && self.open_folder_id.is_some()
+            && self.folder_rename_active
+            && self.context_menu.is_none()
+        {
+            let (ix, iy, iw, ih) = Self::folder_rename_box_rect(w, h);
+            let xf = x as f32;
+            let yf = y as f32;
+            return xf >= ix && xf <= ix + iw && yf >= iy && yf <= iy + ih;
+        }
+        false
     }
 
     pub fn is_over_search_bar_at(&self, x: i32, y: i32, w: i32) -> bool {
@@ -1859,15 +1982,17 @@ impl StartMenuState {
         {
             let (ox, oy, ow, oh) = Self::folder_overlay_rect(w, h);
             if xf >= ox && xf <= ox + ow && yf >= oy && yf <= oy + oh {
-                // Header bar: close button, rename button, or title click to rename
+                // Header bar: close button, rename button, or interactive folder-name text input
                 if !right && yf <= oy + 44.0 {
                     if xf >= ox + ow - 34.0 {
                         if self.folder_rename_active {
                             self.commit_folder_rename();
                             self.open_folder_id = None;
+                            self.folder_picker_open = false;
                             return StartAction::TileOp;
                         }
                         self.open_folder_id = None;
+                        self.folder_picker_open = false;
                         return StartAction::Redraw;
                     }
                     if xf >= ox + ow - 64.0 {
@@ -1882,12 +2007,84 @@ impl StartMenuState {
                         self.begin_folder_rename(&fname);
                         return StartAction::Redraw;
                     }
-                    return StartAction::Redraw;
+                    let (ix, _, iw, _) = Self::folder_rename_box_rect(w, h);
+                    let text_x = ix + 8.0;
+                    let text_w = (iw - 16.0).max(20.0);
+                    let rel_x = xf - text_x + self.folder_rename_input.scroll_x;
+                    let hit_char = r
+                        .map(|ren| ren.hit_test_text_char(&self.folder_rename_input.text, rel_x, FontKind::BodyBold))
+                        .unwrap_or_else(|| self.folder_rename_input.char_len());
+                    if dbl {
+                        self.folder_rename_input.select_word_at(hit_char);
+                        self.selecting_folder_rename = false;
+                        return StartAction::Redraw;
+                    }
+                    self.folder_rename_input.set_caret(hit_char, shift);
+                    if let Some(ren) = r {
+                        let caret_x = ren.measure_text_x(
+                            &self.folder_rename_input.text,
+                            self.folder_rename_input.caret,
+                            FontKind::BodyBold,
+                        );
+                        self.folder_rename_input.ensure_caret_visible(caret_x, text_w);
+                    }
+                    self.selecting_folder_rename = true;
+                    return StartAction::CaptureRedraw;
                 }
 
                 if self.folder_rename_active {
                     self.commit_folder_rename();
                     return StartAction::TileOp;
+                }
+
+                // Footer toggle button ("+ Добавить плитку" / "← Назад в папку") when folder has items
+                let foot_y = oy + oh - 36.0;
+                if !items.is_empty()
+                    && !right
+                    && yf >= foot_y
+                    && yf <= oy + oh - 6.0
+                    && xf >= ox + 12.0
+                    && xf <= ox + ow - 12.0
+                {
+                    self.folder_picker_open = !self.folder_picker_open;
+                    return StartAction::Redraw;
+                }
+
+                let show_picker = items.is_empty() || self.folder_picker_open;
+                if show_picker {
+                    let candidates: Vec<PinnedTile> = self
+                        .tiles
+                        .iter()
+                        .filter_map(|t| match t {
+                            StartTileItem::App(a) => Some(a.clone()),
+                            StartTileItem::Folder { .. } => None,
+                        })
+                        .take(12)
+                        .collect();
+                    let gx = ox + 12.0;
+                    let gy = oy + 72.0;
+                    let gw = ow - 24.0;
+                    let cell_w = (gw - 16.0) / 3.0;
+                    let cell_h = 74.0;
+                    let rel_x = xf - gx;
+                    let rel_y = yf - gy;
+                    if !right && rel_x >= 0.0 && rel_y >= 0.0 && yf < foot_y {
+                        let col = (rel_x / (cell_w + 8.0)) as usize;
+                        let row = (rel_y / (cell_h + 8.0)) as usize;
+                        let in_x = rel_x - (col as f32) * (cell_w + 8.0);
+                        let in_y = rel_y - (row as f32) * (cell_h + 8.0);
+                        let idx = row * 3 + col;
+                        if col < 3 && in_x <= cell_w && in_y <= cell_h
+                            && let Some(tile) = candidates.get(idx).cloned()
+                        {
+                            self.pending_tile_op = Some(PendingTileOp::AddToFolder {
+                                folder_id: fid,
+                                tile,
+                            });
+                            return StartAction::TileOp;
+                        }
+                    }
+                    return StartAction::Redraw;
                 }
 
                 let gx = ox + 12.0;
@@ -1897,7 +2094,7 @@ impl StartMenuState {
                 let cell_h = 94.0;
                 let rel_x = xf - gx;
                 let rel_y = yf - gy;
-                if rel_x >= 0.0 && rel_y >= 0.0 {
+                if rel_x >= 0.0 && rel_y >= 0.0 && yf < foot_y {
                     let col = (rel_x / (cell_w + 8.0)) as usize;
                     let row = (rel_y / (cell_h + 8.0)) as usize;
                     let in_x = rel_x - (col as f32) * (cell_w + 8.0);
@@ -1936,6 +2133,7 @@ impl StartMenuState {
                     self.commit_folder_rename();
                 }
                 self.open_folder_id = None;
+                self.folder_picker_open = false;
                 if had_rename {
                     return StartAction::TileOp;
                 }
@@ -2168,6 +2366,12 @@ impl StartMenuState {
                     hover_merge: false,
                 });
                 return StartAction::CaptureRedraw;
+            } else if right {
+                let tiles_x = content_x + APPS_W + 16.0;
+                if xf >= tiles_x && xf <= wf - 10.0 && yf >= APPS_LIST_Y && yf < hf - 12.0 {
+                    self.context_menu = Some(StartContextMenu::for_empty_tiles(xf, yf));
+                    return StartAction::Redraw;
+                }
             }
         } else {
             // Filter chips + sort selector bar
@@ -2313,6 +2517,15 @@ impl StartMenuState {
             }
             ContextAction::UnpinFromStart => {
                 self.pending_tile_op = Some(PendingTileOp::UnpinApp(menu.target.clone()));
+                StartAction::TileOp
+            }
+            ContextAction::CreateEmptyFolder => {
+                let def_name = if self.ui_lang_ru { "Новая папка" } else { "New folder" };
+                self.pending_tile_op = Some(PendingTileOp::CreateFolder {
+                    name: def_name.to_string(),
+                    initial: Vec::new(),
+                    open_and_rename: true,
+                });
                 StartAction::TileOp
             }
             ContextAction::CreateFolderWithItem => {
@@ -2858,19 +3071,20 @@ impl StartMenuState {
                     let iy = oy + 8.0;
                     let iw = ow - 80.0;
                     let ih = 28.0;
+                    let sx = self.folder_rename_input.scroll_x;
                     r.fill_rounded_rect(ix, iy, iw, ih, 8.0, pal.card_bg);
                     r.stroke_rounded_rect(ix, iy, iw, ih, 8.0, 1.2, pal.accent);
                     r.push_clip(ix + 6.0, iy + 2.0, iw - 12.0, ih - 4.0);
                     if let Some((s, e)) = self.folder_rename_input.selection_range() {
-                        let x1 = r.measure_text_x(&self.folder_rename_input.text, s, FontKind::BodyBold);
-                        let x2 = r.measure_text_x(&self.folder_rename_input.text, e, FontKind::BodyBold);
+                        let x1 = r.measure_text_x(&self.folder_rename_input.text, s, FontKind::BodyBold) - sx;
+                        let x2 = r.measure_text_x(&self.folder_rename_input.text, e, FontKind::BodyBold) - sx;
                         r.fill_rounded_rect(ix + 8.0 + x1, iy + 4.0, (x2 - x1).max(2.0), ih - 8.0, 3.0, pal.accent_soft);
                     }
                     r.draw_text(
                         &self.folder_rename_input.text,
-                        ix + 8.0,
+                        ix + 8.0 - sx,
                         iy,
-                        iw - 16.0,
+                        (iw - 16.0) + sx + 200.0,
                         ih,
                         FontKind::BodyBold,
                         TextAlign::Left,
@@ -2883,7 +3097,8 @@ impl StartMenuState {
                                 &self.folder_rename_input.text,
                                 self.folder_rename_input.caret,
                                 FontKind::BodyBold,
-                            );
+                            )
+                            - sx;
                         r.draw_line(cx, iy + 5.0, cx, iy + ih - 5.0, 1.5, pal.accent);
                     }
                     r.pop_clip();
@@ -2927,28 +3142,86 @@ impl StartMenuState {
 
                 r.draw_line(ox + 12.0, oy + 44.0, ox + ow - 12.0, oy + 44.0, 1.0, pal.divider);
 
-                if items.is_empty() {
+                let foot_y = oy + oh - 36.0;
+                let show_picker = items.is_empty() || self.folder_picker_open;
+                if show_picker {
                     r.draw_text(
                         if ru {
-                            "Пустая папка\nПеретащите плитку или ПКМ → «Добавить в папку»"
+                            "Нажмите на плитку, чтобы добавить в папку:"
                         } else {
-                            "Empty folder\nDrag a tile or right-click → “Add to folder”"
+                            "Click a tile to add to this folder:"
                         },
-                        ox + 18.0,
-                        oy + 110.0,
-                        ow - 36.0,
-                        60.0,
+                        ox + 14.0,
+                        oy + 48.0,
+                        ow - 28.0,
+                        20.0,
                         FontKind::Xs,
-                        TextAlign::Center,
+                        TextAlign::Left,
                         pal.muted,
                     );
+                    let candidates: Vec<&PinnedTile> = self
+                        .tiles
+                        .iter()
+                        .filter_map(|t| match t {
+                            StartTileItem::App(a) => Some(a),
+                            StartTileItem::Folder { .. } => None,
+                        })
+                        .take(12)
+                        .collect();
+                    let gx = ox + 12.0;
+                    let gy = oy + 72.0;
+                    let gw = ow - 24.0;
+                    let cell_w = (gw - 16.0) / 3.0;
+                    let cell_h = 74.0;
+                    r.push_clip(ox + 6.0, oy + 68.0, ow - 12.0, (foot_y - (oy + 70.0)).max(20.0));
+                    for (idx, tile) in candidates.iter().enumerate() {
+                        let col = idx % 3;
+                        let row = idx / 3;
+                        let tx = gx + (col as f32) * (cell_w + 8.0);
+                        let ty = gy + (row as f32) * (cell_h + 8.0);
+                        let hov = self.context_menu.is_none() && self.hit(tx, ty, cell_w, cell_h);
+                        r.fill_rounded_rect(
+                            tx,
+                            ty,
+                            cell_w,
+                            cell_h,
+                            10.0,
+                            if hov { pal.accent_soft } else { pal.card_bg },
+                        );
+                        r.stroke_rounded_rect(
+                            tx,
+                            ty,
+                            cell_w,
+                            cell_h,
+                            10.0,
+                            1.0,
+                            if hov { pal.accent } else { pal.border },
+                        );
+                        let ix = tx + (cell_w - 26.0) * 0.5;
+                        let drew = !tile.icon_path.is_empty()
+                            && r.draw_file_icon(&tile.icon_path, ix, ty + 10.0, 26.0);
+                        if !drew {
+                            draw_gear_glyph_scaled(r, tx + cell_w * 0.5, ty + 23.0, 1.3, pal.accent);
+                        }
+                        r.draw_text(
+                            &tile.name,
+                            tx + 4.0,
+                            ty + 42.0,
+                            cell_w - 8.0,
+                            28.0,
+                            FontKind::Xs,
+                            TextAlign::Center,
+                            pal.text,
+                        );
+                    }
+                    r.pop_clip();
                 } else {
                     let gx = ox + 12.0;
                     let gy = oy + 52.0;
                     let gw = ow - 24.0;
                     let cell_w = (gw - 16.0) / 3.0;
                     let cell_h = 94.0;
-                    r.push_clip(ox + 6.0, oy + 46.0, ow - 12.0, oh - 54.0);
+                    r.push_clip(ox + 6.0, oy + 46.0, ow - 12.0, (foot_y - (oy + 50.0)).max(20.0));
                     for (idx, tile) in items.iter().take(12).enumerate() {
                         let col = idx % 3;
                         let row = idx / 3;
@@ -2991,6 +3264,45 @@ impl StartMenuState {
                     }
                     r.pop_clip();
                 }
+
+                // Footer action button ("+ Добавить плитку" / "Готово")
+                let f_hov = self.context_menu.is_none() && self.hit(ox + 12.0, foot_y, ow - 24.0, 28.0);
+                r.fill_rounded_rect(
+                    ox + 12.0,
+                    foot_y,
+                    ow - 24.0,
+                    28.0,
+                    8.0,
+                    if f_hov { pal.accent_soft } else { pal.card_bg },
+                );
+                r.stroke_rounded_rect(
+                    ox + 12.0,
+                    foot_y,
+                    ow - 24.0,
+                    28.0,
+                    8.0,
+                    1.0,
+                    if f_hov { pal.accent } else { pal.border },
+                );
+                let foot_lbl = if !items.is_empty() && self.folder_picker_open {
+                    if ru { "← Назад в папку" } else { "← Back to folder" }
+                } else if items.is_empty() {
+                    if ru { "Или перетащите любую плитку на папку" } else { "Or drag any tile onto the folder" }
+                } else if ru {
+                    "+ Добавить плитку"
+                } else {
+                    "+ Add tile"
+                };
+                r.draw_text(
+                    foot_lbl,
+                    ox + 12.0,
+                    foot_y,
+                    ow - 24.0,
+                    28.0,
+                    FontKind::Xs,
+                    TextAlign::Center,
+                    if f_hov { pal.accent } else { pal.text },
+                );
             }
         } else {
             // Search filter chips & sort selector bar (row 1)
@@ -3513,8 +3825,11 @@ impl StartMenuState {
                     ContextAction::UnpinFromStart => {
                         if ru { "Открепить с экрана" } else { "Unpin from Start" }
                     }
-                    ContextAction::CreateFolderWithItem => {
+                    ContextAction::CreateEmptyFolder => {
                         if ru { "Создать папку" } else { "Create folder" }
+                    }
+                    ContextAction::CreateFolderWithItem => {
+                        if ru { "Добавить в новую папку" } else { "Add to new folder" }
                     }
                     ContextAction::AddToFolderSubmenu => {
                         if ru { "Добавить в папку" } else { "Add to folder" }
@@ -3565,13 +3880,16 @@ impl StartMenuState {
         if let Some(ms) = &self.middle_scroll {
             let ox = ms.origin_x;
             let oy = ms.origin_y;
-            r.fill_circle(ox, oy, 13.0, pal.card_active);
-            r.stroke_circle(ox, oy, 13.0, 1.2, pal.border);
-            r.fill_circle(ox, oy, 2.4, pal.accent);
-            r.draw_line(ox - 3.5, oy - 5.5, ox, oy - 9.0, 1.5, pal.text);
-            r.draw_line(ox, oy - 9.0, ox + 3.5, oy - 5.5, 1.5, pal.text);
-            r.draw_line(ox - 3.5, oy + 5.5, ox, oy + 9.0, 1.5, pal.text);
-            r.draw_line(ox, oy + 9.0, ox + 3.5, oy + 5.5, 1.5, pal.text);
+            let dir = self.middle_scroll_dir().unwrap_or(0);
+            let up_col = if dir < 0 { pal.accent } else { pal.text };
+            let dn_col = if dir > 0 { pal.accent } else { pal.text };
+            r.fill_circle(ox, oy, 14.0, pal.card_active);
+            r.stroke_circle(ox, oy, 14.0, 1.3, if dir != 0 { pal.accent } else { pal.border });
+            r.fill_circle(ox, oy, 2.5, pal.accent);
+            r.draw_line(ox - 3.8, oy - 5.5, ox, oy - 9.5, 1.6, up_col);
+            r.draw_line(ox, oy - 9.5, ox + 3.8, oy - 5.5, 1.6, up_col);
+            r.draw_line(ox - 3.8, oy + 5.5, ox, oy + 9.5, 1.6, dn_col);
+            r.draw_line(ox, oy + 9.5, ox + 3.8, oy + 5.5, 1.6, dn_col);
         }
     }
 
@@ -3837,7 +4155,7 @@ fn draw_context_action_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, act: &Context
             r.draw_line(cx, cy - 0.5, cx, cy + 5.5, 1.3, col);
             r.draw_line(cx - 6.0, cy + 5.5, cx + 6.0, cy - 6.0, 1.6, col);
         }
-        ContextAction::CreateFolderWithItem => {
+        ContextAction::CreateEmptyFolder | ContextAction::CreateFolderWithItem => {
             draw_folder_outline_glyph(r, cx, cy, col);
             r.draw_line(cx - 2.5, cy + 1.0, cx + 2.5, cy + 1.0, 1.4, col);
             r.draw_line(cx, cy - 1.5, cx, cy + 3.5, 1.4, col);
@@ -4028,6 +4346,8 @@ mod tests {
             open_folder_id: None,
             folder_rename_active: false,
             folder_rename_input: TextInputState::new(),
+            selecting_folder_rename: false,
+            folder_picker_open: false,
             pending_tile_op: None,
             context_menu: None,
             apps_view: StartAppsView::All,
@@ -4103,7 +4423,7 @@ mod tests {
 
         let mact = st.on_middle_down(140, 200, FLYOUT_W);
         assert_eq!(mact, StartAction::CaptureRedraw);
-        assert!(st.is_middle_scrolling());
+        assert!(st.middle_scroll_dir().is_some());
         st.on_mouse_move(140, 290, FLYOUT_W, None);
         if let Some(ms) = &mut st.middle_scroll {
             ms.last_tick = Instant::now() - std::time::Duration::from_millis(20);
@@ -4111,7 +4431,7 @@ mod tests {
         assert!(st.tick_scroll());
         assert!(st.apps_scroll_px > 0.0);
         assert_eq!(st.on_middle_up(), StartAction::ReleaseRedraw);
-        assert!(!st.is_middle_scrolling());
+        assert!(st.middle_scroll_dir().is_none());
     }
 
     #[test]

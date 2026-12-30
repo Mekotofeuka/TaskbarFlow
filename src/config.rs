@@ -214,11 +214,8 @@ impl Config {
         self.glass_blur = self.glass_blur.clamp(0, 12);
         self.glass_specular = self.glass_specular.clamp(0, 100);
         self.glass_fps = match self.glass_fps {
-            0 | 1 | 15 | 30 | 60 => self.glass_fps,
-            v if v < 8 => 1,
-            v if v < 23 => 15,
-            v if v < 45 => 30,
-            _ => 60,
+            0 | 1 => self.glass_fps,
+            v => v.clamp(5, 360),
         };
         let mut pts: Vec<[f64; 2]> = self
             .custom_curve
@@ -511,6 +508,7 @@ mod tests {
             animation_speed_ms: 0,
             primary_opacity: 0,
             taskbar_rounding: 999,
+            glass_fps: 999,
             center_primary_only: true,
             center_secondary_only: true,
             ..Config::default()
@@ -519,8 +517,15 @@ mod tests {
         assert_eq!(cfg.animation_speed_ms, 1);
         assert_eq!(cfg.primary_opacity, 10);
         assert_eq!(cfg.taskbar_rounding, 48);
+        assert_eq!(cfg.glass_fps, 360);
         assert!(cfg.center_primary_only);
         assert!(!cfg.center_secondary_only);
+
+        for (raw, expected) in [(0, 0), (1, 1), (3, 5), (75, 75), (144, 144), (240, 240)] {
+            cfg.glass_fps = raw;
+            cfg.sanitize();
+            assert_eq!(cfg.glass_fps, expected);
+        }
     }
 
     #[test]

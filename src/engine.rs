@@ -696,7 +696,12 @@ fn sync_all(
             tb.screen_w = mon.bounds.right - mon.bounds.left;
             tb.screen_h = mon.bounds.bottom - mon.bounds.top;
         }
+        let prev_has_maximized = tb.has_maximized;
         tb.has_maximized = max_monitors.iter().any(|m| m == &tb.monitor_name);
+        if tb.has_maximized != prev_has_maximized {
+            tb.composition_synced = false;
+            tb.last_applied_style = None;
+        }
         tb.is_fullscreen = fullscreen_monitors.iter().any(|m| m == &tb.monitor_name);
         let effective_style = if cfg.paused || tb.is_fullscreen {
             TaskbarStyleMode::Default
@@ -873,6 +878,7 @@ fn sync_all(
                 tb.fullscreen_covered = true;
             }
             win32_api::TaskbarFullscreenState::None => {
+                let exited_fs = tb.fullscreen_covered;
                 if tb.demoted_for_fullscreen
                     || tb.fullscreen_covered
                     || (!autohidden && !win32_api::is_window_topmost(tb.tray_hwnd))
@@ -881,6 +887,10 @@ fn sync_all(
                     tb.demoted_for_fullscreen = false;
                 }
                 tb.fullscreen_covered = false;
+                if exited_fs {
+                    tb.composition_synced = false;
+                    tb.last_applied_style = None;
+                }
             }
         }
 

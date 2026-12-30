@@ -870,6 +870,44 @@
     border-color: var(--accent);
     font-weight: 600;
   }
+  .fps-custom {
+    display: inline-flex;
+    align-items: center;
+    height: 30px;
+    padding: 0 9px 0 8px;
+    gap: 4px;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--ink-2);
+    transition: background 150ms var(--ease), color 150ms var(--ease), border-color 150ms var(--ease);
+  }
+  .fps-custom:hover { border-color: var(--ink-3); color: var(--ink); }
+  .fps-custom:focus-within { border-color: var(--accent); color: var(--ink); }
+  .fps-custom.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .fps-custom-input {
+    width: 56px;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: inherit;
+    font: 600 12px var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    -moz-appearance: textfield;
+  }
+  .fps-custom-input::placeholder { color: var(--ink-3); font-weight: 400; }
+  .fps-custom-input::-webkit-inner-spin-button,
+  .fps-custom-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+  .fps-custom-unit {
+    font: 500 11px var(--font-sans);
+    opacity: 0.78;
+    user-select: none;
+  }
 
   /* Easing curve interactive graph */
   .curve-box {
@@ -1377,7 +1415,7 @@
                   </div>
                 </div>
                 <div class="divider"></div>
-                <div class="row" style="flex-wrap:wrap">
+                <div class="row" style="flex-direction:column;align-items:stretch;gap:10px">
                   <div class="row-info">
                     <span class="row-label" data-i18n="glass_fps_label"></span>
                     <span class="row-hint" data-i18n="glass_fps_hint"></span>
@@ -1388,6 +1426,10 @@
                     <button class="fps-pill" data-fps="15" type="button">15 FPS</button>
                     <button class="fps-pill" data-fps="30" type="button">30 FPS</button>
                     <button class="fps-pill" data-fps="60" type="button">60 FPS</button>
+                    <label class="fps-custom" id="glassFpsCustomWrap">
+                      <input type="number" id="glassFpsCustom" class="fps-custom-input" min="5" max="360" step="1" inputmode="numeric" />
+                      <span class="fps-custom-unit">FPS</span>
+                    </label>
                   </div>
                 </div>
               </div>
@@ -1823,8 +1865,8 @@ const I18N = {
     status_active: 'Активен', status_paused: 'На паузе', status_off: 'Остановлен',
     status_pausing: 'Ставится на паузу…', status_resuming: 'Возобновляется…',
     btn_pause: 'Пауза', btn_resume: 'Возобновить', btn_test_anim: 'Тест движения',
-    chip_monitors: 'Экраны: {n}', chip_hook_on: 'Без мерцания ({n})', chip_hook_wait: 'Подключение…',
-    daemon_sub: 'PID {pid} · {n} экр.',
+    chip_monitors: 'Экраны: {n}', chip_hook_on: 'Без мерцания', chip_hook_tip: 'Анти-мерцание активно: блокирует сбросы стиля от Windows (перехватов: {n})', chip_hook_wait: 'Подключение…',
+    daemon_sub: 'PID {pid} · {displays}',
     preview_title: 'Предпросмотр',
     bg_slate: 'Графит', bg_ocean: 'Океан', bg_sunset: 'Закат', bg_light: 'Светлый', bg_wallpaper: 'Мои обои',
     bg_motion: 'Движение',
@@ -1843,8 +1885,12 @@ const I18N = {
     glass_card_desc: 'Глубина преломления, цветовой сдвиг краёв, мягкость размытия и частота обновления фона',
     glass_refr: 'Преломление краёв', glass_disp: 'Дисперсия краёв', glass_blur: 'Размытие ядра', glass_spec: 'Блик по кромке',
     glass_fps_label: 'Частота обновления фона',
-    glass_fps_hint: 'Для живых обоев (Wallpaper Engine / Lively). В простое и на статичных обоях — 0% CPU',
-    glass_fps_eco: 'Рекомендуемая (Эко)', glass_fps_static: 'Статика (0% CPU)',
+    glass_fps_hint: 'Эко (0 FPS): обновляется только при движении живых обоев, в покое 0% CPU. Статика: 1 кадр, фон не перечитывается. Пресет или своё число (5–360): фиксированный FPS.',
+    glass_fps_eco: 'Эко (авто)', glass_fps_static: 'Статика (1 кадр)',
+    glass_fps_eco_tip: 'Обновляется только при движении живых обоев, в покое 0% CPU',
+    glass_fps_static_tip: 'Снимает 1 кадр и больше не перечитывает фон (0% CPU)',
+    glass_fps_custom_ph: '75, 144…',
+    glass_fps_custom_tip: 'Своя частота от 5 до 360 FPS (например 75, 140, 144, 240)',
     tint_card_title: 'Цвет, форма и прозрачность',
     tint_card_desc: 'Оттенок фона, скругление углов и раздельные островки',
     tint_color: 'Цвет оттенка', tint_color_hint: 'Используется в режимах стекла, акрила, тинта и заливки',
@@ -1946,8 +1992,8 @@ const I18N = {
     status_active: 'Active', status_paused: 'Paused', status_off: 'Stopped',
     status_pausing: 'Pausing…', status_resuming: 'Resuming…',
     btn_pause: 'Pause', btn_resume: 'Resume', btn_test_anim: 'Test motion',
-    chip_monitors: 'Displays: {n}', chip_hook_on: 'Flicker-free ({n})', chip_hook_wait: 'Attaching…',
-    daemon_sub: 'PID {pid} · {n} disp.',
+    chip_monitors: 'Displays: {n}', chip_hook_on: 'Flicker-free', chip_hook_tip: 'Anti-flicker active: blocks Windows style resets (intercepted: {n})', chip_hook_wait: 'Attaching…',
+    daemon_sub: 'PID {pid} · {displays}',
     preview_title: 'Live preview',
     bg_slate: 'Slate', bg_ocean: 'Ocean', bg_sunset: 'Sunset', bg_light: 'Light', bg_wallpaper: 'My wallpaper',
     bg_motion: 'Motion',
@@ -1966,8 +2012,12 @@ const I18N = {
     glass_card_desc: 'Edge refraction strength, RGB dispersion, core blur, specular highlight, and backdrop refresh rate',
     glass_refr: 'Edge refraction', glass_disp: 'RGB dispersion', glass_blur: 'Core blur', glass_spec: 'Edge highlight',
     glass_fps_label: 'Backdrop refresh rate',
-    glass_fps_hint: 'For animated wallpapers (Wallpaper Engine / Lively). Static wallpapers always use 0% CPU',
-    glass_fps_eco: 'Recommended (Eco)', glass_fps_static: 'Static (0% CPU)',
+    glass_fps_hint: 'Eco (0 FPS): refreshes only while live wallpaper moves, 0% idle CPU. Static: 1 frame, backdrop is never re-read. Preset or custom value (5–360): fixed FPS.',
+    glass_fps_eco: 'Eco (auto)', glass_fps_static: 'Static (1 frame)',
+    glass_fps_eco_tip: 'Refreshes only while live wallpaper moves, 0% CPU when idle',
+    glass_fps_static_tip: 'Captures 1 frame and never re-reads the backdrop (0% CPU)',
+    glass_fps_custom_ph: '75, 144…',
+    glass_fps_custom_tip: 'Any custom rate from 5 to 360 FPS (e.g. 75, 140, 144, 240)',
     tint_card_title: 'Color, shape & opacity',
     tint_card_desc: 'Background tint, corner rounding, and floating dock islands',
     tint_color: 'Tint color', tint_color_hint: 'Used for glass, acrylic, blur, tint, and solid styles',
@@ -2222,6 +2272,17 @@ function applyTranslations() {
   });
   const skipInp = document.getElementById('skipResInput');
   if (skipInp) skipInp.placeholder = t('skip_placeholder');
+  const fpsInp = document.getElementById('glassFpsCustom');
+  if (fpsInp) {
+    fpsInp.placeholder = t('glass_fps_custom_ph');
+    fpsInp.setAttribute('aria-label', t('glass_fps_custom_tip'));
+  }
+  const fpsCustomWrap = document.getElementById('glassFpsCustomWrap');
+  if (fpsCustomWrap) fpsCustomWrap.title = t('glass_fps_custom_tip');
+  const ecoBtn = document.querySelector('#glassFpsPills .fps-pill[data-fps="0"]');
+  if (ecoBtn) ecoBtn.title = t('glass_fps_eco_tip');
+  const staticBtn = document.querySelector('#glassFpsPills .fps-pill[data-fps="1"]');
+  if (staticBtn) staticBtn.title = t('glass_fps_static_tip');
   const mockLang = document.getElementById('mockLangLabel');
   if (mockLang) mockLang.textContent = lang().toUpperCase();
 
@@ -2285,14 +2346,23 @@ function syncGlassCardVisibility() {
   document.getElementById('liquidGlassWrap').classList.toggle('collapsed', !active);
 }
 
-function syncGlassFpsPills() {
+function syncGlassFpsPills(forceInput = false) {
   if (!cfg) return;
   const fps = Number(cfg.glass_fps || 0);
+  let matchedPreset = false;
   document.querySelectorAll('#glassFpsPills .fps-pill').forEach(b => {
     const on = Number(b.dataset.fps) === fps;
+    if (on) matchedPreset = true;
     b.classList.toggle('active', on);
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
+  const wrap = document.getElementById('glassFpsCustomWrap');
+  const inp = document.getElementById('glassFpsCustom');
+  const isCustom = !matchedPreset && fps >= 5;
+  if (wrap) wrap.classList.toggle('active', isCustom);
+  if (inp && (forceInput || document.activeElement !== inp)) {
+    inp.value = isCustom ? String(fps) : '';
+  }
 }
 
 /* Custom Rounded Animated Select Component with full Keyboard Navigation */
@@ -3388,6 +3458,18 @@ function updateSliderLabels() {
   document.getElementById('vFlyoutDelay').textContent = `${flDelay} ${ms}`;
 }
 
+function formatDisplaysCount(n) {
+  const abs = Math.abs(Number(n) || 0);
+  if (lang() === 'ru') {
+    const mod100 = abs % 100;
+    const mod10 = abs % 10;
+    if (mod10 === 1 && mod100 !== 11) return `${abs} экран`;
+    if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${abs} экрана`;
+    return `${abs} экранов`;
+  }
+  return abs === 1 ? `${abs} display` : `${abs} displays`;
+}
+
 function renderTelemetry(tm) {
   telemetry = tm;
   const running = tm && tm.running;
@@ -3406,17 +3488,20 @@ function renderTelemetry(tm) {
   document.getElementById('txtRam').textContent = ramMb;
   document.getElementById('chipRam').textContent = ramMb;
   document.getElementById('chipMonitors').textContent = t('chip_monitors', { n: monCount });
-  document.getElementById('txtDaemonSub').textContent = running ? t('daemon_sub', { pid: tm.daemon_pid || 0, n: monCount }) : t('status_off');
+  document.getElementById('txtDaemonSub').textContent = running ? t('daemon_sub', { pid: tm.daemon_pid || 0, displays: formatDisplaysCount(monCount) }) : t('status_off');
 
   const hookChip = document.getElementById('chipHook');
   if (running && tm.hook_status === 'active') {
     hookChip.style.display = 'inline-flex';
-    hookChip.textContent = t('chip_hook_on', { n: tm.hook_override_count || 0 });
+    hookChip.textContent = t('chip_hook_on');
+    hookChip.title = t('chip_hook_tip', { n: tm.hook_override_count || 0 });
   } else if (running && tm.hook_status === 'attaching') {
     hookChip.style.display = 'inline-flex';
     hookChip.textContent = t('chip_hook_wait');
+    hookChip.title = '';
   } else {
     hookChip.style.display = 'none';
+    hookChip.title = '';
   }
 
   document.getElementById('legacyAlert').style.display = (tm && tm.legacy_taskbarx_running) ? 'flex' : 'none';
@@ -3667,16 +3752,55 @@ function bindEvents() {
     else renderStageGlassCanvas();
   });
 
-  // Liquid Glass backdrop refresh FPS pills
+  // Liquid Glass backdrop refresh FPS pills & custom FPS input
   document.querySelectorAll('#glassFpsPills .fps-pill').forEach(btn => {
     btn.addEventListener('click', () => {
       if (!cfg) return;
       cfg.glass_fps = Number(btn.dataset.fps);
-      syncGlassFpsPills();
+      syncGlassFpsPills(true);
       pushConfigDebounced();
     });
   });
   bindPillArrowNav(document.getElementById('glassFpsPills'), '.fps-pill');
+  const fpsCustomInp = document.getElementById('glassFpsCustom');
+  if (fpsCustomInp) {
+    const commitCustomFps = () => {
+      if (!cfg) return;
+      const raw = fpsCustomInp.value.trim();
+      if (!raw) {
+        syncGlassFpsPills(true);
+        return;
+      }
+      const parsed = Math.round(Number(raw));
+      if (!Number.isFinite(parsed)) {
+        syncGlassFpsPills(true);
+        return;
+      }
+      cfg.glass_fps = Math.min(360, Math.max(5, parsed));
+      syncGlassFpsPills(true);
+      pushConfigDebounced();
+    };
+    fpsCustomInp.addEventListener('input', () => {
+      if (!cfg) return;
+      const raw = fpsCustomInp.value.trim();
+      if (!/^\d+$/.test(raw)) return;
+      const parsed = Number(raw);
+      if (parsed >= 5 && parsed <= 360) {
+        cfg.glass_fps = parsed;
+        syncGlassFpsPills(false);
+        pushConfigDebounced();
+      }
+    });
+    fpsCustomInp.addEventListener('change', commitCustomFps);
+    fpsCustomInp.addEventListener('blur', commitCustomFps);
+    fpsCustomInp.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commitCustomFps();
+        fpsCustomInp.blur();
+      }
+    });
+  }
 
   // Sliders
   const bindRange = (id, key) => {

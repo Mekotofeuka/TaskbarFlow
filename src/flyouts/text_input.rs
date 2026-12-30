@@ -4,9 +4,6 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
-use windows::core::{HSTRING, PCWSTR};
 
 const CF_UNICODETEXT_FMT: u32 = 13;
 const MAX_QUERY_CHARS: usize = 64;
@@ -357,21 +354,15 @@ pub fn get_clipboard_text() -> Option<String> {
     }
 }
 
-/// Launches `path` elevated via UAC (`ShellExecuteW` with `"runas"` verb).
+/// Launches `path` elevated via UAC asynchronously via `explorer.exe` (`"runas"` verb).
 pub fn run_as_administrator(path: &str) {
-    let verb = HSTRING::from("runas");
-    let file = HSTRING::from(path);
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    crate::flyouts::search_index::launch_shell_target_with_args(
+        path,
+        None,
+        None,
+        false,
+        Some("runas"),
+    );
 }
 
 #[cfg(test)]

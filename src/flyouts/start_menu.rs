@@ -33,6 +33,8 @@ pub enum PowerConfirm {
     Sleep,
     Restart,
     Shutdown,
+    WinRe,
+    Uefi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +71,7 @@ struct MiddleScrollState {
     last_tick: Instant,
 }
 
-const MIDDLE_SCROLL_DEADZONE: f32 = 14.0;
+const MIDDLE_SCROLL_DEADZONE: f32 = 10.0;
 
 fn middle_scroll_speed_px_s(dy: f32) -> f32 {
     let ady = dy.abs();
@@ -77,9 +79,9 @@ fn middle_scroll_speed_px_s(dy: f32) -> f32 {
         return 0.0;
     }
     let eff = ady - MIDDLE_SCROLL_DEADZONE;
-    // Chromium-like non-linear progressive curve: gentle slow creep right outside the deadzone,
-    // smoothly ramping up to fast scrolling as the cursor moves farther from the anchor.
-    dy.signum() * (eff * 1.35 + eff.powf(2.05) * 0.14).min(3400.0)
+    // Chromium/Brave-grade progressive velocity curve: smooth slow start just outside the 10px
+    // deadzone, accelerating steeply (eff^2.2) up to 16000 px/s when pulled far from anchor.
+    dy.signum() * (eff * 6.0 + eff.powf(2.2) * 0.24).min(16000.0)
 }
 
 #[derive(Debug, Clone)]
@@ -322,6 +324,7 @@ pub struct StartMenuState {
     rail_expanded: bool,
     rail_anim: f32,
     power_menu_open: bool,
+    power_adv_open: bool,
     pub power_confirm: PowerConfirm,
     pub power_confirm_at: Option<Instant>,
     pub user_name: String,
@@ -385,6 +388,7 @@ impl StartMenuState {
             rail_expanded: false,
             rail_anim: 0.0,
             power_menu_open: false,
+            power_adv_open: false,
             power_confirm: PowerConfirm::None,
             power_confirm_at: None,
             user_name,
@@ -1388,7 +1392,7 @@ impl StartMenuState {
         if self.power_menu_open {
             let (px, py, pw, ph) = self.power_popup_rect(FLYOUT_H);
             if xf >= px && xf <= px + pw && yf >= py && yf <= py + ph {
-                let idx = ((yf - (py + 8.0)) / 36.0).max(0.0) as u64;
+                let idx = self.power_popup_hit_index(py, yf).unwrap_or(99) as u64;
                 return 0x2000 | idx;
             }
         }
@@ -1820,11 +1824,37 @@ impl StartMenuState {
     }
 
     fn power_popup_rect(&self, h: i32) -> (f32, f32, f32, f32) {
-        let pw = 188.0;
-        let ph = 124.0;
+        let pw = if self.power_adv_open { 264.0 } else { 206.0 };
+        let ph = if self.power_adv_open { 240.0 } else { 166.0 };
         let px = 8.0;
         let py = (h as f32) - 14.0 - 46.0 - ph - 8.0;
         (px, py, pw, ph)
+    }
+
+    fn power_popup_hit_index(&self, py: f32, yf: f32) -> Option<usize> {
+        let rel = yf - (py + 8.0);
+        if rel < 0.0 {
+            return None;
+        }
+        // Rows 0..3: Sleep, Restart, Shutdown (each 36px)
+        if rel < 108.0 {
+            return Some((rel / 36.0) as usize);
+        }
+        // 8px separator before "Дополнительно"
+        let adv_rel = rel - 116.0;
+        if adv_rel < 0.0 {
+            return None;
+        }
+        if adv_rel < 34.0 {
+            return Some(3);
+        }
+        if self.power_adv_open {
+            let sub = adv_rel - 36.0;
+            if (0.0..72.0).contains(&sub) {
+                return Some(4 + (sub / 36.0) as usize);
+            }
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1955,20 +1985,38 @@ impl StartMenuState {
         if self.power_menu_open {
             let (px, py, pw, ph) = self.power_popup_rect(h);
             if xf >= px && xf <= px + pw && yf >= py && yf <= py + ph {
-                let rel_y = yf - (py + 8.0);
-                let idx = (rel_y / 36.0) as i32;
-                let kind = match idx {
-                    0 => Some(PowerConfirm::Sleep),
-                    1 => Some(PowerConfirm::Restart),
-                    2 => Some(PowerConfirm::Shutdown),
-                    _ => None,
-                };
-                if let Some(k) = kind {
-                    return self.handle_power_click(k);
+                match self.power_popup_hit_index(py, yf) {
+                    Some(0) => return self.handle_power_click(PowerConfirm::Sleep),
+                    Some(1) => {
+                        if shift {
+                            // Native Windows behavior: Shift + Restart directly boots into WinRE.
+                            self.power_menu_open = false;
+                            self.power_adv_open = false;
+                            self.power_confirm = PowerConfirm::None;
+                            self.power_confirm_at = None;
+                            execute_power_action(PowerConfirm::WinRe);
+                            return StartAction::Close;
+                        }
+                        return self.handle_power_click(PowerConfirm::Restart);
+                    }
+                    Some(2) => return self.handle_power_click(PowerConfirm::Shutdown),
+                    Some(3) => {
+                        self.power_adv_open = !self.power_adv_open;
+                        self.power_confirm = PowerConfirm::None;
+                        self.power_confirm_at = None;
+                        return StartAction::Redraw;
+                    }
+                    Some(4) if self.power_adv_open => {
+                        return self.handle_power_click(PowerConfirm::WinRe);
+                    }
+                    Some(5) if self.power_adv_open => {
+                        return self.handle_power_click(PowerConfirm::Uefi);
+                    }
+                    _ => return StartAction::None,
                 }
-                return StartAction::None;
             } else {
                 self.power_menu_open = false;
+                self.power_adv_open = false;
                 self.power_confirm = PowerConfirm::None;
                 self.power_confirm_at = None;
             }
@@ -2173,6 +2221,7 @@ impl StartMenuState {
                         }
                         RailItem::Power => {
                             self.power_menu_open = !self.power_menu_open;
+                            self.power_adv_open = false;
                             self.power_confirm = PowerConfirm::None;
                             self.power_confirm_at = None;
                             return StartAction::Redraw;
@@ -2577,6 +2626,7 @@ impl StartMenuState {
             self.power_confirm = PowerConfirm::None;
             self.power_confirm_at = None;
             self.power_menu_open = false;
+            self.power_adv_open = false;
             execute_power_action(kind);
             StartAction::Close
         } else {
@@ -3717,9 +3767,95 @@ impl StartMenuState {
                     PowerConfirm::Sleep => draw_moon_glyph(r, px + 24.0, iy + 17.0, tc),
                     PowerConfirm::Restart => draw_restart_glyph(r, px + 24.0, iy + 17.0, tc),
                     PowerConfirm::Shutdown => draw_power_glyph(r, px + 24.0, iy + 17.0, tc),
-                    PowerConfirm::None => {}
+                    _ => {}
                 }
                 r.draw_text(label, px + 42.0, iy, pw - 52.0, 34.0, FontKind::Sm, TextAlign::Left, tc);
+            }
+
+            // Separator + Collapsible "Дополнительно ▸ / ▾"
+            let sep_y = py + 8.0 + 111.0;
+            r.draw_line(px + 12.0, sep_y, px + pw - 12.0, sep_y, 1.0, pal.border);
+
+            let adv_y = py + 8.0 + 116.0;
+            let adv_hov = self.hit(px + 6.0, adv_y, pw - 12.0, 34.0);
+            if adv_hov || self.power_adv_open {
+                r.fill_rounded_rect(
+                    px + 6.0,
+                    adv_y,
+                    pw - 12.0,
+                    34.0,
+                    8.0,
+                    if adv_hov { pal.card_hover } else { pal.card_bg },
+                );
+            }
+            let adv_lbl = match (ru, self.power_adv_open) {
+                (true, false) => "Дополнительно ▸",
+                (true, true) => "Дополнительно ▾",
+                (false, false) => "Advanced ▸",
+                (false, true) => "Advanced ▾",
+            };
+            r.draw_text(
+                adv_lbl,
+                px + 16.0,
+                adv_y,
+                pw - 28.0,
+                34.0,
+                FontKind::Xs,
+                TextAlign::Left,
+                pal.muted,
+            );
+
+            if self.power_adv_open {
+                let adv_items = [
+                    (
+                        PowerConfirm::WinRe,
+                        if self.power_confirm == PowerConfirm::WinRe {
+                            if ru { "Подтвердить: WinRE" } else { "Confirm: WinRE" }
+                        } else if ru {
+                            "Особые варианты (WinRE)"
+                        } else {
+                            "Recovery options (WinRE)"
+                        },
+                    ),
+                    (
+                        PowerConfirm::Uefi,
+                        if self.power_confirm == PowerConfirm::Uefi {
+                            if ru { "Подтвердить: UEFI / BIOS" } else { "Confirm: UEFI / BIOS" }
+                        } else if ru {
+                            "Перезагрузка в UEFI / BIOS"
+                        } else {
+                            "Reboot to UEFI / BIOS"
+                        },
+                    ),
+                ];
+                for (sub_idx, (kind, label)) in adv_items.iter().enumerate() {
+                    let iy = adv_y + 36.0 + (sub_idx as f32) * 36.0;
+                    let hov = self.hit(px + 6.0, iy, pw - 12.0, 34.0);
+                    let active = self.power_confirm == *kind;
+                    if active || hov {
+                        r.fill_rounded_rect(
+                            px + 6.0,
+                            iy,
+                            pw - 12.0,
+                            34.0,
+                            8.0,
+                            if active { pal.danger } else { pal.card_hover },
+                        );
+                    }
+                    let tc = if active {
+                        RgbaF::rgb(255, 255, 255, 1.0)
+                    } else {
+                        pal.text
+                    };
+                    if *kind == PowerConfirm::WinRe {
+                        draw_restart_glyph(r, px + 24.0, iy + 17.0, tc);
+                    } else {
+                        // Chip/firmware icon for UEFI/BIOS
+                        r.stroke_rounded_rect(px + 18.0, iy + 11.0, 12.0, 12.0, 2.0, 1.3, tc);
+                        r.fill_rounded_rect(px + 21.5, iy + 14.5, 5.0, 5.0, 1.0, tc);
+                    }
+                    r.draw_text(label, px + 42.0, iy, pw - 50.0, 34.0, FontKind::Sm, TextAlign::Left, tc);
+                }
             }
         }
 
@@ -4104,6 +4240,22 @@ fn execute_power_action(kind: PowerConfirm) {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
+        PowerConfirm::WinRe => {
+            let _ = Command::new("shutdown.exe")
+                .args(["/r", "/o", "/f", "/t", "0"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        PowerConfirm::Uefi => {
+            // `/fw` requires SeSystemEnvironmentPrivilege (Administrator), so request UAC elevation.
+            crate::flyouts::search_index::launch_shell_target_with_args(
+                "shutdown.exe",
+                Some("/r /fw /f /t 0"),
+                None,
+                false,
+                Some("runas"),
+            );
+        }
         PowerConfirm::None => {}
     }
 }
@@ -4334,6 +4486,7 @@ mod tests {
             rail_expanded: false,
             rail_anim: 0.0,
             power_menu_open: false,
+            power_adv_open: false,
             power_confirm: PowerConfirm::None,
             power_confirm_at: None,
             user_name: "Test".to_string(),

@@ -21,19 +21,21 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize,
+    CoUninitialize, IDispatch, IServiceProvider,
 };
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    AO_NONE, ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
-    IApplicationActivationManager, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
-    SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW, SHGetKnownFolderItem,
-    SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
+    AO_NONE, ApplicationActivationManager, BHID_EnumItems, CSIDL_DESKTOP, FOLDERID_AppsFolder,
+    IApplicationActivationManager, IEnumShellItems, IShellBrowser, IShellDispatch2,
+    IShellFolderViewDual, IShellItem, IShellView, IShellWindows, KF_FLAG_DEFAULT, SHFILEINFOW,
+    SHGFI_DISPLAYNAME, SHGetFileInfoW, SHGetKnownFolderItem, SHOpenFolderAndSelectItems,
+    SHParseDisplayName, SID_STopLevelBrowser, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{BSTR, HSTRING, Interface, PCWSTR};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WINDOWS_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
@@ -3366,43 +3368,100 @@ fn compute_frecency_bonus(rec: &FrecencyRecord, now_ts: u64) -> i32 {
 // Safe Shell Launching (Cyrillic, spaces, UWP AUMID, Reveal in Explorer)
 // ============================================================================
 
-/// Safely opens a file, folder, URI (`ms-settings:`), or UWP app (`shell:AppsFolder\<AUMID>`).
-/// Grants foreground permission via `AllowSetForegroundWindow(ASFW_ANY)` so windows never open behind others.
+/// Safely opens a file, folder, URI (`ms-settings:`), or UWP app (`shell:AppsFolder\<AUMID>`)
+/// asynchronously on a background worker thread and delegates execution to `explorer.exe` via COM
+/// `IShellDispatch2::ShellExecute` so Start Menu closes in 0ms and Task Manager NEVER groups
+/// launched apps under `TaskbarFlow.exe`.
 pub fn launch_shell_target(target: &str, is_uri: bool) {
-    let trimmed = target.trim();
+    launch_shell_target_with_args(target, None, None, is_uri, None);
+}
+
+/// Async detached shell launcher supporting explicit arguments, working directory, and verb (`"open"` / `"runas"`).
+pub fn launch_shell_target_with_args(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+    is_uri: bool,
+    verb: Option<&str>,
+) {
+    let trimmed = target.trim().to_string();
     if trimmed.is_empty() {
         return;
     }
+    let args_owned = args.map(str::to_string);
+    let dir_owned = working_dir.map(str::to_string);
+    let verb_owned = verb.map(str::to_string);
+
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
+
+    let _ = thread::Builder::new()
+        .name("tf-launch".to_string())
+        .spawn(move || {
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+            launch_shell_target_sync(
+                &trimmed,
+                args_owned.as_deref(),
+                dir_owned.as_deref(),
+                is_uri,
+                verb_owned.as_deref(),
+            );
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        });
+}
+
+fn launch_shell_target_sync(
+    trimmed: &str,
+    args: Option<&str>,
+    explicit_dir: Option<&str>,
+    is_uri: bool,
+    verb: Option<&str>,
+) {
     let lower = trimmed.to_ascii_lowercase();
 
-    // 1. UWP / AppsFolder entries: activate via IApplicationActivationManager first.
-    if lower.starts_with("shell:appsfolder\\") {
+    // 1. UWP / AppsFolder entries: activate via IApplicationActivationManager (runs under RuntimeBroker, not TaskbarFlow).
+    if lower.starts_with("shell:appsfolder\\") && verb.is_none() && args.is_none() {
         let aumid = &trimmed["shell:appsfolder\\".len()..];
         if !aumid.is_empty() && activate_aumid(aumid) {
             return;
         }
-        shell_execute_open(trimmed, None);
+        shell_execute_detached(trimmed, args, explicit_dir, verb);
         return;
     }
 
-    // 2. Shell URIs (`ms-settings:...`, `http://...`)
-    if is_uri || lower.starts_with("ms-settings:") || lower.starts_with("shell:") {
-        shell_execute_open(trimmed, None);
+    // 2. Shell URIs (`ms-settings:...`, `shell:...`, `http://...`)
+    if is_uri
+        || lower.starts_with("ms-settings:")
+        || lower.starts_with("shell:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+    {
+        shell_execute_detached(trimmed, args, explicit_dir, verb);
         return;
     }
 
-    // 3. Regular filesystem paths / `.lnk` / `.exe` / folders: direct UTF-16 ShellExecuteW.
+    // 3. Regular filesystem paths / `.lnk` / `.exe` / folders: delegate to explorer.exe.
     let norm = normalize_win_path(trimmed);
-    let p = Path::new(&norm);
-    let work_dir = if p.is_file() {
-        p.parent().map(|d| d.to_string_lossy().to_string())
-    } else {
+    let computed_dir = if explicit_dir.is_some() {
         None
+    } else {
+        let p = Path::new(&norm);
+        if p.is_file() {
+            p.parent().map(|d| d.to_string_lossy().to_string())
+        } else {
+            None
+        }
     };
-    shell_execute_open(&norm, work_dir.as_deref());
+    let dir = explicit_dir.or(computed_dir.as_deref());
+    shell_execute_detached(&norm, args, dir, verb);
 }
 
 fn activate_aumid(aumid: &str) -> bool {
@@ -3419,58 +3478,147 @@ fn activate_aumid(aumid: &str) -> bool {
     }
 }
 
-fn shell_execute_open(target: &str, working_dir: Option<&str>) {
+/// Delegates `ShellExecute` to the running `explorer.exe` desktop shell via COM `IShellDispatch2`
+/// (Raymond Chen's official pattern) so the spawned process's kernel ParentProcessId is `explorer.exe`.
+fn shell_execute_via_explorer(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+    verb: &str,
+) -> bool {
+    unsafe {
+        let Ok(shell_windows): windows::core::Result<IShellWindows> =
+            CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let vt_loc = VARIANT::from(CSIDL_DESKTOP as i32);
+        let vt_empty = VARIANT::default();
+        let mut hwnd_out = 0i32;
+        let Ok(disp) = shell_windows.FindWindowSW(
+            &vt_loc,
+            &vt_empty,
+            SWC_DESKTOP,
+            &mut hwnd_out,
+            SWFO_NEEDDISPATCH,
+        ) else {
+            return false;
+        };
+        let Ok(sp) = disp.cast::<IServiceProvider>() else {
+            return false;
+        };
+        let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else {
+            return false;
+        };
+        let Ok(view): windows::core::Result<IShellView> = browser.QueryActiveShellView() else {
+            return false;
+        };
+        let Ok(bg_disp): windows::core::Result<IDispatch> = view.GetItemObject(SVGIO_BACKGROUND)
+        else {
+            return false;
+        };
+        let Ok(folder_view) = bg_disp.cast::<IShellFolderViewDual>() else {
+            return false;
+        };
+        let Ok(app_disp) = folder_view.Application() else {
+            return false;
+        };
+        let Ok(shell_disp) = app_disp.cast::<IShellDispatch2>() else {
+            return false;
+        };
+
+        let file = BSTR::from(target);
+        let v_args = match args {
+            Some(a) if !a.is_empty() => VARIANT::from(BSTR::from(a)),
+            _ => VARIANT::from(BSTR::new()),
+        };
+        let v_dir = match working_dir {
+            Some(d) if !d.is_empty() => VARIANT::from(BSTR::from(d)),
+            _ => VARIANT::from(BSTR::new()),
+        };
+        let v_verb = VARIANT::from(BSTR::from(verb));
+        let v_show = VARIANT::from(SW_SHOWNORMAL.0);
+        shell_disp
+            .ShellExecute(&file, &v_args, &v_dir, &v_verb, &v_show)
+            .is_ok()
+    }
+}
+
+fn shell_execute_detached(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+    verb: Option<&str>,
+) {
+    let verb_str = verb.unwrap_or("open");
+    if shell_execute_via_explorer(target, args, working_dir, verb_str) {
+        return;
+    }
+
+    // Fallback when Explorer desktop COM is temporarily unavailable.
+    let wide_verb = HSTRING::from(verb_str);
     let wide_target = HSTRING::from(target);
+    let wide_args = args.map(HSTRING::from);
     let wide_dir = working_dir.map(HSTRING::from);
+    let args_ptr = wide_args
+        .as_ref()
+        .map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr()));
     let dir_ptr = wide_dir
         .as_ref()
         .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
-    // SAFETY: ShellExecuteW takes valid null-terminated UTF-16 strings.
     let hinst = unsafe {
         ShellExecuteW(
             None,
-            w!("open"),
+            PCWSTR(wide_verb.as_ptr()),
             PCWSTR(wide_target.as_ptr()),
-            PCWSTR::null(),
+            args_ptr,
             dir_ptr,
             SW_SHOWNORMAL,
         )
     };
-    if (hinst.0 as isize) <= 32 {
+    if (hinst.0 as isize) <= 32 && verb.is_none() && args.is_none() {
         let _ = Command::new("explorer.exe").arg(target).spawn();
     }
 }
 
-/// Opens Explorer and highlights the target file/folder using PIDL-based `SHOpenFolderAndSelectItems`
-/// (immune to spaces, Cyrillic, commas, and quotes), with safe fallback.
+/// Opens Explorer and highlights the target file/folder asynchronously using PIDL-based
+/// `SHOpenFolderAndSelectItems` (immune to spaces, Cyrillic, commas, and quotes).
 pub fn reveal_in_explorer(path: &str) {
+    let path_owned = path.to_string();
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    let norm = normalize_win_path(path);
-    let resolved = resolve_lnk_target(&norm).unwrap_or(norm);
-    if !Path::new(&resolved).exists() {
-        return;
-    }
-    let wide = HSTRING::from(&resolved);
-    // SAFETY: Standard Shell PIDL creation & release via CoTaskMemFree.
-    let ok = unsafe {
-        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_ok()
-            && !pidl.is_null()
-        {
-            let res = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
-            CoTaskMemFree(Some(pidl as *const _));
-            res
-        } else {
-            false
-        }
-    };
-    if !ok {
-        let _ = Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{resolved}\""))
-            .spawn();
-    }
+    let _ = thread::Builder::new()
+        .name("tf-reveal".to_string())
+        .spawn(move || {
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+            let norm = normalize_win_path(&path_owned);
+            let resolved = resolve_lnk_target(&norm).unwrap_or(norm);
+            if Path::new(&resolved).exists() {
+                let wide = HSTRING::from(&resolved);
+                let ok = unsafe {
+                    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                    if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_ok()
+                        && !pidl.is_null()
+                    {
+                        let res = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+                        CoTaskMemFree(Some(pidl as *const _));
+                        res
+                    } else {
+                        false
+                    }
+                };
+                if !ok {
+                    let arg = format!("/select,\"{resolved}\"");
+                    shell_execute_detached("explorer.exe", Some(&arg), None, None);
+                }
+            }
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        });
 }
 
 // ============================================================================

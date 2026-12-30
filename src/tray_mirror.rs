@@ -153,6 +153,49 @@ pub struct TrayMirrorHandle {
     join: Option<JoinHandle<()>>,
 }
 
+static LIVE_MIRROR_TARGETS: std::sync::OnceLock<Mutex<Vec<MirrorTarget>>> =
+    std::sync::OnceLock::new();
+
+/// Returns all currently active (non-occluded) secondary tray mirror rectangles on screen.
+pub fn current_mirror_rects() -> Vec<RECT> {
+    LIVE_MIRROR_TARGETS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|v| {
+            v.iter()
+                .filter(|t| !t.occluded)
+                .map(|t| t.dst_rect)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// If screen point `(sx, sy)` is inside an active secondary tray mirror, maps it to
+/// `(primary_src_x, primary_src_y, mirror_dst_rect)`.
+pub fn map_mirror_point_to_primary_tray(sx: i32, sy: i32) -> Option<(i32, i32, RECT)> {
+    let guard = LIVE_MIRROR_TARGETS.get()?.lock().ok()?;
+    for t in guard.iter() {
+        if t.occluded {
+            continue;
+        }
+        let d = t.dst_rect;
+        if sx >= d.left && sx < d.right && sy >= d.top && sy < d.bottom {
+            let src_w = (t.src_rect.right - t.src_rect.left).max(1);
+            let src_h = (t.src_rect.bottom - t.src_rect.top).max(1);
+            let dst_w = (d.right - d.left).max(1);
+            let dst_h = (d.bottom - d.top).max(1);
+            let off_x = (dst_w - src_w).max(0);
+            let off_y = (dst_h - src_h).max(0) / 2;
+            let lx = sx - d.left;
+            let ly = sy - d.top;
+            let src_x = t.src_rect.left + (lx - off_x).clamp(0, src_w - 1);
+            let src_y = t.src_rect.top + (ly - off_y).clamp(0, src_h - 1);
+            return Some((src_x, src_y, d));
+        }
+    }
+    None
+}
+
 impl TrayMirrorHandle {
     pub fn new() -> Self {
         let shared = Arc::new(SharedMirrorState {
@@ -188,6 +231,9 @@ impl TrayMirrorHandle {
             return;
         }
         self.last_targets = targets.clone();
+        if let Ok(mut g) = LIVE_MIRROR_TARGETS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            *g = targets.clone();
+        }
         if let Ok(mut guard) = self.shared.targets.lock() {
             *guard = targets;
         }
@@ -329,6 +375,7 @@ struct WindowClickCtx {
     clock_screen_rect: Option<RECT>,
     hover_rect: Option<RECT>,
     pressed: bool,
+    drag_start_local: Option<(i32, i32)>,
     tracking_leave: bool,
     mouse_down_captured_at: Option<Instant>,
     mouse_down_popups: Vec<(u64, String)>,
@@ -886,6 +933,7 @@ fn create_mirror_window(
         clock_screen_rect: None,
         hover_rect: None,
         pressed: false,
+        drag_start_local: None,
         tracking_leave: false,
         mouse_down_captured_at: None,
         mouse_down_popups: Vec::new(),
@@ -964,11 +1012,53 @@ fn redraw_all(
         return;
     }
 
-    let mut premul_buf = cached.take().map(|c| c.premul).unwrap_or_default();
+    let prev_cap = cached.take();
+    let mut premul_buf = Vec::new();
     let Some((src_w, src_h)) = capture_tray_premul_into(notify_hwnd, capture_surf, &mut premul_buf)
     else {
+        *cached = prev_cap;
         return;
     };
+
+    // Prevent primary-monitor hover highlight from bleeding onto secondary tray mirrors:
+    // when the cursor is hovering primary `TrayNotifyWnd` without a mouse button pressed,
+    // preserve the clean unhovered pixels of the hovered slot from the previous capture.
+    if let Some(ref prev) = prev_cap
+        && prev.src_w == src_w
+        && prev.src_h == src_h
+        && prev.premul.len() == premul_buf.len()
+        && let Some(src_r) = win32_api::get_window_rect(notify_hwnd)
+    {
+        let mut cur_pt = POINT::default();
+        let lbtn_down = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                i32::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0),
+            ) < 0
+        };
+        if !lbtn_down
+            && unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cur_pt).is_ok() }
+            && cur_pt.x >= src_r.left
+            && cur_pt.x < src_r.right
+            && cur_pt.y >= src_r.top
+            && cur_pt.y < src_r.bottom
+        {
+            let rel_x = cur_pt.x - src_r.left;
+            let rel_y = cur_pt.y - src_r.top;
+            let src_slots = compute_tray_slots(notify_hwnd, src_r, src_r);
+            if let Some(hslot) = slot_at(&src_slots, rel_x, rel_y) {
+                let x0 = (hslot.left - 2).clamp(0, src_w) as usize;
+                let x1 = (hslot.right + 2).clamp(0, src_w) as usize;
+                let y0 = hslot.top.clamp(0, src_h) as usize;
+                let y1 = hslot.bottom.clamp(0, src_h) as usize;
+                let row_stride = (src_w as usize) * 4;
+                for y in y0..y1 {
+                    let s = y * row_stride + x0 * 4;
+                    let e = y * row_stride + x1 * 4;
+                    premul_buf[s..e].copy_from_slice(&prev.premul[s..e]);
+                }
+            }
+        }
+    }
     let hash = fnv1a_stride(&premul_buf);
     let light_highlight = detect_light_highlight(&premul_buf);
     let prev_changed = windows.values().any(|w| {
@@ -2246,6 +2336,21 @@ fn forward_click(
             if handled {
                 return;
             }
+            // Non-flyout mirror click dismisses any open Liquid Flyout on another monitor.
+            crate::flyouts::close_active_flyout();
+        } else if matches!(kind, ClickKind::Right) && !shift_held {
+            let handled = match cls.as_str() {
+                "TrayClockWClass" => {
+                    crate::flyouts::try_open_context_menu_from_mirror("clock", src_x, src_y, click_x, click_y)
+                }
+                "ToolbarWindow32" => {
+                    crate::flyouts::try_open_context_menu_from_mirror("tray_icon", src_x, src_y, click_x, click_y)
+                }
+                _ => false,
+            };
+            if handled {
+                return;
+            }
         }
 
         // Handle repeat-click toggle close & cross-dismiss before opening any new flyout/menu.
@@ -2655,6 +2760,7 @@ unsafe extern "system" fn mirror_wnd_proc(
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 ctx.hover_rect = slot_at(&ctx.slots, lx, ly);
                 ctx.pressed = true;
+                ctx.drag_start_local = (msg == WM_LBUTTONDOWN).then_some((lx, ly));
                 // Keep snapshot taken in `WM_MOUSEACTIVATE` (before win32k deactivation dismissed
                 // the flyout); snapshot here for synthetic PostMessage clicks or stale captures.
                 let fresh = ctx
@@ -2691,6 +2797,15 @@ unsafe extern "system" fn mirror_wnd_proc(
                 ctx.mouse_down_captured_at = None;
                 let down_popups = std::mem::take(&mut ctx.mouse_down_popups);
                 let down_active = ctx.mouse_down_active.take();
+                let drag_start = ctx.drag_start_local.take();
+                // Support drag-and-drop on secondary tray mirror: dragging a visible tray icon onto `^` hides it in overflow.
+                if msg == WM_LBUTTONUP
+                    && let Some((sx0, sy0)) = drag_start
+                    && ((lx - sx0).abs() > 10 || (ly - sy0).abs() > 10)
+                    && try_handle_mirror_drag_to_overflow(ctx.src_notify_hwnd, ctx.src_rect, ctx.dst_rect, sx0, sy0, lx, ly)
+                {
+                    return LRESULT(0);
+                }
                 forward_click(
                     Arc::clone(&ctx.shared),
                     hwnd,
@@ -2710,6 +2825,56 @@ unsafe extern "system" fn mirror_wnd_proc(
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+fn try_handle_mirror_drag_to_overflow(
+    src_notify_raw: u64,
+    src_rect: RECT,
+    dst_rect: RECT,
+    start_lx: i32,
+    start_ly: i32,
+    end_lx: i32,
+    end_ly: i32,
+) -> bool {
+    let notify = HWND(src_notify_raw as usize as *mut c_void);
+    if !win32_api::is_valid_window(notify) {
+        return false;
+    }
+    let src_w = (src_rect.right - src_rect.left).max(1);
+    let src_h = (src_rect.bottom - src_rect.top).max(1);
+    let dst_w = (dst_rect.right - dst_rect.left).max(1);
+    let dst_h = (dst_rect.bottom - dst_rect.top).max(1);
+    let off_x = (dst_w - src_w).max(0);
+    let off_y = (dst_h - src_h).max(0) / 2;
+
+    let src_x0 = src_rect.left + (start_lx - off_x).clamp(0, src_w - 1);
+    let src_y0 = src_rect.top + (start_ly - off_y).clamp(0, src_h - 1);
+    let src_x1 = src_rect.left + (end_lx - off_x).clamp(0, src_w - 1);
+    let src_y1 = src_rect.top + (end_ly - off_y).clamp(0, src_h - 1);
+
+    let Some((_, _, end_cls)) = find_child_at(notify, src_x1, src_y1) else {
+        return false;
+    };
+    if end_cls != "Button" {
+        return false;
+    }
+    let Some(icon) = crate::flyouts::tray_overflow::read_visible_tray_icon_at(src_x0, src_y0) else {
+        return false;
+    };
+    // Do not hide system Volume/Network icons when dragging accidentally.
+    if crate::flyouts::classify_tray_tooltip(&icon.tooltip).is_some() {
+        return false;
+    }
+    if icon.owner_hwnd.is_invalid() {
+        return false;
+    }
+    crate::flyouts::tray_overflow::set_tray_icon_promoted_async(
+        icon.owner_hwnd,
+        icon.uid,
+        icon.exe_path,
+        false,
+    );
+    true
 }
 
 #[cfg(test)]

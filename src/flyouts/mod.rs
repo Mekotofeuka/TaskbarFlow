@@ -1,4 +1,6 @@
 pub mod clock;
+pub mod context_menu;
+pub mod jump_list;
 pub mod language;
 pub mod network;
 pub mod previews;
@@ -14,6 +16,7 @@ use crate::flyout_canvas::{FlyoutRenderer, WM_CMD_ICONS_READY};
 use crate::liquid_glass::{self, FlyoutBackdropCache};
 use crate::win32_api;
 use clock::{ClockAction, ClockState};
+use context_menu::{ContextMenuAction, ContextMenuRow, ContextMenuState};
 use language::LanguageState;
 use network::{NetworkAction, NetworkState};
 use previews::{PreviewClickResult, PreviewMenuAction, PreviewState};
@@ -27,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use tray_overflow::TrayOverflowState;
+use tray_overflow::{TrayOverflowAction, TrayOverflowState};
 use volume::{VolumeAction, VolumeState};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -42,6 +45,7 @@ use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
     GetCurrentProcess, GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_VM_OPERATION,
@@ -52,8 +56,8 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, ReleaseCapture,
     SendInput, SetActiveWindow, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
-    VK_SHIFT, VK_UP,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON,
+    VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, CS_DBLCLKS, CallNextHookEx,
@@ -89,6 +93,16 @@ const WM_CMD_BACKDROP_READY: u32 = WM_APP + 59;
 const WM_CMD_REINSTALL_HOOKS: u32 = WM_APP + 60;
 const WM_CMD_TOGGLE_GROUP_PREVIEW: u32 = WM_APP + 61;
 const WM_CMD_SEARCH_READY: u32 = WM_APP + 62;
+const WM_CMD_OPEN_CONTEXT_MENU: u32 = WM_APP + 63;
+const WM_CMD_CONTEXT_MENU_READY: u32 = WM_APP + 64;
+const WM_CMD_TRAY_DRAG_DEMOTE: u32 = WM_APP + 65;
+const WM_CMD_LIVE_TRAY_CLICK: u32 = WM_APP + 66;
+
+const CTX_TAG_QUEUED: usize = 0;
+const CTX_TAG_CLOCK: usize = 1;
+const CTX_TAG_NETWORK: usize = 2;
+const CTX_TAG_TRAY_ICON: usize = 3;
+const CTX_TAG_TASKBAR_AUTO: usize = 4;
 
 const TB_BUTTONCOUNT: u32 = 0x0418;
 const TB_GETBUTTON: u32 = 0x0417;
@@ -106,7 +120,9 @@ const LIVE_BG_INTERVAL: Duration = Duration::from_millis(50);
 const WATCHDOG_TIMEOUT_MS: u64 = 3000;
 const MAX_WATCHDOG_AUTO_RECOVERIES: u32 = 3;
 const PREVIEW_LEAVE_DEBOUNCE: Duration = Duration::from_millis(160);
-const PREVIEW_SWITCH_DEBOUNCE: Duration = Duration::from_millis(180);
+const PREVIEW_SWITCH_DEBOUNCE: Duration = Duration::from_millis(60);
+const PREVIEW_SWITCH_SETTLE: Duration = Duration::from_millis(50);
+const TRAY_TOOLTIP_DELAY: Duration = Duration::from_millis(350);
 const PREVIEW_CLOSE_COOLDOWN: Duration = Duration::from_millis(240);
 const TASKBAR_CLICK_PREVIEW_COOLDOWN_MS: u64 = 350;
 const IDLE_TRIM_DELAY: Duration = Duration::from_secs(8);
@@ -219,12 +235,14 @@ struct HookRectSnapshot {
     volume: RectSlot,
     network: RectSlot,
     language: RectSlot,
+    notify: RectSlot,
+    mirror: RectSlot,
     taskbar: RectSlot,
     multi_buttons: MultiButtonSlot,
 }
 
 impl HookRectSnapshot {
-    fn from_cached(c: &CachedHitRects, multi_rects: &[RECT]) -> Self {
+    fn from_cached(c: &CachedHitRects, multi_rects: &[RECT], mirror_rects: &[RECT]) -> Self {
         Self {
             start: RectSlot::from_slice(&c.start_rects),
             clock: RectSlot::from_slice(&c.clock_rects),
@@ -232,6 +250,8 @@ impl HookRectSnapshot {
             volume: RectSlot::from_slice(&c.volume_rects),
             network: RectSlot::from_slice(&c.network_rects),
             language: RectSlot::from_slice(&c.language_rects),
+            notify: RectSlot::from_slice(&c.notify_rects),
+            mirror: RectSlot::from_slice(mirror_rects),
             taskbar: RectSlot::from_slice(&c.taskbar_rects),
             multi_buttons: MultiButtonSlot::from_slice(multi_rects),
         }
@@ -459,6 +479,33 @@ impl SearchWorker {
     }
 }
 
+#[derive(Debug, Clone)]
+enum ContextMenuRequest {
+    EmptyTaskbar { sx: i32, sy: i32 },
+    AppButton { label: String, sx: i32, sy: i32 },
+    Network { sx: i32, sy: i32 },
+    Clock { sx: i32, sy: i32 },
+    TrayIcon { src_x: i32, src_y: i32, sx: i32, sy: i32 },
+    OverflowIcon {
+        title: String,
+        owner_hwnd: isize,
+        uid: u32,
+        callback_msg: u32,
+        version: u32,
+        exe_path: String,
+        sx: i32,
+        sy: i32,
+    },
+}
+
+struct ReadyJumpListMenu {
+    generation: u64,
+    sx: i32,
+    sy: i32,
+    jl: jump_list::AppJumpList,
+    running_hwnds: Vec<isize>,
+}
+
 struct SharedFlyoutState {
     cfg: RwLock<Config>,
     rects: RwLock<CachedHitRects>,
@@ -481,6 +528,11 @@ struct SharedFlyoutState {
     preview_b: AtomicI32,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
+    ctx_x: AtomicI32,
+    ctx_y: AtomicI32,
+    tray_demote_x: AtomicI32,
+    tray_demote_y: AtomicI32,
+    context_menu_gen: AtomicU64,
     hook_thread_id: AtomicU32,
     explorer_pid: AtomicU32,
     ui_heartbeat_ms: AtomicU64,
@@ -493,6 +545,8 @@ struct SharedFlyoutState {
     rects_sync_lock: Mutex<()>,
     rects_sync_cv: Condvar,
     backdrop: BackdropWorker,
+    pending_context_menu: Mutex<Option<ContextMenuRequest>>,
+    ready_jump_list: Mutex<Option<ReadyJumpListMenu>>,
     engine_tx: Mutex<Option<std::sync::mpsc::Sender<EngineCommand>>>,
 }
 
@@ -521,6 +575,10 @@ static KBD_HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
 static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_NEXT_LBUTTONUP: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_NEXT_RBUTTONUP: AtomicBool = AtomicBool::new(false);
+static TRAY_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRAY_DRAG_START_X: AtomicI32 = AtomicI32::new(0);
+static TRAY_DRAG_START_Y: AtomicI32 = AtomicI32::new(0);
 
 /// Immediately unhooks both global LL input hooks (safe to call from panic hook, watchdog, or hotkey).
 pub fn emergency_unhook_all() {
@@ -639,6 +697,11 @@ impl FlyoutHandle {
                     preview_b: AtomicI32::new(0),
                     anchor_x: AtomicI32::new(0),
                     anchor_y: AtomicI32::new(0),
+                    ctx_x: AtomicI32::new(0),
+                    ctx_y: AtomicI32::new(0),
+                    tray_demote_x: AtomicI32::new(0),
+                    tray_demote_y: AtomicI32::new(0),
+                    context_menu_gen: AtomicU64::new(0),
                     hook_thread_id: AtomicU32::new(0),
                     explorer_pid: AtomicU32::new(win32_api::find_explorer_pid().unwrap_or(0)),
                     ui_heartbeat_ms: AtomicU64::new(mono_ms()),
@@ -651,6 +714,8 @@ impl FlyoutHandle {
                     rects_sync_lock: Mutex::new(()),
                     rects_sync_cv: Condvar::new(),
                     backdrop: BackdropWorker::default(),
+                    pending_context_menu: Mutex::new(None),
+                    ready_jump_list: Mutex::new(None),
                     engine_tx: Mutex::new(None),
                 })
             })
@@ -737,6 +802,29 @@ impl FlyoutHandle {
             }
             return true;
         }
+        if matches!(lower.as_str(), "ctx_taskbar" | "ctx_clock" | "ctx_network" | "ctx_explorer") {
+            let work = monitor_work_area(960, 540);
+            let req = match lower.as_str() {
+                "ctx_taskbar" => ContextMenuRequest::EmptyTaskbar {
+                    sx: work.left + 480,
+                    sy: work.bottom,
+                },
+                "ctx_clock" => ContextMenuRequest::Clock {
+                    sx: work.right - 90,
+                    sy: work.bottom,
+                },
+                "ctx_network" => ContextMenuRequest::Network {
+                    sx: work.right - 160,
+                    sy: work.bottom,
+                },
+                _ => ContextMenuRequest::AppButton {
+                    label: "Проводник".to_string(),
+                    sx: work.left + 260,
+                    sy: work.bottom,
+                },
+            };
+            return enqueue_context_menu_request(&self.shared, req);
+        }
         let Some(kind) = FlyoutKind::from_name(&lower) else {
             return false;
         };
@@ -818,7 +906,82 @@ pub fn try_open_from_mirror(kind: FlyoutKind, anchor_x: i32, anchor_y: i32) -> b
     true
 }
 
-/// Checks whether a mirrored primary-tray click at `(src_x, src_y)` hits the cached Volume or Network icon,
+/// Immediately closes any open Liquid Flyout (used by `tray_mirror.rs` on non-flyout clicks).
+pub fn close_active_flyout() {
+    let Some(shared) = SHARED.get() else {
+        return;
+    };
+    if !shared.flyout_visible.load(Ordering::Acquire) {
+        return;
+    }
+    let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CMD_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn enqueue_context_menu_request(shared: &SharedFlyoutState, req: ContextMenuRequest) -> bool {
+    let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+    if hwnd.is_invalid() {
+        return false;
+    }
+    if let Ok(mut g) = shared.pending_context_menu.lock() {
+        *g = Some(req);
+    } else {
+        return false;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_CMD_OPEN_CONTEXT_MENU,
+            WPARAM(CTX_TAG_QUEUED),
+            LPARAM(0),
+        );
+    }
+    true
+}
+
+/// Routes a right-click on the secondary monitor tray mirror into our Liquid Glass context menu.
+pub fn try_open_context_menu_from_mirror(
+    kind: &str,
+    src_x: i32,
+    src_y: i32,
+    sx: i32,
+    sy: i32,
+) -> bool {
+    let Some(shared) = SHARED.get() else {
+        return false;
+    };
+    if (shared.enabled_flags.load(Ordering::Acquire) & FLAG_PAUSED) != 0 {
+        return false;
+    }
+    let req = match kind {
+        "clock" => ContextMenuRequest::Clock { sx, sy },
+        "network" => ContextMenuRequest::Network { sx, sy },
+        "tray_icon" => {
+            if let Some(info) = tray_overflow::read_visible_tray_icon_at(src_x, src_y) {
+                match classify_tray_tooltip(&info.tooltip) {
+                    Some(FlyoutKind::Volume) => return false,
+                    Some(FlyoutKind::Network) => ContextMenuRequest::Network { sx, sy },
+                    _ => ContextMenuRequest::TrayIcon {
+                        src_x,
+                        src_y,
+                        sx,
+                        sy,
+                    },
+                }
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+    enqueue_context_menu_request(shared, req)
+}
+
+/// Checks whether a mirrored primary-tray click at `(src_x, src_y)` hits the LIVE Volume or Network icon,
 /// and if enabled opens our Liquid Flyout anchored at `(anchor_x, anchor_y)` on the secondary monitor.
 pub fn try_open_tray_icon_from_mirror(
     src_x: i32,
@@ -829,6 +992,18 @@ pub fn try_open_tray_icon_from_mirror(
     let Some(shared) = SHARED.get() else {
         return false;
     };
+    // Live-verify the actual ToolbarWindow32 icon at (src_x, src_y) (<0.2ms) so dynamic tray icons
+    // (e.g. Task Manager shifting into Network's old slot) are never misrouted into Volume/Network.
+    if let Some(info) = tray_overflow::read_visible_tray_icon_at(src_x, src_y) {
+        let live_kind = classify_tray_tooltip(&info.tooltip);
+        if let Some(k @ (FlyoutKind::Volume | FlyoutKind::Network)) = live_kind {
+            return try_open_from_mirror(k, anchor_x, anchor_y);
+        }
+        if !info.tooltip.is_empty() || info.callback_msg != 0 {
+            shared.request_rects_refresh();
+            return false;
+        }
+    }
     let pt = POINT { x: src_x, y: src_y };
     let kind = shared.rects.read().ok().and_then(|r| {
         if r.volume_rects.iter().any(|&rc| pt_in_rect(pt, rc)) {
@@ -1121,12 +1296,13 @@ enum ActiveFlyout {
     TrayOverflow(TrayOverflowState),
     StartMenu(StartMenuState),
     Language(LanguageState),
+    ContextMenu(ContextMenuState),
 }
 
 impl ActiveFlyout {
     fn kind(&self) -> Option<FlyoutKind> {
         match self {
-            Self::None => None,
+            Self::None | Self::ContextMenu(_) => None,
             Self::Volume(_) => Some(FlyoutKind::Volume),
             Self::Clock(_) => Some(FlyoutKind::Clock),
             Self::Network(_) => Some(FlyoutKind::Network),
@@ -1167,11 +1343,14 @@ struct UiThreadState {
     last_preview_switch: Instant,
     last_hover_pt: POINT,
     was_on_taskbar_icons: bool,
+    any_mouse_btn_was_down: bool,
     last_buttons_gen: u64,
     last_buttons_refresh_req: Instant,
     hover_candidate: Option<(String, RECT, Instant)>,
+    switch_candidate: Option<(String, RECT, Instant)>,
+    tray_hover_candidate: Option<(String, RECT, Instant)>,
     last_open_tick: Instant,
-    last_closed: Option<(FlyoutKind, Instant)>,
+    last_closed: Option<(FlyoutKind, RECT, Instant)>,
     last_live_bg: Instant,
     prev_foreground: HWND,
     promoted_taskbar: Option<HWND>,
@@ -1210,7 +1389,7 @@ struct DeferredWinOps {
     show_flyout: Option<(HWND, RECT, bool)>,
     hide_flyout: Option<HWND>,
     focus_hwnd: Option<HWND>,
-    show_preview: Option<(HWND, RECT)>,
+    show_preview: Option<(HWND, RECT, i32)>,
     hide_preview: Option<HWND>,
     set_capture: Option<HWND>,
     release_capture: bool,
@@ -1224,6 +1403,7 @@ struct DeferredWinOps {
     promote_taskbar: Option<HWND>,
     reassert_taskbar: Option<(HWND, HWND)>,
     restore_foreground: Option<HWND>,
+    context_action: Option<ContextMenuAction>,
     notify_engine: bool,
 }
 
@@ -1286,12 +1466,12 @@ impl DeferredWinOps {
                     flags,
                 );
             }
-            if let Some((h, rc)) = self.show_preview {
+            if let Some((h, rc, slide_y)) = self.show_preview {
                 let _ = SetWindowPos(
                     h,
                     Some(HWND_TOPMOST),
                     rc.left,
-                    rc.top + 10,
+                    rc.top + slide_y,
                     rc.right - rc.left,
                     rc.bottom - rc.top,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -1351,6 +1531,9 @@ impl DeferredWinOps {
             if let Some(h) = self.start_caret_timer {
                 let _ = SetTimer(Some(h), TIMER_CARET_BLINK, 530, None);
             }
+        }
+        if let Some(action) = self.context_action {
+            context_menu::execute_context_action(action);
         }
         if self.notify_engine
             && let Some(shared) = SHARED.get()
@@ -1431,9 +1614,12 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         last_preview_switch: past,
         last_hover_pt: POINT { x: i32::MIN, y: i32::MIN },
         was_on_taskbar_icons: false,
+        any_mouse_btn_was_down: false,
         last_buttons_gen: 0,
         last_buttons_refresh_req: past,
         hover_candidate: None,
+        switch_candidate: None,
+        tray_hover_candidate: None,
         last_open_tick: past,
         last_closed: None,
         last_live_bg: Instant::now(),
@@ -1620,7 +1806,7 @@ unsafe extern "system" fn thumb_winevent_proc(
                     && shared
                         .hook_rects
                         .try_read()
-                        .is_some_and(|snap| snap.taskbar.contains(pt))
+                        .is_some_and(|snap| snap.taskbar.contains(pt) || snap.mirror.contains(pt))
             });
         if suppress_tooltip {
             let exp_pid = shared.explorer_pid.load(Ordering::Acquire);
@@ -1694,10 +1880,11 @@ impl UiThreadState {
         let mut ops = DeferredWinOps::default();
         let ax = self.shared.anchor_x.load(Ordering::Acquire);
         let ay = self.shared.anchor_y.load(Ordering::Acquire);
+        let target_work = monitor_work_area(ax, ay);
         let same_monitor = if self.active.kind() == Some(kind) {
             let cur_cx = self.active_rect.left + (self.active_rect.right - self.active_rect.left) / 2;
             let cur_cy = self.active_rect.top + (self.active_rect.bottom - self.active_rect.top) / 2;
-            monitor_work_area(cur_cx, cur_cy) == monitor_work_area(ax, ay)
+            monitor_work_area(cur_cx, cur_cy) == target_work
         } else {
             false
         };
@@ -1713,13 +1900,15 @@ impl UiThreadState {
             }
             return close_ops;
         }
-        if let Some((closed_kind, at)) = self.last_closed
+        if let Some((closed_kind, closed_work, at)) = self.last_closed
             && closed_kind == kind
+            && closed_work == target_work
             && at.elapsed() < Duration::from_millis(150)
         {
             self.last_closed = None;
             return ops;
         }
+        self.shared.context_menu_gen.fetch_add(1, Ordering::AcqRel);
         ops.hide_preview = self.close_preview().hide_preview;
 
         // Remember foreground window before focusing flyout (for Language layout switching).
@@ -1805,6 +1994,213 @@ impl UiThreadState {
         ops
     }
 
+    fn open_context_menu_state(&mut self, menu: ContextMenuState, ax: i32, ay: i32) -> DeferredWinOps {
+        let mut ops = DeferredWinOps::default();
+        self.shared.context_menu_gen.fetch_add(1, Ordering::AcqRel);
+        ops.hide_preview = self.close_preview().hide_preview;
+        menu.prewarm_icons(&mut self.renderer);
+        self.shared.anchor_x.store(ax, Ordering::Release);
+        self.shared.anchor_y.store(ay, Ordering::Release);
+        self.active = ActiveFlyout::ContextMenu(menu);
+        self.layout_active(ax, ay);
+        self.prepare_instant_active_bg(false);
+        self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
+        self.request_backdrop(SLOT_FLYOUT, true);
+        self.anim_start = Some(Instant::now());
+        self.last_open_tick = Instant::now();
+        self.last_live_bg = Instant::now();
+        self.idle_since = None;
+        self.idle_trimmed = false;
+        self.flyout_tracking_mouse = false;
+        self.shared.flyout_visible.store(true, Ordering::Release);
+        self.shared.flyout_captured.store(false, Ordering::Release);
+        self.redraw_active(1, 16);
+        self.focus_retry_pending = true;
+
+        ops.hide_explorer_tooltips_pid = self.shared.explorer_pid.load(Ordering::Acquire);
+        ops.show_flyout = Some((self.flyout_hwnd, self.active_rect, true));
+        ops.focus_hwnd = Some(self.flyout_hwnd);
+        ops.stop_live_timer = Some(self.flyout_hwnd);
+        self.sync_caret_timer(&mut ops);
+        ops
+    }
+
+    fn handle_context_menu_request(&mut self, req: ContextMenuRequest) -> DeferredWinOps {
+        let ru = self.cfg().ui_lang == "ru";
+        match req {
+            ContextMenuRequest::EmptyTaskbar { sx, sy } => {
+                let menu = context_menu::build_taskbar_menu(ru, &self.renderer);
+                self.open_context_menu_state(menu, sx, sy)
+            }
+            ContextMenuRequest::Network { sx, sy } => {
+                let menu = context_menu::build_network_menu(ru, &self.renderer);
+                self.open_context_menu_state(menu, sx, sy)
+            }
+            ContextMenuRequest::Clock { sx, sy } => {
+                let menu = context_menu::build_clock_menu(ru, &self.renderer);
+                self.open_context_menu_state(menu, sx, sy)
+            }
+            ContextMenuRequest::TrayIcon { src_x, src_y, sx, sy } => {
+                if let Some(info) = tray_overflow::read_visible_tray_icon_at(src_x, src_y) {
+                    if classify_tray_tooltip(&info.tooltip) == Some(FlyoutKind::Network) {
+                        let menu = context_menu::build_network_menu(ru, &self.renderer);
+                        return self.open_context_menu_state(menu, sx, sy);
+                    }
+                    let title = if !info.tooltip.is_empty() {
+                        info.tooltip.lines().next().unwrap_or("").trim().to_string()
+                    } else {
+                        std::path::Path::new(&info.exe_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let menu = context_menu::build_tray_icon_menu(
+                        &title,
+                        info.owner_hwnd.0 as isize,
+                        info.uid,
+                        info.callback_msg,
+                        info.version,
+                        info.exe_path,
+                        false,
+                        sx,
+                        sy,
+                        ru,
+                        &self.renderer,
+                    );
+                    self.open_context_menu_state(menu, sx, sy)
+                } else {
+                    let menu = context_menu::build_taskbar_menu(ru, &self.renderer);
+                    self.open_context_menu_state(menu, sx, sy)
+                }
+            }
+            ContextMenuRequest::OverflowIcon {
+                title,
+                owner_hwnd,
+                uid,
+                callback_msg,
+                version,
+                exe_path,
+                sx,
+                sy,
+            } => {
+                let clean_title = title.lines().next().unwrap_or("").trim();
+                let menu = context_menu::build_tray_icon_menu(
+                    clean_title,
+                    owner_hwnd,
+                    uid,
+                    callback_msg,
+                    version,
+                    exe_path,
+                    true,
+                    sx,
+                    sy,
+                    ru,
+                    &self.renderer,
+                );
+                self.open_context_menu_state(menu, sx, sy)
+            }
+            ContextMenuRequest::AppButton { label, sx, sy } => {
+                let menu_gen = self.shared.context_menu_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let shared = Arc::clone(&self.shared);
+                let hwnd_raw = self.flyout_hwnd.0 as isize;
+                thread::spawn(move || {
+                    let clean_name = previews::normalize_taskbar_button_label(&label);
+                    let wins = previews::find_windows_for_taskbar_button(&label);
+                    let running_hwnds: Vec<isize> = wins.iter().map(|w| w.hwnd.0 as isize).collect();
+                    let first_hwnd = wins.first().map(|w| w.hwnd);
+                    let exe_path = wins.first().map(|w| w.exe_path.clone()).unwrap_or_default();
+                    let jl = jump_list::load_jump_list(&clean_name, &exe_path, first_hwnd, ru);
+                    if shared.context_menu_gen.load(Ordering::Acquire) != menu_gen {
+                        return;
+                    }
+                    if let Ok(mut g) = shared.ready_jump_list.lock() {
+                        *g = Some(ReadyJumpListMenu {
+                            generation: menu_gen,
+                            sx,
+                            sy,
+                            jl,
+                            running_hwnds,
+                        });
+                    }
+                    let fhwnd = HWND(hwnd_raw as *mut c_void);
+                    if !fhwnd.is_invalid() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(fhwnd),
+                                WM_CMD_CONTEXT_MENU_READY,
+                                WPARAM(menu_gen as usize),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+                DeferredWinOps::default()
+            }
+        }
+    }
+
+    fn apply_ready_jump_list(&mut self, expected_gen: u64) -> DeferredWinOps {
+        let ready = self
+            .shared
+            .ready_jump_list
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some(ready) = ready else {
+            return DeferredWinOps::default();
+        };
+        if ready.generation != expected_gen
+            || ready.generation != self.shared.context_menu_gen.load(Ordering::Acquire)
+        {
+            return DeferredWinOps::default();
+        }
+        let ru = self.cfg().ui_lang == "ru";
+        let menu = context_menu::build_app_jump_list_menu(
+            ready.jl,
+            ready.running_hwnds,
+            ru,
+            &self.renderer,
+        );
+        self.open_context_menu_state(menu, ready.sx, ready.sy)
+    }
+
+    fn handle_live_tray_click(&mut self, expected: FlyoutKind) -> DeferredWinOps {
+        let ax = self.shared.anchor_x.load(Ordering::Acquire);
+        let ay = self.shared.anchor_y.load(Ordering::Acquire);
+        if let Some(info) = tray_overflow::read_visible_tray_icon_at(ax, ay) {
+            if let Some(live_kind @ (FlyoutKind::Volume | FlyoutKind::Network)) =
+                classify_tray_tooltip(&info.tooltip)
+            {
+                if is_kind_enabled(&self.shared, live_kind) {
+                    return self.open_flyout(live_kind);
+                }
+            } else if !info.tooltip.is_empty() || info.callback_msg != 0 {
+                // Slot shifted (e.g. Task Manager now occupies Network's old slot): refresh cache & pass click natively.
+                self.shared.request_rects_refresh();
+                let ops = self.close_flyout();
+                tray_overflow::dispatch_tray_icon_raw(
+                    info.owner_hwnd,
+                    info.uid,
+                    info.callback_msg,
+                    info.version,
+                    ax,
+                    ay,
+                    false,
+                    false,
+                );
+                return ops;
+            }
+        } else {
+            self.shared.request_rects_refresh();
+        }
+        if is_kind_enabled(&self.shared, expected) {
+            self.open_flyout(expected)
+        } else {
+            DeferredWinOps::default()
+        }
+    }
+
     fn sync_caret_timer(&mut self, ops: &mut DeferredWinOps) {
         let want = matches!(&self.active, ActiveFlyout::StartMenu(s) if s.wants_caret_timer())
             || matches!(&self.active, ActiveFlyout::Clock(s) if s.wants_caret_timer());
@@ -1820,6 +2216,9 @@ impl UiThreadState {
     fn next_highres_wait_ms(&self) -> Option<i64> {
         if self.anim_start.is_some() || self.preview_anim_start.is_some() {
             return Some(4); // ~250Hz for crisp entrance animations
+        }
+        if matches!(&self.active, ActiveFlyout::StartMenu(s) if s.middle_scroll_dir().is_some()) {
+            return Some(6); // ~144-166Hz smooth middle-mouse autoscroll
         }
         if matches!(&self.active, ActiveFlyout::StartMenu(s) if s.is_scrolling()) {
             return Some(8); // ~125Hz frame-paced layered scroll (zero DWM/CPU saturation)
@@ -1909,10 +2308,12 @@ impl UiThreadState {
             let alpha = (255.0 * ease).round().clamp(1.0, 255.0) as u8;
             let slide = ((1.0 - ease) * 10.0).round() as i32;
             self.renderer.present_pos_alpha(self.preview_hwnd, rect.left, rect.top + slide, alpha);
+            self.preview.set_thumbnails_opacity(alpha);
             if t >= 1.0 {
                 self.preview_anim_start = None;
                 self.last_live_bg = Instant::now();
                 self.redraw_preview(255, 0);
+                self.preview.set_thumbnails_opacity(255);
             }
             return ops;
         }
@@ -1948,16 +2349,32 @@ impl UiThreadState {
             ActiveFlyout::TrayOverflow(s) => s.desired_size(),
             ActiveFlyout::StartMenu(s) => s.desired_size(),
             ActiveFlyout::Language(s) => s.desired_size(),
+            ActiveFlyout::ContextMenu(s) => s.desired_size(),
             ActiveFlyout::None => return,
         };
         let work = monitor_work_area(ax, ay);
-        let is_start = matches!(self.active, ActiveFlyout::StartMenu(_));
-        let x = if is_start && ax < work.left + 120 {
-            work.left + 12
+        let (x, y) = if matches!(self.active, ActiveFlyout::ContextMenu(_)) {
+            let x = if ax + w + 8 <= work.right {
+                ax.max(work.left + 8)
+            } else {
+                (ax - w).clamp(work.left + 8, (work.right - w - 8).max(work.left + 8))
+            };
+            let y = if ay - h - 6 >= work.top + 8 {
+                (ay - h - 6).min((work.bottom - h - 8).max(work.top + 8))
+            } else {
+                (ay + 6).clamp(work.top + 8, (work.bottom - h - 8).max(work.top + 8))
+            };
+            (x, y)
         } else {
-            (ax - w / 2).clamp(work.left + 10, (work.right - w - 10).max(work.left + 10))
+            let is_start = matches!(self.active, ActiveFlyout::StartMenu(_));
+            let x = if is_start && ax < work.left + 120 {
+                work.left + 12
+            } else {
+                (ax - w / 2).clamp(work.left + 10, (work.right - w - 10).max(work.left + 10))
+            };
+            let y = (work.bottom - h - 10).max(work.top + 10);
+            (x, y)
         };
-        let y = (work.bottom - h - 10).max(work.top + 10);
         self.active_rect = RECT {
             left: x,
             top: y,
@@ -2104,6 +2521,7 @@ impl UiThreadState {
             ActiveFlyout::TrayOverflow(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::StartMenu(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::Language(s) => s.render(&mut self.renderer, &cfg, w, h),
+            ActiveFlyout::ContextMenu(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::None => {}
         }
         self.renderer
@@ -2112,10 +2530,12 @@ impl UiThreadState {
 
     fn close_flyout(&mut self) -> DeferredWinOps {
         let mut ops = DeferredWinOps::default();
-        let Some(prev_kind) = self.active.kind() else {
+        self.shared.context_menu_gen.fetch_add(1, Ordering::AcqRel);
+        if matches!(self.active, ActiveFlyout::None) {
             return ops;
-        };
-        if prev_kind == FlyoutKind::StartMenu
+        }
+        let prev_kind = self.active.kind();
+        if prev_kind == Some(FlyoutKind::StartMenu)
             && self.active_bg_rect == self.active_rect
             && !self.active_bg.is_empty()
         {
@@ -2131,7 +2551,11 @@ impl UiThreadState {
             self.active_bg_rect = RECT::default();
         }
         self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
-        self.last_closed = Some((prev_kind, Instant::now()));
+        if let Some(k) = prev_kind {
+            let cx = self.active_rect.left + (self.active_rect.right - self.active_rect.left) / 2;
+            let cy = self.active_rect.top + (self.active_rect.bottom - self.active_rect.top) / 2;
+            self.last_closed = Some((k, monitor_work_area(cx, cy), Instant::now()));
+        }
         self.active = ActiveFlyout::None;
         self.anim_start = None;
         self.focus_retry_pending = false;
@@ -2154,16 +2578,8 @@ impl UiThreadState {
         ops
     }
 
-    fn show_preview(&mut self, label: String, anchor_rect: RECT) -> DeferredWinOps {
+    fn present_staged_preview(&mut self, rect: RECT, old_handles: Vec<isize>, was_visible: bool) -> DeferredWinOps {
         let mut ops = DeferredWinOps::default();
-        let work = monitor_work_area(anchor_rect.left, anchor_rect.top);
-        let rect_opt = self
-            .preview
-            .load_for_group(self.preview_hwnd, label.clone(), anchor_rect, work)
-            .or_else(|| self.preview.load_tooltip(label, anchor_rect, work, &self.renderer));
-        let Some(rect) = rect_opt else {
-            return self.close_preview();
-        };
         self.idle_since = None;
         self.idle_trimmed = false;
         self.preview_tracking_mouse = false;
@@ -2203,11 +2619,56 @@ impl UiThreadState {
         self.shared.preview_visible.store(true, Ordering::Release);
         self.preview_leave_since = None;
         self.last_preview_switch = Instant::now();
-        self.preview_anim_start = Some(Instant::now());
-        self.redraw_preview(1, 10);
         ops.hide_explorer_tooltips_pid = self.shared.explorer_pid.load(Ordering::Acquire);
-        ops.show_preview = Some((self.preview_hwnd, rect));
+
+        // Zero-flash staging: UpdateLayeredWindow resizes & paints host surface BEFORE thumbnails become visible.
+        if was_visible {
+            self.preview_anim_start = None;
+            self.redraw_preview(255, 0);
+            self.preview.commit_thumbnails(255);
+            PreviewState::unregister_handles(old_handles);
+            ops.show_preview = Some((self.preview_hwnd, rect, 0));
+        } else {
+            self.preview_anim_start = Some(Instant::now());
+            self.redraw_preview(1, 10);
+            self.preview.commit_thumbnails(1);
+            PreviewState::unregister_handles(old_handles);
+            ops.show_preview = Some((self.preview_hwnd, rect, 10));
+        }
         ops
+    }
+
+    fn show_preview(&mut self, label: String, anchor_rect: RECT) -> DeferredWinOps {
+        let was_visible = self.shared.preview_visible.load(Ordering::Acquire);
+        let work = monitor_work_area(anchor_rect.left, anchor_rect.top);
+        let (rect_opt, mut old_handles) = self
+            .preview
+            .load_for_group_staged(self.preview_hwnd, label.clone(), anchor_rect, work);
+        let rect_opt = rect_opt.or_else(|| {
+            let (r2, old2) = self
+                .preview
+                .load_tooltip_staged(label, anchor_rect, work, &self.renderer);
+            old_handles.extend(old2);
+            r2
+        });
+        let Some(rect) = rect_opt else {
+            PreviewState::unregister_handles(old_handles);
+            return self.close_preview();
+        };
+        self.present_staged_preview(rect, old_handles, was_visible)
+    }
+
+    fn show_rich_tooltip(&mut self, key: String, text: String, anchor_rect: RECT) -> DeferredWinOps {
+        let was_visible = self.shared.preview_visible.load(Ordering::Acquire);
+        let work = monitor_work_area(anchor_rect.left, anchor_rect.top);
+        let (rect_opt, old_handles) = self
+            .preview
+            .load_rich_tooltip_staged(key, text, anchor_rect, work, &self.renderer);
+        let Some(rect) = rect_opt else {
+            PreviewState::unregister_handles(old_handles);
+            return self.close_preview();
+        };
+        self.present_staged_preview(rect, old_handles, was_visible)
     }
 
     fn redraw_preview(&mut self, alpha: u8, slide_y: i32) {
@@ -2281,7 +2742,7 @@ impl UiThreadState {
         self.redraw_preview(255, 0);
         self.shared.request_rects_refresh();
         DeferredWinOps {
-            show_preview: Some((self.preview_hwnd, new_rect)),
+            show_preview: Some((self.preview_hwnd, new_rect, 0)),
             ..DeferredWinOps::default()
         }
     }
@@ -2410,10 +2871,96 @@ impl UiThreadState {
         }
     }
 
+    fn resolve_tray_tooltip_at(&self, pt: POINT) -> Option<(String, String, RECT)> {
+        let ru = self.cfg().ui_lang == "ru";
+        let (src_pt, mirror_offset, mirror_rect) =
+            if let Some((sx, sy, mrect)) = crate::tray_mirror::map_mirror_point_to_primary_tray(pt.x, pt.y) {
+                (POINT { x: sx, y: sy }, Some((pt.x - sx, pt.y - sy)), Some(mrect))
+            } else if previews::is_point_on_taskbar_surface(pt.x, pt.y) {
+                (pt, None, None)
+            } else {
+                return None;
+            };
+
+        let translate_anchor = |r: RECT| -> RECT {
+            if let Some((dx, dy)) = mirror_offset {
+                let mut out = RECT {
+                    left: r.left + dx,
+                    top: r.top + dy,
+                    right: r.right + dx,
+                    bottom: r.bottom + dy,
+                };
+                if let Some(mr) = mirror_rect {
+                    out.top = mr.top;
+                    out.bottom = mr.bottom;
+                }
+                out
+            } else {
+                r
+            }
+        };
+
+        let guard = self.shared.rects.try_read().ok()?;
+        if let Some(&rc) = guard.chevron_rects.iter().find(|&&r| pt_in_rect(src_pt, r)) {
+            let txt = if ru {
+                "Отображать скрытые значки"
+            } else {
+                "Show hidden icons"
+            };
+            return Some(("tray:chevron".into(), txt.into(), translate_anchor(rc)));
+        }
+        if let Some(&rc) = guard.clock_rects.iter().find(|&&r| pt_in_rect(src_pt, r)) {
+            return Some((
+                "tray:clock".into(),
+                format_localized_clock_tooltip(ru),
+                translate_anchor(rc),
+            ));
+        }
+        if let Some(&rc) = guard.language_rects.iter().find(|&&r| pt_in_rect(src_pt, r)) {
+            let lang = LanguageState::refresh_new(self.prev_foreground, ru);
+            let txt = lang
+                .items
+                .iter()
+                .find(|it| it.active)
+                .map(|it| {
+                    if it.subtitle.is_empty() {
+                        it.name.clone()
+                    } else {
+                        format!("{}\n{}", it.name, it.subtitle)
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if ru { "Язык ввода" } else { "Input indicator" }.to_string()
+                });
+            return Some(("tray:language".into(), txt, translate_anchor(rc)));
+        }
+        if guard.notify_rects.iter().any(|&r| pt_in_rect(src_pt, r)) {
+            drop(guard);
+            if let Some(info) = tray_overflow::read_visible_tray_icon_at(src_pt.x, src_pt.y) {
+                let text = if !info.tooltip.trim().is_empty() {
+                    info.tooltip.trim().to_string()
+                } else {
+                    win32_api::accessible_name_at(src_pt.x, src_pt.y).unwrap_or_default()
+                };
+                if !text.is_empty() {
+                    let key = if !info.owner_hwnd.is_invalid() {
+                        format!("tray:icon:{}:{}", info.owner_hwnd.0 as usize, info.uid)
+                    } else {
+                        format!("tray:slot:{}:{}", info.rect.left, info.rect.top)
+                    };
+                    return Some((key, text, translate_anchor(info.rect)));
+                }
+            }
+        }
+        None
+    }
+
     fn poll_hover_preview(&mut self) -> DeferredWinOps {
         let preview_allowed = matches!(self.active, ActiveFlyout::None | ActiveFlyout::StartMenu(_));
         if !are_previews_enabled(&self.shared) || !preview_allowed {
             self.hover_candidate = None;
+            self.switch_candidate = None;
+            self.tray_hover_candidate = None;
             self.was_on_taskbar_icons = false;
             return self.close_preview();
         }
@@ -2426,6 +2973,8 @@ impl UiThreadState {
                 "MultitaskingViewFrame" | "XamlExplorerHostIslandWindow" | "TaskSwitcherWnd" | "ForegroundStaging"
             ) {
                 self.hover_candidate = None;
+                self.switch_candidate = None;
+                self.tray_hover_candidate = None;
                 return self.close_preview();
             }
         }
@@ -2433,6 +2982,37 @@ impl UiThreadState {
         if self.shared.preview_menu_open.load(Ordering::Acquire) {
             return DeferredWinOps::default();
         }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return DeferredWinOps::default();
+        }
+
+        // Suppress previews/tooltips while dragging or holding any mouse button outside the preview card.
+        let any_btn_down = unsafe {
+            GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_MBUTTON.0)) < 0
+        };
+        if any_btn_down {
+            let clicking_preview = self.shared.preview_visible.load(Ordering::Acquire)
+                && pt_in_rect(pt, self.preview.window_rect);
+            if !clicking_preview {
+                self.any_mouse_btn_was_down = true;
+                self.hover_candidate = None;
+                self.switch_candidate = None;
+                self.tray_hover_candidate = None;
+                return self.close_preview();
+            }
+        } else if self.any_mouse_btn_was_down {
+            self.any_mouse_btn_was_down = false;
+            self.hover_candidate = None;
+            self.switch_candidate = None;
+            self.tray_hover_candidate = None;
+            self.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+            self.shared.request_rects_refresh();
+            return DeferredWinOps::default();
+        }
+
         // Cooldown right after a click on the taskbar so previews never interfere with window activation.
         let last_click = self.shared.last_taskbar_click_ms.load(Ordering::Acquire);
         if !self.preview_click_pinned
@@ -2440,6 +3020,8 @@ impl UiThreadState {
             && mono_ms().saturating_sub(last_click) < TASKBAR_CLICK_PREVIEW_COOLDOWN_MS
         {
             self.hover_candidate = None;
+            self.switch_candidate = None;
+            self.tray_hover_candidate = None;
             return self.close_preview();
         }
         if let Some(until) = self.preview_pinned_until {
@@ -2448,10 +3030,7 @@ impl UiThreadState {
             }
             self.preview_pinned_until = None;
         }
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt) }.is_err() {
-            return DeferredWinOps::default();
-        }
+
         let moved = (pt.x - self.last_hover_pt.x).abs() > 2 || (pt.y - self.last_hover_pt.y).abs() > 2;
         if moved {
             self.last_hover_pt = pt;
@@ -2459,19 +3038,54 @@ impl UiThreadState {
 
         // Keep preview open while cursor is inside preview card, its anchor button, or the vertical bridge between them.
         if self.shared.preview_visible.load(Ordering::Acquire) {
+            if self.preview.group_label.starts_with("tray:") {
+                let ar = self.preview.anchor_rect;
+                let in_anchor = pt.x >= ar.left - 4
+                    && pt.x <= ar.right + 4
+                    && pt.y >= ar.top - 4
+                    && pt.y <= ar.bottom + 4;
+                if in_anchor {
+                    self.preview_leave_since = None;
+                    return DeferredWinOps::default();
+                }
+                if let Some((key, text, rect)) = self.resolve_tray_tooltip_at(pt)
+                    && key != self.preview.group_label
+                {
+                    return self.show_rich_tooltip(key, text, rect);
+                }
+                self.tray_hover_candidate = None;
+                return self.close_preview();
+            }
+
             if !self.preview.is_tooltip_only() {
                 self.preview.sync_live_peek(self.preview_hwnd);
             }
-            // Direct seamless switch when sliding cursor onto a sibling taskbar icon (zero close/reopen flicker).
-            if moved
-                && self.last_preview_switch.elapsed() >= PREVIEW_SWITCH_DEBOUNCE
-                && let Some((lbl, r)) = self.hit_cached_taskbar_button(pt)
-                && lbl != self.preview.group_label
-            {
-                self.preview_leave_since = None;
-                self.preview_click_pinned = false;
-                return self.show_preview(lbl, r);
+            // Check taskbar buttons on EVERY tick (not only when `moved`) so fast glides never leave an old preview stuck.
+            if let Some((lbl, r)) = self.hit_cached_taskbar_button(pt) {
+                if lbl != self.preview.group_label {
+                    let settled = match &self.switch_candidate {
+                        Some((prev, _, since)) if prev == &lbl => {
+                            since.elapsed() >= PREVIEW_SWITCH_SETTLE
+                                && self.last_preview_switch.elapsed() >= PREVIEW_SWITCH_DEBOUNCE
+                        }
+                        _ => {
+                            self.switch_candidate = Some((lbl.clone(), r, Instant::now()));
+                            false
+                        }
+                    };
+                    if settled {
+                        self.switch_candidate = None;
+                        self.preview_leave_since = None;
+                        self.preview_click_pinned = false;
+                        return self.show_preview(lbl, r);
+                    }
+                    return DeferredWinOps::default();
+                }
+                self.switch_candidate = None;
+            } else {
+                self.switch_candidate = None;
             }
+
             if self.preview_click_pinned {
                 self.preview_leave_since = None;
                 return DeferredWinOps::default();
@@ -2493,6 +3107,7 @@ impl UiThreadState {
                 }
                 Some(_) => {
                     self.hover_candidate = None;
+                    self.switch_candidate = None;
                     return self.close_preview();
                 }
             }
@@ -2525,9 +3140,32 @@ impl UiThreadState {
             .unwrap_or(false);
         if !over_taskbar_icons {
             self.hover_candidate = None;
+            self.switch_candidate = None;
             self.was_on_taskbar_icons = false;
+
+            // Check tray & secondary mirror Liquid Glass tooltips (350ms dwell).
+            if let Some((key, _text, rect)) = self.resolve_tray_tooltip_at(pt) {
+                match &self.tray_hover_candidate {
+                    Some((prev_key, _, since)) if prev_key == &key => {
+                        if since.elapsed() >= TRAY_TOOLTIP_DELAY {
+                            self.tray_hover_candidate = None;
+                            if let Some((fresh_key, fresh_text, fresh_rect)) = self.resolve_tray_tooltip_at(pt)
+                                && fresh_key == key
+                            {
+                                return self.show_rich_tooltip(fresh_key, fresh_text, fresh_rect);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.tray_hover_candidate = Some((key, rect, Instant::now()));
+                    }
+                }
+            } else {
+                self.tray_hover_candidate = None;
+            }
             return DeferredWinOps::default();
         }
+        self.tray_hover_candidate = None;
 
         // On entering the taskbar icon strip, ensure native thumbnail cloak is synced (non-blocking)
         // and kick an async button-rect refresh so newly opened/shifted buttons are up to date in ~2ms.
@@ -2545,11 +3183,16 @@ impl UiThreadState {
         let need_hit = moved || cur_gen != self.last_buttons_gen;
 
         if !need_hit {
-            if let Some((lbl, rect, since)) = self.hover_candidate.clone()
+            if let Some((lbl, _rect, since)) = self.hover_candidate.clone()
                 && since.elapsed() >= delay
             {
                 self.hover_candidate = None;
-                return self.show_preview(lbl, rect);
+                // Re-verify cursor is still over the exact same button before showing.
+                if let Some((cur_lbl, cur_rect)) = self.hit_cached_taskbar_button(pt)
+                    && cur_lbl == lbl
+                {
+                    return self.show_preview(cur_lbl, cur_rect);
+                }
             }
             return DeferredWinOps::default();
         }
@@ -2567,9 +3210,8 @@ impl UiThreadState {
         match &self.hover_candidate {
             Some((prev_lbl, _, since)) if prev_lbl == &lbl => {
                 if since.elapsed() >= delay {
-                    let l = lbl.clone();
                     self.hover_candidate = None;
-                    return self.show_preview(l, rect);
+                    return self.show_preview(lbl, rect);
                 }
             }
             _ => {
@@ -2577,6 +3219,39 @@ impl UiThreadState {
             }
         }
         DeferredWinOps::default()
+    }
+}
+
+fn format_localized_clock_tooltip(ru: bool) -> String {
+    let st = unsafe { GetLocalTime() };
+    format_date_tooltip_parts(st.wYear, st.wMonth, st.wDay, st.wDayOfWeek, ru)
+}
+
+fn format_date_tooltip_parts(year: u16, month: u16, day: u16, dow: u16, ru: bool) -> String {
+    if ru {
+        const MONTHS_GEN: [&str; 12] = [
+            "января", "февраля", "марта", "апреля", "мая", "июня",
+            "июля", "августа", "сентября", "октября", "ноября", "декабря",
+        ];
+        const DAYS: [&str; 7] = [
+            "Воскресенье", "Понедельник", "Вторник", "Среда",
+            "Четверг", "Пятница", "Суббота",
+        ];
+        let m = MONTHS_GEN.get(month.saturating_sub(1) as usize).copied().unwrap_or("");
+        let d = DAYS.get(dow as usize).copied().unwrap_or("");
+        format!("{day} {m} {year} г.\n{d}")
+    } else {
+        const MONTHS: [&str; 12] = [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
+        ];
+        const DAYS: [&str; 7] = [
+            "Sunday", "Monday", "Tuesday", "Wednesday",
+            "Thursday", "Friday", "Saturday",
+        ];
+        let m = MONTHS.get(month.saturating_sub(1) as usize).copied().unwrap_or("");
+        let d = DAYS.get(dow as usize).copied().unwrap_or("");
+        format!("{m} {day}, {year}\n{d}")
     }
 }
 
@@ -2602,6 +3277,99 @@ unsafe extern "system" fn flyout_wnd_proc(
             if let Some(kind) = FlyoutKind::from_usize(wparam.0) {
                 let ops = with_ui(|st| st.open_flyout(kind)).unwrap_or_default();
                 ops.execute();
+            }
+            LRESULT(0)
+        }
+        WM_CMD_LIVE_TRAY_CLICK => {
+            if let Some(kind) = FlyoutKind::from_usize(wparam.0) {
+                let ops = with_ui(|st| st.handle_live_tray_click(kind)).unwrap_or_default();
+                ops.execute();
+            }
+            LRESULT(0)
+        }
+        WM_CMD_OPEN_CONTEXT_MENU => {
+            let tag = wparam.0;
+            let ops = with_ui(|st| {
+                let req = match tag {
+                    CTX_TAG_QUEUED => st
+                        .shared
+                        .pending_context_menu
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take()),
+                    CTX_TAG_CLOCK => Some(ContextMenuRequest::Clock {
+                        sx: st.shared.ctx_x.load(Ordering::Acquire),
+                        sy: st.shared.ctx_y.load(Ordering::Acquire),
+                    }),
+                    CTX_TAG_NETWORK => {
+                        let sx = st.shared.ctx_x.load(Ordering::Acquire);
+                        let sy = st.shared.ctx_y.load(Ordering::Acquire);
+                        if let Some(info) = tray_overflow::read_visible_tray_icon_at(sx, sy)
+                            && classify_tray_tooltip(&info.tooltip) != Some(FlyoutKind::Network)
+                            && (!info.tooltip.is_empty() || info.callback_msg != 0)
+                        {
+                            st.shared.request_rects_refresh();
+                            Some(ContextMenuRequest::TrayIcon {
+                                src_x: sx,
+                                src_y: sy,
+                                sx,
+                                sy,
+                            })
+                        } else {
+                            Some(ContextMenuRequest::Network { sx, sy })
+                        }
+                    }
+                    CTX_TAG_TRAY_ICON => {
+                        let sx = st.shared.ctx_x.load(Ordering::Acquire);
+                        let sy = st.shared.ctx_y.load(Ordering::Acquire);
+                        Some(ContextMenuRequest::TrayIcon {
+                            src_x: sx,
+                            src_y: sy,
+                            sx,
+                            sy,
+                        })
+                    }
+                    CTX_TAG_TASKBAR_AUTO => {
+                        let sx = st.shared.ctx_x.load(Ordering::Acquire);
+                        let sy = st.shared.ctx_y.load(Ordering::Acquire);
+                        let pt = POINT { x: sx, y: sy };
+                        if let Some((label, _rect)) = st.hit_cached_taskbar_button(pt) {
+                            Some(ContextMenuRequest::AppButton { label, sx, sy })
+                        } else {
+                            Some(ContextMenuRequest::EmptyTaskbar { sx, sy })
+                        }
+                    }
+                    _ => None,
+                };
+                req.map(|r| st.handle_context_menu_request(r))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_CMD_CONTEXT_MENU_READY => {
+            let menu_gen = wparam.0 as u64;
+            let ops = with_ui(|st| st.apply_ready_jump_list(menu_gen)).unwrap_or_default();
+            ops.execute();
+            LRESULT(0)
+        }
+        WM_CMD_TRAY_DRAG_DEMOTE => {
+            if let Some(shared) = SHARED.get() {
+                let sx = shared.tray_demote_x.load(Ordering::Acquire);
+                let sy = shared.tray_demote_y.load(Ordering::Acquire);
+                if let Some(info) = tray_overflow::read_visible_tray_icon_at(sx, sy)
+                    && !info.owner_hwnd.is_invalid()
+                    && classify_tray_tooltip(&info.tooltip).is_none()
+                {
+                    tray_overflow::set_tray_icon_promoted_async(
+                        info.owner_hwnd,
+                        info.uid,
+                        info.exe_path,
+                        false,
+                    );
+                    shared.request_rects_refresh();
+                }
             }
             LRESULT(0)
         }
@@ -2782,8 +3550,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                 ops.execute();
             } else {
                 let needs_focus = with_ui(|st| {
-                    matches!(st.active, ActiveFlyout::StartMenu(_) | ActiveFlyout::Language(_))
-                        || matches!(&st.active, ActiveFlyout::Clock(c) if c.is_editing_reminder())
+                    matches!(
+                        st.active,
+                        ActiveFlyout::StartMenu(_)
+                            | ActiveFlyout::Language(_)
+                            | ActiveFlyout::ContextMenu(_)
+                    ) || matches!(&st.active, ActiveFlyout::Clock(c) if c.is_editing_reminder())
                 })
                 .unwrap_or(false);
                 if needs_focus {
@@ -2885,9 +3657,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                         c
                     }
                     ActiveFlyout::Network(s) => { s.on_mouse_move(x, y); true }
-                    ActiveFlyout::TrayOverflow(s) => s.on_mouse_move(x, y),
+                    ActiveFlyout::TrayOverflow(s) => {
+                        s.on_mouse_move(x, y, st.active_rect.left + x, st.active_rect.top + y)
+                    }
                     ActiveFlyout::StartMenu(s) => s.on_mouse_move(x, y, w, Some(&st.renderer)),
                     ActiveFlyout::Language(s) => { s.on_mouse_move(x, y); true }
+                    ActiveFlyout::ContextMenu(s) => s.on_mouse_move(x, y),
                     ActiveFlyout::None => false,
                 };
                 if resized {
@@ -2927,7 +3702,10 @@ unsafe extern "system" fn flyout_wnd_proc(
                         s.hover_y = -1;
                         had
                     }
-                    ActiveFlyout::TrayOverflow(s) => s.on_mouse_move(-1, -1),
+                    ActiveFlyout::TrayOverflow(s) if s.drag_idx.is_none() => {
+                        s.on_mouse_move(-1, -1, -1, -1)
+                    }
+                    ActiveFlyout::ContextMenu(s) => s.on_mouse_move(-1, -1),
                     _ => false,
                 };
                 if changed && st.anim_start.is_none() {
@@ -3007,8 +3785,42 @@ unsafe extern "system" fn flyout_wnd_proc(
                         NetworkAction::None => {}
                     },
                     ActiveFlyout::TrayOverflow(s) => {
-                        if s.on_click(x, y, sx, sy, right, dbl) && !right {
-                            return st.close_flyout();
+                        match s.on_mouse_down(x, y, sx, sy, right, dbl, shift) {
+                            TrayOverflowAction::Capture => {
+                                st.shared.flyout_captured.store(true, Ordering::Release);
+                                ops.set_capture = Some(hwnd);
+                                st.redraw_active(255, 0);
+                            }
+                            TrayOverflowAction::Redraw => st.redraw_active(255, 0),
+                            TrayOverflowAction::Close => return st.close_flyout(),
+                            TrayOverflowAction::Promoted => {
+                                st.shared.request_rects_refresh();
+                                return st.close_flyout();
+                            }
+                            TrayOverflowAction::ContextMenu {
+                                title,
+                                owner_hwnd,
+                                uid,
+                                callback_msg,
+                                version,
+                                exe_path,
+                                sx,
+                                sy,
+                            } => {
+                                return st.handle_context_menu_request(
+                                    ContextMenuRequest::OverflowIcon {
+                                        title,
+                                        owner_hwnd,
+                                        uid,
+                                        callback_msg,
+                                        version,
+                                        exe_path,
+                                        sx,
+                                        sy,
+                                    },
+                                );
+                            }
+                            TrayOverflowAction::None => {}
                         }
                     }
                     ActiveFlyout::StartMenu(s) => {
@@ -3059,6 +3871,14 @@ unsafe extern "system" fn flyout_wnd_proc(
                             return st.close_flyout();
                         }
                     }
+                    ActiveFlyout::ContextMenu(s) if !right => {
+                        if let Some(action) = s.on_click(x, y) {
+                            let mut close_ops = st.close_flyout();
+                            close_ops.context_action = Some(action);
+                            st.shared.request_rects_refresh();
+                            return close_ops;
+                        }
+                    }
                     _ => {}
                 }
                 ops
@@ -3103,6 +3923,34 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 st.redraw_active(255, 0);
                             }
                             StartAction::Close => return st.close_flyout(),
+                            _ => {}
+                        }
+                    }
+                    ActiveFlyout::TrayOverflow(s) => {
+                        let mut pt = POINT::default();
+                        let _ = unsafe { GetCursorPos(&mut pt) };
+                        let dropped_on_tray = !pt_in_rect(pt, st.active_rect)
+                            && (st.shared.rects.try_read().ok().is_some_and(|r| {
+                                r.notify_rects.iter().any(|&rc| pt_in_rect(pt, rc))
+                                    || r.taskbar_rects.iter().any(|&rc| pt_in_rect(pt, rc))
+                            }) || crate::tray_mirror::current_mirror_rects()
+                                .iter()
+                                .any(|&rc| pt_in_rect(pt, rc)));
+                        st.shared.flyout_captured.store(false, Ordering::Release);
+                        ops.release_capture = true;
+                        match s.on_mouse_up(pt.x, pt.y, dropped_on_tray) {
+                            TrayOverflowAction::Promoted => {
+                                st.shared.request_rects_refresh();
+                                let mut close_ops = st.close_flyout();
+                                close_ops.release_capture = true;
+                                return close_ops;
+                            }
+                            TrayOverflowAction::Close => {
+                                let mut close_ops = st.close_flyout();
+                                close_ops.release_capture = true;
+                                return close_ops;
+                            }
+                            TrayOverflowAction::Redraw => st.redraw_active(255, 0),
                             _ => {}
                         }
                     }
@@ -3300,6 +4148,33 @@ unsafe extern "system" fn flyout_wnd_proc(
                     } else if vk == VK_RETURN && s.activate_selected() {
                         return st.close_flyout();
                     }
+                } else if let ActiveFlyout::ContextMenu(s) = &mut st.active {
+                    if vk == VK_UP || vk == VK_DOWN {
+                        let item_indices: Vec<usize> = s
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, r)| matches!(r, ContextMenuRow::Item { .. }).then_some(i))
+                            .collect();
+                        if !item_indices.is_empty() {
+                            let next = match s.hover_idx.and_then(|h| item_indices.iter().position(|&i| i == h)) {
+                                Some(pos) if vk == VK_DOWN => item_indices[(pos + 1) % item_indices.len()],
+                                Some(pos) => item_indices[(pos + item_indices.len() - 1) % item_indices.len()],
+                                None if vk == VK_DOWN => item_indices[0],
+                                None => *item_indices.last().unwrap(),
+                            };
+                            s.hover_idx = Some(next);
+                            st.redraw_active(255, 0);
+                        }
+                    } else if vk == VK_RETURN
+                        && let Some(idx) = s.hover_idx
+                        && let Some(ContextMenuRow::Item { action, .. }) = s.rows.get(idx).cloned()
+                    {
+                        let mut close_ops = st.close_flyout();
+                        close_ops.context_action = Some(action);
+                        st.shared.request_rects_refresh();
+                        return close_ops;
+                    }
                 }
                 DeferredWinOps::default()
             })
@@ -3364,6 +4239,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                         if s.cancel_middle_scroll() == StartAction::ReleaseRedraw {
                             changed = true;
                         }
+                    }
+                    ActiveFlyout::TrayOverflow(s) if s.drag_idx.is_some() => {
+                        s.drag_idx = None;
+                        s.drag_active = false;
+                        changed = true;
                     }
                     _ => {}
                 }
@@ -3767,6 +4647,36 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let msg_u32 = wparam.0 as u32;
     if msg_u32 == WM_LBUTTONUP {
         if SUPPRESS_NEXT_LBUTTONUP.swap(false, Ordering::AcqRel) {
+            TRAY_DRAG_ACTIVE.store(false, Ordering::Release);
+            return LRESULT(1);
+        }
+        if TRAY_DRAG_ACTIVE.swap(false, Ordering::AcqRel)
+            && let Some(shared) = SHARED.get()
+        {
+            let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let pt = ms.pt;
+            let sx = TRAY_DRAG_START_X.load(Ordering::Acquire);
+            let sy = TRAY_DRAG_START_Y.load(Ordering::Acquire);
+            if ((pt.x - sx).abs() > 10 || (pt.y - sy).abs() > 10)
+                && shared
+                    .hook_rects
+                    .try_read()
+                    .is_some_and(|snap| snap.chevron.contains(pt))
+            {
+                shared.tray_demote_x.store(sx, Ordering::Release);
+                shared.tray_demote_y.store(sy, Ordering::Release);
+                let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                if !hwnd.is_invalid() {
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_CMD_TRAY_DRAG_DEMOTE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    if msg_u32 == WM_RBUTTONUP {
+        if SUPPRESS_NEXT_RBUTTONUP.swap(false, Ordering::AcqRel) {
             return LRESULT(1);
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
@@ -3836,8 +4746,11 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
     // Wait-free seqlock snapshot for taskbar hit targets (0 locks, <50ns).
     // Check multi-window taskbar group click BEFORE dismissing preview so clicking the same group toggles cleanly.
+    let mut in_mirror = false;
     if let Some(snap) = shared.hook_rects.try_read() {
+        in_mirror = snap.mirror.contains(pt);
         let shift_held = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+        let paused = (shared.enabled_flags.load(Ordering::Acquire) & FLAG_PAUSED) != 0;
         let hit_kind = if msg_u32 == WM_LBUTTONDOWN && !shift_held {
             snap.hit_flyout(pt)
         } else {
@@ -3852,14 +4765,35 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
         // Verify Z-order surface only when a click lands in a taskbar rect so fullscreen
         // apps/videos and overlapping windows never get intercepted by a hidden taskbar.
-        if (hit_kind.is_some() || hit_multi_group || in_taskbar)
+        if !in_mirror
+            && (hit_kind.is_some() || hit_multi_group || in_taskbar)
             && previews::is_point_on_taskbar_surface(pt.x, pt.y)
         {
-            if let Some(kind) = hit_kind
-                && try_open_from_mirror(kind, pt.x, pt.y)
-            {
-                SUPPRESS_NEXT_LBUTTONUP.store(true, Ordering::Release);
-                return LRESULT(1);
+            if let Some(kind) = hit_kind {
+                if matches!(kind, FlyoutKind::Volume | FlyoutKind::Network)
+                    && is_kind_enabled(shared, kind)
+                {
+                    // Live-verify on UI thread (<0.2ms) so dynamic tray icons (e.g. Task Manager)
+                    // shifting into Volume/Network's old slot are never misrouted.
+                    shared.anchor_x.store(pt.x, Ordering::Release);
+                    shared.anchor_y.store(pt.y, Ordering::Release);
+                    let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                    if !hwnd.is_invalid() {
+                        SUPPRESS_NEXT_LBUTTONUP.store(true, Ordering::Release);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_CMD_LIVE_TRAY_CLICK,
+                                WPARAM(kind as usize),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                } else if try_open_from_mirror(kind, pt.x, pt.y) {
+                    SUPPRESS_NEXT_LBUTTONUP.store(true, Ordering::Release);
+                    return LRESULT(1);
+                }
             }
             if hit_multi_group {
                 let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
@@ -3874,6 +4808,55 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         );
                     }
                     return LRESULT(1);
+                }
+            }
+            // Arm visible-tray-icon drag onto `^` chevron (passes normal clicks through untouched).
+            if msg_u32 == WM_LBUTTONDOWN
+                && !shift_held
+                && !paused
+                && snap.notify.contains(pt)
+                && hit_kind.is_none()
+            {
+                TRAY_DRAG_START_X.store(pt.x, Ordering::Release);
+                TRAY_DRAG_START_Y.store(pt.y, Ordering::Release);
+                TRAY_DRAG_ACTIVE.store(true, Ordering::Release);
+            }
+            // Right-click on taskbar surface (without Shift) -> unified Liquid Glass context menu.
+            // Shift+Right-click always passes through to native Windows menus.
+            if msg_u32 == WM_RBUTTONDOWN && !shift_held && !paused {
+                let ctx_tag = if snap.clock.contains(pt) {
+                    Some(CTX_TAG_CLOCK)
+                } else if snap.network.contains(pt) {
+                    Some(CTX_TAG_NETWORK)
+                } else if snap.notify.contains(pt) {
+                    if snap.volume.contains(pt) || snap.chevron.contains(pt) || snap.language.contains(pt) {
+                        None
+                    } else {
+                        Some(CTX_TAG_TRAY_ICON)
+                    }
+                } else if snap.start.contains(pt) {
+                    None
+                } else if in_taskbar {
+                    Some(CTX_TAG_TASKBAR_AUTO)
+                } else {
+                    None
+                };
+                if let Some(tag) = ctx_tag {
+                    let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                    if !hwnd.is_invalid() {
+                        shared.ctx_x.store(pt.x, Ordering::Release);
+                        shared.ctx_y.store(pt.y, Ordering::Release);
+                        SUPPRESS_NEXT_RBUTTONUP.store(true, Ordering::Release);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_CMD_OPEN_CONTEXT_MENU,
+                                WPARAM(tag),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
                 }
             }
             // Any click on a single-window taskbar icon triggers a short preview cooldown and clears stuck native thumbnails.
@@ -3905,7 +4888,8 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     // Click landed anywhere outside our open flyout -> dismiss immediately!
-    if flyout_open {
+    // Skip pre-closing when clicking a secondary tray mirror so `tray_mirror.rs` can transfer in 1 click.
+    if flyout_open && !in_mirror {
         let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
         if !hwnd.is_invalid() {
             unsafe {
@@ -4268,12 +5252,7 @@ fn refresh_hit_rects(shared: &SharedFlyoutState) {
                 {
                     cached.language_rects.push(r);
                 }
-                if let Some(sys_pager) = win32_api::find_child_by_class(notify, "SysPager")
-                    && let Some(tb) = win32_api::find_child_by_class(sys_pager, "ToolbarWindow32")
-                {
-                    collect_tray_toolbar_targets(tb, &mut cached.volume_rects, &mut cached.network_rects);
-                }
-                if let Some(tb) = win32_api::find_child_by_class(notify, "ToolbarWindow32") {
+                for tb in tray_overflow::find_all_tray_toolbars(notify) {
                     collect_tray_toolbar_targets(tb, &mut cached.volume_rects, &mut cached.network_rects);
                 }
             }
@@ -4294,7 +5273,10 @@ fn refresh_hit_rects(shared: &SharedFlyoutState) {
         })
         .map(|b| b.rect)
         .collect();
-    shared.hook_rects.store(HookRectSnapshot::from_cached(&cached, &multi_rects));
+    let mirror_rects = crate::tray_mirror::current_mirror_rects();
+    shared
+        .hook_rects
+        .store(HookRectSnapshot::from_cached(&cached, &multi_rects, &mirror_rects));
     if let Ok(mut g) = shared.rects.write() {
         *g = cached;
     }
@@ -4455,7 +5437,7 @@ mod tests {
         let mut cached = CachedHitRects::default();
         cached.start_rects.push(RECT { left: 0, top: 1040, right: 48, bottom: 1080 });
         cached.taskbar_rects.push(RECT { left: 0, top: 1040, right: 1920, bottom: 1080 });
-        seq.store(HookRectSnapshot::from_cached(&cached, &[]));
+        seq.store(HookRectSnapshot::from_cached(&cached, &[], &[]));
         let snap = seq.try_read().expect("seqlock readable");
         assert!(snap.start.contains(POINT { x: 10, y: 1060 }));
         assert!(!snap.start.contains(POINT { x: 200, y: 1060 }));
@@ -4490,10 +5472,22 @@ mod tests {
         let mut cached = CachedHitRects::default();
         cached.volume_rects.push(RECT { left: 1780, top: 1040, right: 1810, bottom: 1080 });
         cached.clock_rects.push(RECT { left: 1840, top: 1040, right: 1910, bottom: 1080 });
-        let snap = HookRectSnapshot::from_cached(&cached, &[]);
+        let mirror = [RECT { left: 2800, top: 1040, right: 3100, bottom: 1080 }];
+        let snap = HookRectSnapshot::from_cached(&cached, &[], &mirror);
         assert_eq!(snap.hit_flyout(POINT { x: 1795, y: 1060 }), Some(FlyoutKind::Volume));
         assert_eq!(snap.hit_flyout(POINT { x: 1875, y: 1060 }), Some(FlyoutKind::Clock));
         assert_eq!(snap.hit_flyout(POINT { x: 960, y: 540 }), None);
+        assert!(snap.mirror.contains(POINT { x: 2900, y: 1060 }));
+        assert!(!snap.mirror.contains(POINT { x: 100, y: 1060 }));
+
+        assert_eq!(
+            format_date_tooltip_parts(2026, 12, 30, 3, true),
+            "30 декабря 2026 г.\nСреда"
+        );
+        assert_eq!(
+            format_date_tooltip_parts(2026, 12, 30, 3, false),
+            "December 30, 2026\nWednesday"
+        );
 
         assert!(previews::is_taskbar_root_class("Shell_TrayWnd"));
         assert!(previews::is_taskbar_root_class("Shell_SecondaryTrayWnd"));
@@ -4512,5 +5506,110 @@ mod tests {
         // User clicked another normal app or taskbar -> keep taskbar topmost (do not remark yet).
         assert!(!should_remark_fullscreen(fs, None, other));
         assert!(!should_remark_fullscreen(fs, Some(other), other));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_verify_v14_contracts() {
+        use std::collections::HashSet;
+        use std::process::Command;
+
+        // 1. Live tray toolbars & read_visible_tray_icon_at
+        let tray = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                windows::core::w!("Shell_TrayWnd"),
+                PCWSTR::null(),
+            )
+            .unwrap_or_default()
+        };
+        let notify = win32_api::find_child_by_class(tray, "TrayNotifyWnd").expect("TrayNotifyWnd");
+        let tbs = tray_overflow::find_all_tray_toolbars(notify);
+        eprintln!("[LIVE] tray toolbars found: {}", tbs.len());
+        assert!(!tbs.is_empty());
+        let nr = win32_api::get_window_rect(notify).expect("notify rect");
+        let mut live_icons = Vec::new();
+        let mut seen = HashSet::new();
+        let mut x = nr.left + 6;
+        let cy = (nr.top + nr.bottom) / 2;
+        while x < nr.right {
+            if let Some(info) = tray_overflow::read_visible_tray_icon_at(x, cy)
+                && seen.insert((info.owner_hwnd.0 as usize, info.uid, info.rect.left))
+            {
+                eprintln!(
+                    "[LIVE] tray icon rect=({},{},{},{}) uid={} tip={:?} exe={:?}",
+                    info.rect.left, info.rect.top, info.rect.right, info.rect.bottom,
+                    info.uid, info.tooltip, info.exe_path
+                );
+                live_icons.push(info);
+            }
+            x += 12;
+        }
+        assert!(!live_icons.is_empty(), "expected at least 1 live visible tray icon");
+
+        // 2. Live ITrayNotifyWin8 RegisterCallback + SetPreference safety check (never AVs; on Win10 22H2+
+        // Explorer restricts SetPreference to SystemSettings.exe, so returns false cleanly and falls back).
+        let ov = TrayOverflowState::refresh_new();
+        if let Some(icon) = ov
+            .icons
+            .iter()
+            .find(|i| !i.owner_hwnd.is_invalid() && i.exe_path.to_lowercase().contains("taskbarflow"))
+        {
+            let ok = tray_overflow::set_tray_icon_promoted_sync(
+                icon.owner_hwnd,
+                icon.uid,
+                &icon.exe_path,
+                false,
+            );
+            eprintln!("[LIVE] ITrayNotifyWin8::SetPreference on {:?} -> ok={ok} (no crash)", icon.tooltip);
+        }
+
+        // 3. Live launch_shell_target("notepad.exe") -> verify ParentProcessId == explorer.exe PID!
+        let explorer_pid = win32_api::find_explorer_pid().expect("explorer pid");
+        let before_pids: HashSet<u32> = list_notepad_pids().into_iter().map(|(p, _)| p).collect();
+        search_index::launch_shell_target("notepad.exe", false);
+        let mut spawned: Option<(u32, u32)> = None;
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(100));
+            for (pid, ppid) in list_notepad_pids() {
+                if !before_pids.contains(&pid) {
+                    spawned = Some((pid, ppid));
+                    break;
+                }
+            }
+            if spawned.is_some() {
+                break;
+            }
+        }
+        let (np_pid, np_ppid) = spawned.expect("notepad.exe did not launch within 4s");
+        eprintln!(
+            "[LIVE] notepad.exe PID={np_pid} ParentPID={np_ppid} (explorer={explorer_pid}, self={})",
+            std::process::id()
+        );
+        let _ = Command::new("taskkill").args(["/PID", &np_pid.to_string(), "/F"]).output();
+        assert_eq!(
+            np_ppid, explorer_pid,
+            "notepad.exe ParentProcessId ({np_ppid}) must equal explorer.exe ({explorer_pid})"
+        );
+    }
+
+    fn list_notepad_pids() -> Vec<(u32, u32)> {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name='notepad.exe'\" | ForEach-Object { \"$($_.ProcessId),$($_.ParentProcessId)\" }",
+            ])
+            .output()
+            .ok();
+        let Some(out) = out else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let (a, b) = l.trim().split_once(',')?;
+                Some((a.parse().ok()?, b.parse().ok()?))
+            })
+            .collect()
     }
 }

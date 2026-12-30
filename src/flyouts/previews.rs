@@ -194,30 +194,93 @@ impl PreviewState {
 
     pub fn unregister_all(&mut self) {
         self.clear_peek();
-        for item in &mut self.items {
-            if item.thumb_handle != 0 {
+        let handles: Vec<isize> = self
+            .items
+            .iter_mut()
+            .filter_map(|it| {
+                let h = std::mem::replace(&mut it.thumb_handle, 0);
+                (h != 0).then_some(h)
+            })
+            .collect();
+        Self::unregister_handles(handles);
+    }
+
+    pub fn unregister_handles(handles: Vec<isize>) {
+        for h in handles {
+            if h != 0 {
                 // SAFETY: Releases DWM thumbnail handle previously created by DwmRegisterThumbnail.
                 unsafe {
-                    let _ = DwmUnregisterThumbnail(item.thumb_handle);
+                    let _ = DwmUnregisterThumbnail(h);
                 }
-                item.thumb_handle = 0;
             }
         }
     }
 
-    pub fn load_tooltip(
+    fn take_existing_handles(&mut self) -> Vec<isize> {
+        self.clear_peek();
+        self.items
+            .iter_mut()
+            .filter_map(|it| {
+                let h = std::mem::replace(&mut it.thumb_handle, 0);
+                (h != 0).then_some(h)
+            })
+            .collect()
+    }
+
+    /// Commits newly registered DWM thumbnails after the layered host window has been resized and presented,
+    /// eliminating the 1-frame black/misaligned flash on open and switch.
+    pub fn commit_thumbnails(&self, opacity: u8) {
+        for item in &self.items {
+            if item.thumb_handle == 0 {
+                continue;
+            }
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION
+                    | DWM_TNP_VISIBLE
+                    | DWM_TNP_OPACITY
+                    | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: item.fit_rect,
+                opacity,
+                fVisible: BOOL(1),
+                fSourceClientAreaOnly: BOOL(1),
+                ..Default::default()
+            };
+            unsafe {
+                let _ = DwmUpdateThumbnailProperties(item.thumb_handle, &props);
+            }
+        }
+    }
+
+    /// Syncs DWM thumbnail opacity with layered window fade-in animation so thumbnails never pop in ahead of glass.
+    pub fn set_thumbnails_opacity(&self, opacity: u8) {
+        for item in &self.items {
+            if item.thumb_handle == 0 {
+                continue;
+            }
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_OPACITY,
+                opacity,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = DwmUpdateThumbnailProperties(item.thumb_handle, &props);
+            }
+        }
+    }
+
+    pub fn load_tooltip_staged(
         &mut self,
         raw_label: String,
         anchor_rect: RECT,
         work_area: RECT,
         renderer: &FlyoutRenderer,
-    ) -> Option<RECT> {
-        self.unregister_all();
+    ) -> (Option<RECT>, Vec<isize>) {
+        let old_handles = self.take_existing_handles();
         self.items.clear();
         let clean = normalize_taskbar_button_label(&raw_label);
         if clean.is_empty() {
             self.tooltip_label = None;
-            return None;
+            return (None, old_handles);
         }
         let text_w = renderer.measure_text_x(&clean, clean.chars().count(), FontKind::Sm);
         let total_w = (text_w.ceil() as i32 + 28).clamp(64, 280);
@@ -239,22 +302,68 @@ impl PreviewState {
             right: x + total_w,
             bottom: y + total_h,
         };
-        Some(self.window_rect)
+        (Some(self.window_rect), old_handles)
     }
 
-    pub fn load_for_group(
+    /// Loads a multi-line tray/system Liquid Glass tooltip (e.g. Network adapters, Clock full date, Volume, Chevron).
+    pub fn load_rich_tooltip_staged(
+        &mut self,
+        key: String,
+        text: String,
+        anchor_rect: RECT,
+        work_area: RECT,
+        renderer: &FlyoutRenderer,
+    ) -> (Option<RECT>, Vec<isize>) {
+        let old_handles = self.take_existing_handles();
+        self.items.clear();
+        let clean = text.trim().to_string();
+        if clean.is_empty() {
+            self.tooltip_label = None;
+            return (None, old_handles);
+        }
+        let lines: Vec<&str> = clean.lines().take(4).collect();
+        let mut max_w = 0.0f32;
+        for line in &lines {
+            let w = renderer.measure_text_x(line, line.chars().count(), FontKind::Sm);
+            if w > max_w {
+                max_w = w;
+            }
+        }
+        let total_w = (max_w.ceil() as i32 + 28).clamp(80, 340);
+        let total_h = (lines.len() as i32 * 20 + 14).clamp(TOOLTIP_H, 108);
+        let cx = (anchor_rect.left + anchor_rect.right) / 2;
+        let x = (cx - total_w / 2).clamp(
+            work_area.left + 8,
+            (work_area.right - total_w - 8).max(work_area.left + 8),
+        );
+        let y = (anchor_rect.top - total_h - 8).max(work_area.top + 8);
+        self.group_label = key;
+        self.tooltip_label = Some(clean);
+        self.anchor_rect = anchor_rect;
+        self.hover_idx = None;
+        self.hover_close = None;
+        self.window_rect = RECT {
+            left: x,
+            top: y,
+            right: x + total_w,
+            bottom: y + total_h,
+        };
+        (Some(self.window_rect), old_handles)
+    }
+
+    pub fn load_for_group_staged(
         &mut self,
         host_hwnd: HWND,
         label: String,
         anchor_rect: RECT,
         work_area: RECT,
-    ) -> Option<RECT> {
-        self.unregister_all();
+    ) -> (Option<RECT>, Vec<isize>) {
+        let old_handles = self.take_existing_handles();
         self.tooltip_label = None;
         let windows = find_windows_for_taskbar_button(&label);
         if windows.is_empty() {
             self.items.clear();
-            return None;
+            return (None, old_handles);
         }
         let max_cards = (((work_area.right - work_area.left) - 24) / (CARD_W + CARD_GAP)).clamp(1, 6) as usize;
         self.items = windows.into_iter().take(max_cards).collect();
@@ -265,7 +374,8 @@ impl PreviewState {
 
         self.compute_window_rect(work_area);
 
-        // Register zero-CPU live DWM thumbnails for every matched window.
+        // Register zero-CPU live DWM thumbnails HIDDEN first so `DwmQueryThumbnailSourceSize` works
+        // for exact aspect fitting while preventing any 1-frame flash before UpdateLayeredWindow resizes host_hwnd.
         for (i, item) in self.items.iter_mut().enumerate() {
             let dst = card_thumb_rect(i);
             unsafe {
@@ -279,8 +389,8 @@ impl PreviewState {
                             | DWM_TNP_OPACITY
                             | DWM_TNP_SOURCECLIENTAREAONLY,
                         rcDestination: fit_dst,
-                        opacity: 255,
-                        fVisible: BOOL(1),
+                        opacity: 0,
+                        fVisible: BOOL(0),
                         fSourceClientAreaOnly: BOOL(1),
                         ..Default::default()
                     };
@@ -288,7 +398,7 @@ impl PreviewState {
                 }
             }
         }
-        Some(self.window_rect)
+        (Some(self.window_rect), old_handles)
     }
 
     fn compute_window_rect(&mut self, work_area: RECT) {
@@ -373,7 +483,26 @@ impl PreviewState {
             let w = (self.window_rect.right - self.window_rect.left) as f32;
             let h = (self.window_rect.bottom - self.window_rect.top) as f32;
             r.stroke_rounded_rect(0.5, 0.5, w - 1.0, h - 1.0, 11.0, 1.0, pal.border);
-            r.draw_text(tip, 12.0, 0.0, w - 24.0, h, FontKind::Sm, TextAlign::Center, pal.text);
+            let lines: Vec<&str> = tip.lines().take(4).collect();
+            if lines.len() <= 1 {
+                r.draw_text(tip, 12.0, 0.0, w - 24.0, h, FontKind::Sm, TextAlign::Center, pal.text);
+            } else {
+                let start_y = 7.0;
+                for (i, line) in lines.iter().enumerate() {
+                    let fk = if i == 0 { FontKind::Sm } else { FontKind::Xs };
+                    let col = if i == 0 { pal.text } else { pal.muted };
+                    r.draw_text(
+                        line,
+                        12.0,
+                        start_y + (i as f32) * 20.0,
+                        w - 24.0,
+                        20.0,
+                        fk,
+                        TextAlign::Left,
+                        col,
+                    );
+                }
+            }
             return;
         }
         for (i, item) in self.items.iter().enumerate() {

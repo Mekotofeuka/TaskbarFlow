@@ -1,5 +1,4 @@
 pub mod clock;
-pub mod everything_ipc;
 pub mod language;
 pub mod network;
 pub mod previews;
@@ -14,12 +13,12 @@ use crate::engine::EngineCommand;
 use crate::flyout_canvas::{FlyoutRenderer, WM_CMD_ICONS_READY};
 use crate::liquid_glass::{self, FlyoutBackdropCache};
 use crate::win32_api;
-use clock::ClockState;
+use clock::{ClockAction, ClockState};
 use language::LanguageState;
-use network::NetworkState;
+use network::{NetworkAction, NetworkState};
 use previews::{PreviewClickResult, PreviewMenuAction, PreviewState};
-use search_index::SearchIndex;
-use start_menu::{StartAction, StartMenuState};
+use search_index::{SearchEntry, SearchFilter, SearchIndex, SearchSort};
+use start_menu::{SEARCH_RESULTS_LIMIT, StartAction, StartMenuState};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::io::Write;
@@ -42,16 +41,19 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::{
     AttachThreadInput, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
-    GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-    SetWaitableTimer,
+    GetCurrentProcess, GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, SetWaitableTimer,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, ReleaseCapture,
-    SendInput, SetActiveWindow, SetCapture, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN,
-    VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_UP,
+    SendInput, SetActiveWindow, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
+    VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, CS_DBLCLKS, CallNextHookEx,
@@ -86,6 +88,7 @@ const WM_CMD_OPEN_START_AT_CURSOR: u32 = WM_APP + 58;
 const WM_CMD_BACKDROP_READY: u32 = WM_APP + 59;
 const WM_CMD_REINSTALL_HOOKS: u32 = WM_APP + 60;
 const WM_CMD_TOGGLE_GROUP_PREVIEW: u32 = WM_APP + 61;
+const WM_CMD_SEARCH_READY: u32 = WM_APP + 62;
 
 const TB_BUTTONCOUNT: u32 = 0x0418;
 const TB_GETBUTTON: u32 = 0x0417;
@@ -106,6 +109,8 @@ const PREVIEW_LEAVE_DEBOUNCE: Duration = Duration::from_millis(160);
 const PREVIEW_SWITCH_DEBOUNCE: Duration = Duration::from_millis(180);
 const PREVIEW_CLOSE_COOLDOWN: Duration = Duration::from_millis(240);
 const TASKBAR_CLICK_PREVIEW_COOLDOWN_MS: u64 = 350;
+const IDLE_TRIM_DELAY: Duration = Duration::from_secs(8);
+const REMINDER_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const LLKHF_INJECTED_MASK: u32 = 0x10;
 
 // Lock-free bitmask for SharedFlyoutState::enabled_flags (read by WH_MOUSE_LL / WH_KEYBOARD_LL with 0 locks).
@@ -379,6 +384,7 @@ struct BackdropWorker {
     pending: Mutex<[Option<BackdropRequest>; 2]>,
     ready: Mutex<[Option<BackdropResult>; 2]>,
     recycle: Mutex<[Vec<u8>; 2]>,
+    trim_requested: AtomicBool,
     cv: Condvar,
 }
 
@@ -400,6 +406,56 @@ impl BackdropWorker {
         {
             g[slot] = buf;
         }
+    }
+
+    fn request_trim(&self) {
+        if let Ok(mut g) = self.recycle.lock() {
+            g[0] = Vec::new();
+            g[1] = Vec::new();
+        }
+        if let Ok(mut g) = self.ready.lock() {
+            g[0] = None;
+            g[1] = None;
+        }
+        self.trim_requested.store(true, Ordering::Release);
+        if let Ok(_g) = self.pending.lock() {
+            self.cv.notify_one();
+        }
+    }
+}
+
+struct SearchRequest {
+    generation: u64,
+    query: String,
+    filter: SearchFilter,
+    sort: SearchSort,
+    drive_filter: Option<char>,
+    limit: usize,
+}
+
+struct SearchResultPayload {
+    generation: u64,
+    results: Vec<SearchEntry>,
+    indexed_count: usize,
+}
+
+#[derive(Default)]
+struct SearchWorker {
+    pending: Mutex<Option<SearchRequest>>,
+    ready: Mutex<Option<SearchResultPayload>>,
+    cv: Condvar,
+}
+
+impl SearchWorker {
+    fn submit(&self, req: SearchRequest) {
+        if let Ok(mut g) = self.pending.lock() {
+            *g = Some(req);
+            self.cv.notify_one();
+        }
+    }
+
+    fn take_ready(&self) -> Option<SearchResultPayload> {
+        self.ready.lock().ok().and_then(|mut g| g.take())
     }
 }
 
@@ -503,6 +559,7 @@ fn emergency_recovery_now(shared: &SharedFlyoutState, reason: &str) {
     shared.preview_visible.store(false, Ordering::Release);
     shared.flyout_captured.store(false, Ordering::Release);
     emergency_unhook_all();
+    previews::deactivate_live_preview();
     previews::set_native_thumbnail_cloaked(false);
     win32_api::emergency_restore_taskbars();
     let fhwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
@@ -838,6 +895,7 @@ fn run_backdrop_worker(shared: Arc<SharedFlyoutState>) {
             };
             while pending[SLOT_FLYOUT].is_none()
                 && pending[SLOT_PREVIEW].is_none()
+                && !shared.backdrop.trim_requested.load(Ordering::Acquire)
                 && !shared.shutdown_requested.load(Ordering::Acquire)
             {
                 let Ok(g) = shared.backdrop.cv.wait(pending) else {
@@ -852,6 +910,13 @@ fn run_backdrop_worker(shared: Arc<SharedFlyoutState>) {
                 next = Some((SLOT_FLYOUT, req));
             } else if let Some(req) = pending[SLOT_PREVIEW].take() {
                 next = Some((SLOT_PREVIEW, req));
+            }
+        }
+        if shared.backdrop.trim_requested.swap(false, Ordering::AcqRel) {
+            caches[0].release_buffers();
+            caches[1].release_buffers();
+            if next.is_none() {
+                continue;
             }
         }
         let Some((slot, req)) = next else {
@@ -907,6 +972,74 @@ fn run_backdrop_worker(shared: Arc<SharedFlyoutState>) {
         } else {
             shared.backdrop.return_buffer(slot, buf);
         }
+    }
+}
+
+/// Dedicated async search worker for Start Menu so typing never stalls the UI thread.
+fn run_search_worker(
+    shared: Arc<SharedFlyoutState>,
+    index: SearchIndex,
+    worker: Arc<SearchWorker>,
+) {
+    loop {
+        let req = {
+            let Ok(mut pending) = worker.pending.lock() else {
+                break;
+            };
+            while pending.is_none() && !shared.shutdown_requested.load(Ordering::Acquire) {
+                let Ok(g) = worker.cv.wait(pending) else {
+                    return;
+                };
+                pending = g;
+            }
+            if shared.shutdown_requested.load(Ordering::Acquire) {
+                break;
+            }
+            pending.take()
+        };
+        let Some(req) = req else {
+            continue;
+        };
+        let results = index.query_filtered_on_drive(
+            &req.query,
+            req.filter,
+            req.sort,
+            req.drive_filter,
+            req.limit,
+        );
+        let indexed_count = index.indexed_file_count();
+        if let Ok(mut ready) = worker.ready.lock() {
+            *ready = Some(SearchResultPayload {
+                generation: req.generation,
+                results,
+                indexed_count,
+            });
+        }
+        let notify = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+        if !notify.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(notify), WM_CMD_SEARCH_READY, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+fn track_mouse_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    unsafe {
+        let _ = TrackMouseEvent(&mut tme);
+    }
+}
+
+fn trim_process_working_set() {
+    // SAFETY: Standard Win32 hint asking OS memory manager to trim cold pages to standby.
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
     }
 }
 
@@ -979,6 +1112,7 @@ fn run_watchdog_thread(shared: Arc<SharedFlyoutState>) {
 // Flyout UI Thread (owns Direct2D renderer, layered windows, and state)
 // ============================================================================
 
+#[allow(clippy::large_enum_variant)]
 enum ActiveFlyout {
     None,
     Volume(VolumeState),
@@ -1007,6 +1141,7 @@ struct UiThreadState {
     shared: Arc<SharedFlyoutState>,
     renderer: FlyoutRenderer,
     search_index: SearchIndex,
+    search_worker: Arc<SearchWorker>,
     flyout_hwnd: HWND,
     preview_hwnd: HWND,
     active: ActiveFlyout,
@@ -1046,6 +1181,11 @@ struct UiThreadState {
     focus_retry_pending: bool,
     caret_timer_active: bool,
     start_icons_prewarmed: bool,
+    flyout_tracking_mouse: bool,
+    preview_tracking_mouse: bool,
+    idle_since: Option<Instant>,
+    idle_trimmed: bool,
+    last_reminder_check: Instant,
 }
 
 fn should_remark_fullscreen(fs_hwnd: HWND, restore_fg: Option<HWND>, current_fg: HWND) -> bool {
@@ -1234,6 +1374,13 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         return;
     };
     let search_index = SearchIndex::spawn_background();
+    let search_worker = Arc::new(SearchWorker::default());
+    {
+        let sw_shared = Arc::clone(&shared);
+        let sw_index = search_index.clone();
+        let sw_worker = Arc::clone(&search_worker);
+        thread::spawn(move || run_search_worker(sw_shared, sw_index, sw_worker));
+    }
 
     register_flyout_classes();
     let owner_hwnd = create_hidden_owner_window();
@@ -1258,6 +1405,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         shared: Arc::clone(&shared),
         renderer,
         search_index,
+        search_worker: Arc::clone(&search_worker),
         flyout_hwnd,
         preview_hwnd,
         active: ActiveFlyout::None,
@@ -1297,6 +1445,11 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         focus_retry_pending: false,
         caret_timer_active: false,
         start_icons_prewarmed: false,
+        flyout_tracking_mouse: false,
+        preview_tracking_mouse: false,
+        idle_since: Some(Instant::now()),
+        idle_trimmed: false,
+        last_reminder_check: past,
     });
 
     UI_STATE.with(|cell| {
@@ -1406,6 +1559,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
     }
 
     shared.watchdog_armed.store(false, Ordering::Release);
+    search_worker.cv.notify_all();
     // Drop UI_STATE BEFORE DestroyWindow so synchronous WM_DESTROY/WM_NCDESTROY never contends with RefCell.
     UI_STATE.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
@@ -1593,6 +1747,9 @@ impl UiThreadState {
         self.anim_start = Some(Instant::now());
         self.last_open_tick = Instant::now();
         self.last_live_bg = Instant::now();
+        self.idle_since = None;
+        self.idle_trimmed = false;
+        self.flyout_tracking_mouse = false;
         self.shared.flyout_visible.store(true, Ordering::Release);
         self.shared.flyout_captured.store(false, Ordering::Release);
 
@@ -1721,6 +1878,8 @@ impl UiThreadState {
             if t >= 1.0 {
                 self.anim_start = None;
                 self.last_live_bg = Instant::now();
+                // Final crisp redraw clears any stale hover that moved during the 170ms open slide.
+                self.redraw_active(255, 0);
                 if self.focus_retry_pending {
                     self.focus_retry_pending = false;
                     if unsafe { GetForegroundWindow() } != self.flyout_hwnd {
@@ -1741,6 +1900,7 @@ impl UiThreadState {
             if t >= 1.0 {
                 self.preview_anim_start = None;
                 self.last_live_bg = Instant::now();
+                self.redraw_preview(255, 0);
             }
             return ops;
         }
@@ -1762,7 +1922,7 @@ impl UiThreadState {
 
         if !matches!(self.active, ActiveFlyout::None) {
             self.request_backdrop(SLOT_FLYOUT, false);
-        } else if self.shared.preview_visible.load(Ordering::Acquire) && !self.preview.items.is_empty() {
+        } else if self.shared.preview_visible.load(Ordering::Acquire) && self.preview.has_content() {
             self.request_backdrop(SLOT_PREVIEW, false);
         }
         ops
@@ -1892,7 +2052,7 @@ impl UiThreadState {
             if res.generation != self.preview_bg_gen
                 || res.rect != self.preview.window_rect
                 || !self.shared.preview_visible.load(Ordering::Acquire)
-                || self.preview.items.is_empty()
+                || !self.preview.has_content()
             {
                 self.shared.backdrop.return_buffer(SLOT_PREVIEW, res.bg_buf);
                 return;
@@ -1966,6 +2126,11 @@ impl UiThreadState {
         self.caret_timer_active = false;
         self.promoted_taskbar = None;
         self.promoted_tray_was_topmost = false;
+        self.flyout_tracking_mouse = false;
+        if !self.shared.preview_visible.load(Ordering::Acquire) {
+            self.idle_since = Some(Instant::now());
+            self.idle_trimmed = false;
+        }
         ops.remark_fullscreen = std::mem::take(&mut self.unmarked_fullscreen);
         self.shared.flyout_visible.store(false, Ordering::Release);
         self.shared.flyout_captured.store(false, Ordering::Release);
@@ -1980,9 +2145,16 @@ impl UiThreadState {
     fn show_preview(&mut self, label: String, anchor_rect: RECT) -> DeferredWinOps {
         let mut ops = DeferredWinOps::default();
         let work = monitor_work_area(anchor_rect.left, anchor_rect.top);
-        let Some(rect) = self.preview.load_for_group(self.preview_hwnd, label, anchor_rect, work) else {
+        let rect_opt = self
+            .preview
+            .load_for_group(self.preview_hwnd, label.clone(), anchor_rect, work)
+            .or_else(|| self.preview.load_tooltip(label, anchor_rect, work, &self.renderer));
+        let Some(rect) = rect_opt else {
             return self.close_preview();
         };
+        self.idle_since = None;
+        self.idle_trimmed = false;
+        self.preview_tracking_mouse = false;
         let cfg = self.cfg();
         let sig = liquid_glass::flyout_cfg_sig(&cfg, cfg.flyout_rounding);
         let expected_len = ((rect.right - rect.left).max(1) as usize)
@@ -2030,7 +2202,7 @@ impl UiThreadState {
         let rect = self.preview.window_rect;
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
-        if w <= 0 || h <= 0 || self.preview.items.is_empty() {
+        if w <= 0 || h <= 0 || !self.preview.has_content() {
             return;
         }
         let cfg = self.cfg();
@@ -2053,8 +2225,14 @@ impl UiThreadState {
             return ops;
         }
         self.last_preview_closed = Instant::now();
+        self.preview_tracking_mouse = false;
         self.preview.unregister_all();
         self.preview.items.clear();
+        self.preview.tooltip_label = None;
+        if matches!(self.active, ActiveFlyout::None) {
+            self.idle_since = Some(Instant::now());
+            self.idle_trimmed = false;
+        }
         ops.hide_preview = Some(self.preview_hwnd);
         ops
     }
@@ -2130,8 +2308,94 @@ impl UiThreadState {
             return None;
         }
         let guard = self.shared.rects.try_read().ok()?;
-        let btn = previews::find_taskbar_button_at(&guard.taskbar_buttons, pt.x, pt.y)?;
+        let btn = previews::find_taskbar_button_at(&guard.taskbar_buttons, pt.x, pt.y)
+            .or_else(|| previews::find_any_taskbar_button_at(&guard.taskbar_buttons, pt.x, pt.y))?;
         Some((btn.label.clone(), btn.rect))
+    }
+
+    fn schedule_start_search(&mut self) {
+        if let ActiveFlyout::StartMenu(s) = &mut self.active {
+            let search_gen = s.begin_async_query(&self.search_index);
+            if s.search_pending {
+                self.search_worker.submit(SearchRequest {
+                    generation: search_gen,
+                    query: s.input.text.clone(),
+                    filter: s.search_filter,
+                    sort: s.search_sort,
+                    drive_filter: s.drive_filter,
+                    limit: SEARCH_RESULTS_LIMIT,
+                });
+            }
+        }
+    }
+
+    fn apply_ready_search(&mut self) {
+        let Some(payload) = self.search_worker.take_ready() else {
+            return;
+        };
+        if let ActiveFlyout::StartMenu(s) = &mut self.active
+            && s.apply_async_results(payload.generation, payload.results, payload.indexed_count)
+        {
+            let batch: Vec<(String, u32)> = s
+                .results
+                .iter()
+                .take(12)
+                .filter(|e| !e.path.is_empty())
+                .map(|e| (e.path.clone(), 24))
+                .collect();
+            if !batch.is_empty() {
+                self.renderer.prewarm_icons(batch);
+            }
+            if self.anim_start.is_none() {
+                self.redraw_active(255, 0);
+            }
+        }
+    }
+
+    fn relayout_and_redraw_active(&mut self) {
+        let ax = self.shared.anchor_x.load(Ordering::Acquire);
+        let ay = self.shared.anchor_y.load(Ordering::Acquire);
+        self.layout_active(ax, ay);
+        self.prepare_instant_active_bg(matches!(self.active, ActiveFlyout::StartMenu(_)));
+        self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
+        self.request_backdrop(SLOT_FLYOUT, true);
+        self.redraw_active(255, 0);
+    }
+
+    fn maybe_trim_idle_memory(&mut self) {
+        if self.idle_trimmed
+            || !matches!(self.active, ActiveFlyout::None)
+            || self.shared.preview_visible.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(since) = self.idle_since else {
+            return;
+        };
+        if since.elapsed() < IDLE_TRIM_DELAY {
+            return;
+        }
+        self.idle_trimmed = true;
+        self.active_bg = Vec::new();
+        self.active_bg_rect = RECT::default();
+        self.cached_start_bg = None;
+        self.preview_bg = Vec::new();
+        self.preview_bg_rect = RECT::default();
+        self.shared.backdrop.request_trim();
+        self.renderer.release_idle_surface();
+        self.search_index.release_idle_memory();
+        trim_process_working_set();
+    }
+
+    fn maybe_check_due_reminders(&mut self) {
+        if self.last_reminder_check.elapsed() < REMINDER_CHECK_INTERVAL {
+            return;
+        }
+        self.last_reminder_check = Instant::now();
+        let ru = self.cfg().ui_lang == "ru";
+        for (title, body) in clock::check_due_reminders(ru) {
+            crate::ipc_tray::show_tray_notification(&title, &body);
+        }
     }
 
     fn poll_hover_preview(&mut self) -> DeferredWinOps {
@@ -2182,6 +2446,9 @@ impl UiThreadState {
 
         // Keep preview open while cursor is inside preview card, its anchor button, or the vertical bridge between them.
         if self.shared.preview_visible.load(Ordering::Acquire) {
+            if !self.preview.is_tooltip_only() {
+                self.preview.sync_live_peek(self.preview_hwnd);
+            }
             // Direct seamless switch when sliding cursor onto a sibling taskbar icon (zero close/reopen flicker).
             if moved
                 && self.last_preview_switch.elapsed() >= PREVIEW_SWITCH_DEBOUNCE
@@ -2361,6 +2628,10 @@ unsafe extern "system" fn flyout_wnd_proc(
             let _ = with_ui(|st| st.apply_ready_backdrop(wparam.0));
             LRESULT(0)
         }
+        WM_CMD_SEARCH_READY => {
+            let _ = with_ui(|st| st.apply_ready_search());
+            LRESULT(0)
+        }
         WM_CMD_ICONS_READY => {
             let _ = with_ui(|st| {
                 if st.renderer.drain_ready_icons() {
@@ -2499,6 +2770,7 @@ unsafe extern "system" fn flyout_wnd_proc(
             } else {
                 let needs_focus = with_ui(|st| {
                     matches!(st.active, ActiveFlyout::StartMenu(_) | ActiveFlyout::Language(_))
+                        || matches!(&st.active, ActiveFlyout::Clock(c) if c.is_editing_reminder())
                 })
                 .unwrap_or(false);
                 if needs_focus {
@@ -2516,7 +2788,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                     shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
                 }
                 previews::pulse_thumbnail_heartbeat();
-                let _ = with_ui(|st| st.maybe_prewarm_start_icons());
+                let _ = with_ui(|st| {
+                    st.maybe_prewarm_start_icons();
+                    st.maybe_check_due_reminders();
+                    st.maybe_trim_idle_memory();
+                });
                 return LRESULT(0);
             }
             let ops = with_ui(|st| match id {
@@ -2578,15 +2854,68 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_MOUSEMOVE => {
             let (x, y) = unpack_xy(lparam);
             let _ = with_ui(|st| {
+                if !st.flyout_tracking_mouse {
+                    st.flyout_tracking_mouse = true;
+                    track_mouse_leave(hwnd);
+                }
                 let w = st.active_rect.right - st.active_rect.left;
+                let h = st.active_rect.bottom - st.active_rect.top;
+                let ru = st.cfg().ui_lang == "ru";
+                let mut resized = false;
                 let changed = match &mut st.active {
                     ActiveFlyout::Volume(s) => s.on_mouse_move(x, y, w),
-                    ActiveFlyout::Clock(s) => { s.on_mouse_move(x, y); true }
+                    ActiveFlyout::Clock(s) => {
+                        let c = s.on_mouse_move(x, y, w, ru);
+                        if s.desired_size().1 != h {
+                            resized = true;
+                        }
+                        c
+                    }
                     ActiveFlyout::Network(s) => { s.on_mouse_move(x, y); true }
                     ActiveFlyout::TrayOverflow(s) => s.on_mouse_move(x, y),
                     ActiveFlyout::StartMenu(s) => s.on_mouse_move(x, y, w, Some(&st.renderer)),
                     ActiveFlyout::Language(s) => { s.on_mouse_move(x, y); true }
                     ActiveFlyout::None => false,
+                };
+                if resized {
+                    st.relayout_and_redraw_active();
+                } else if changed && st.anim_start.is_none() {
+                    st.redraw_active(255, 0);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let _ = with_ui(|st| {
+                st.flyout_tracking_mouse = false;
+                let changed = match &mut st.active {
+                    ActiveFlyout::StartMenu(s) => s.clear_hover(),
+                    ActiveFlyout::Volume(s) if s.drag_target.is_none() => {
+                        let had = s.hover_x != -1 || s.hover_y != -1;
+                        s.hover_x = -1;
+                        s.hover_y = -1;
+                        had
+                    }
+                    ActiveFlyout::Clock(s) => {
+                        let had = s.hover_x != -1 || s.hover_y != -1;
+                        s.hover_x = -1;
+                        s.hover_y = -1;
+                        had
+                    }
+                    ActiveFlyout::Network(s) => {
+                        let had = s.hover_x != -1 || s.hover_y != -1;
+                        s.hover_x = -1;
+                        s.hover_y = -1;
+                        had
+                    }
+                    ActiveFlyout::Language(s) => {
+                        let had = s.hover_x != -1 || s.hover_y != -1;
+                        s.hover_x = -1;
+                        s.hover_y = -1;
+                        had
+                    }
+                    ActiveFlyout::TrayOverflow(s) => s.on_mouse_move(-1, -1),
+                    _ => false,
                 };
                 if changed && st.anim_start.is_none() {
                     st.redraw_active(255, 0);
@@ -2608,6 +2937,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let h = st.active_rect.bottom - st.active_rect.top;
                 let sx = st.active_rect.left + x;
                 let sy = st.active_rect.top + y;
+                let ru = st.cfg().ui_lang == "ru";
                 match &mut st.active {
                     ActiveFlyout::Volume(s) if !right => match s.on_mouse_down(x, y, w, h) {
                         VolumeAction::Redraw => {
@@ -2629,16 +2959,31 @@ unsafe extern "system" fn flyout_wnd_proc(
                         VolumeAction::Close => return st.close_flyout(),
                         VolumeAction::None => {}
                     },
-                    ActiveFlyout::Clock(s) if !right => {
-                        if s.on_mouse_down(x, y, w) {
-                            st.redraw_active(255, 0);
+                    ActiveFlyout::Clock(s) => {
+                        match s.on_mouse_down(x, y, w, right, dbl, ru) {
+                            ClockAction::Redraw => st.redraw_active(255, 0),
+                            ClockAction::ResizeRedraw => st.relayout_and_redraw_active(),
+                            ClockAction::FocusResizeRedraw => {
+                                ops.focus_hwnd = Some(hwnd);
+                                st.relayout_and_redraw_active();
+                            }
+                            ClockAction::CaptureRedraw => {
+                                st.shared.flyout_captured.store(true, Ordering::Release);
+                                ops.set_capture = Some(hwnd);
+                                if s.desired_size().1 != h {
+                                    st.relayout_and_redraw_active();
+                                } else {
+                                    st.redraw_active(255, 0);
+                                }
+                            }
+                            ClockAction::None => {}
                         }
                     }
-                    ActiveFlyout::Network(s) if !right => {
-                        if s.on_mouse_down(x, y, w, h) {
-                            return st.close_flyout();
-                        }
-                    }
+                    ActiveFlyout::Network(s) => match s.on_mouse_down(x, y, w, h, right) {
+                        NetworkAction::Redraw => st.redraw_active(255, 0),
+                        NetworkAction::Close => return st.close_flyout(),
+                        NetworkAction::None => {}
+                    },
                     ActiveFlyout::TrayOverflow(s) => {
                         if s.on_click(x, y, sx, sy, right, dbl) && !right {
                             return st.close_flyout();
@@ -2651,12 +2996,18 @@ unsafe extern "system" fn flyout_wnd_proc(
                         }
                         match act {
                             StartAction::ClearSearch => s.clear_query(&st.search_index),
-                            StartAction::Requery => s.update_query(&st.search_index),
+                            StartAction::Requery => {
+                                st.schedule_start_search();
+                            }
                             StartAction::SaveStartPrefs => {
                                 let v = s.apps_view.as_str();
                                 let so = s.apps_sort.as_str();
                                 persist_start_prefs(&st.shared, v, so);
                                 s.refresh_apps(&st.search_index);
+                            }
+                            StartAction::TileOp | StartAction::ReleaseTileOp => {
+                                s.apply_pending_tile_op(&st.search_index);
+                                s.prewarm_icons(&mut st.renderer);
                             }
                             _ => {}
                         }
@@ -2665,13 +3016,14 @@ unsafe extern "system" fn flyout_wnd_proc(
                             StartAction::Redraw
                             | StartAction::ClearSearch
                             | StartAction::Requery
-                            | StartAction::SaveStartPrefs => st.redraw_active(255, 0),
+                            | StartAction::SaveStartPrefs
+                            | StartAction::TileOp => st.redraw_active(255, 0),
                             StartAction::CaptureRedraw => {
                                 st.shared.flyout_captured.store(true, Ordering::Release);
                                 ops.set_capture = Some(hwnd);
                                 st.redraw_active(255, 0);
                             }
-                            StartAction::ReleaseRedraw => {
+                            StartAction::ReleaseRedraw | StartAction::ReleaseTileOp => {
                                 st.shared.flyout_captured.store(false, Ordering::Release);
                                 ops.release_capture = true;
                                 st.redraw_active(255, 0);
@@ -2703,11 +3055,33 @@ unsafe extern "system" fn flyout_wnd_proc(
                         ops.release_capture = true;
                         st.redraw_active(255, 0);
                     }
-                    ActiveFlyout::StartMenu(s) => {
-                        if matches!(s.on_mouse_up(), StartAction::ReleaseRedraw) {
+                    ActiveFlyout::Clock(s) => {
+                        if matches!(s.on_mouse_up(), ClockAction::ResizeRedraw) {
                             st.shared.flyout_captured.store(false, Ordering::Release);
                             ops.release_capture = true;
-                            st.redraw_active(255, 0);
+                            st.relayout_and_redraw_active();
+                        }
+                    }
+                    ActiveFlyout::StartMenu(s) => {
+                        let act = s.on_mouse_up();
+                        if let Some(launched) = s.take_launched_path() {
+                            st.search_index.record_launch(&launched);
+                        }
+                        match act {
+                            StartAction::ReleaseRedraw => {
+                                st.shared.flyout_captured.store(false, Ordering::Release);
+                                ops.release_capture = true;
+                                st.redraw_active(255, 0);
+                            }
+                            StartAction::ReleaseTileOp => {
+                                s.apply_pending_tile_op(&st.search_index);
+                                s.prewarm_icons(&mut st.renderer);
+                                st.shared.flyout_captured.store(false, Ordering::Release);
+                                ops.release_capture = true;
+                                st.redraw_active(255, 0);
+                            }
+                            StartAction::Close => return st.close_flyout(),
+                            _ => {}
                         }
                     }
                     _ => {}
@@ -2817,13 +3191,23 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 ..Default::default()
                             };
                         }
-                        if !s.query().is_empty() {
+                        if !s.query().is_empty() || s.drive_filter.is_some() {
                             s.clear_query(&st.search_index);
                             let mut ops = DeferredWinOps::default();
                             st.sync_caret_timer(&mut ops);
                             st.redraw_active(255, 0);
                             return ops;
                         }
+                    } else if let ActiveFlyout::Clock(s) = &mut st.active {
+                        if s.close_overlays() {
+                            st.relayout_and_redraw_active();
+                            return DeferredWinOps::default();
+                        }
+                    } else if let ActiveFlyout::Network(s) = &mut st.active
+                        && s.close_context_menu()
+                    {
+                        st.redraw_active(255, 0);
+                        return DeferredWinOps::default();
                     }
                     let prev = if matches!(st.active, ActiveFlyout::StartMenu(_))
                         && !st.prev_foreground.is_invalid()
@@ -2837,11 +3221,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                     return ops;
                 }
                 if let ActiveFlyout::StartMenu(s) = &mut st.active {
-                    if vk == VK_UP && s.move_selection(-1) {
+                    if !s.is_renaming_folder()
+                        && ((vk == VK_UP && s.move_selection(-1)) || (vk == VK_DOWN && s.move_selection(1)))
+                    {
                         st.redraw_active(255, 0);
-                    } else if vk == VK_DOWN && s.move_selection(1) {
-                        st.redraw_active(255, 0);
-                    } else if vk == VK_RETURN {
+                    } else if vk == VK_RETURN && !s.is_renaming_folder() {
                         if s.launch_selected(ctrl) {
                             if let Some(launched) = s.take_launched_path() {
                                 st.search_index.record_launch(&launched);
@@ -2849,16 +3233,31 @@ unsafe extern "system" fn flyout_wnd_proc(
                             return st.close_flyout();
                         }
                     } else if s.on_key_down(vk.0, ctrl, shift, &st.search_index) {
+                        let applied_tile = s.apply_pending_tile_op(&st.search_index);
+                        if !applied_tile && s.search_pending {
+                            st.search_worker.submit(SearchRequest {
+                                generation: s.search_generation,
+                                query: s.input.text.clone(),
+                                filter: s.search_filter,
+                                sort: s.search_sort,
+                                drive_filter: s.drive_filter,
+                                limit: SEARCH_RESULTS_LIMIT,
+                            });
+                        }
                         s.sync_search_scroll(&st.renderer, w);
                         let mut ops = DeferredWinOps::default();
                         st.sync_caret_timer(&mut ops);
                         st.redraw_active(255, 0);
                         return ops;
                     }
+                } else if let ActiveFlyout::Clock(s) = &mut st.active {
+                    match s.on_key_down(vk.0, ctrl, shift) {
+                        ClockAction::Redraw => st.redraw_active(255, 0),
+                        ClockAction::ResizeRedraw => st.relayout_and_redraw_active(),
+                        _ => {}
+                    }
                 } else if let ActiveFlyout::Language(s) = &mut st.active {
-                    if vk == VK_UP && s.move_selection(-1) {
-                        st.redraw_active(255, 0);
-                    } else if vk == VK_DOWN && s.move_selection(1) {
+                    if (vk == VK_UP && s.move_selection(-1)) || (vk == VK_DOWN && s.move_selection(1)) {
                         st.redraw_active(255, 0);
                     } else if vk == VK_RETURN && s.activate_selected() {
                         return st.close_flyout();
@@ -2878,8 +3277,22 @@ unsafe extern "system" fn flyout_wnd_proc(
                     if let ActiveFlyout::StartMenu(s) = &mut st.active
                         && s.on_char(ch, &st.search_index)
                     {
+                        if !s.is_renaming_folder() && s.search_pending {
+                            st.search_worker.submit(SearchRequest {
+                                generation: s.search_generation,
+                                query: s.input.text.clone(),
+                                filter: s.search_filter,
+                                sort: s.search_sort,
+                                drive_filter: s.drive_filter,
+                                limit: SEARCH_RESULTS_LIMIT,
+                            });
+                        }
                         s.sync_search_scroll(&st.renderer, w);
                         st.sync_caret_timer(&mut ops);
+                        st.redraw_active(255, 0);
+                    } else if let ActiveFlyout::Clock(s) = &mut st.active
+                        && s.on_char(ch)
+                    {
                         st.redraw_active(255, 0);
                     }
                     ops
@@ -2900,8 +3313,14 @@ unsafe extern "system" fn flyout_wnd_proc(
                             changed = true;
                         }
                     }
+                    ActiveFlyout::Clock(s) => {
+                        if matches!(s.on_mouse_up(), ClockAction::ResizeRedraw) {
+                            changed = true;
+                        }
+                    }
                     ActiveFlyout::StartMenu(s) => {
-                        if s.on_mouse_up() == StartAction::ReleaseRedraw {
+                        if matches!(s.on_mouse_up(), StartAction::ReleaseRedraw | StartAction::ReleaseTileOp) {
+                            s.apply_pending_tile_op(&st.search_index);
                             changed = true;
                         }
                         if s.on_middle_up() == StartAction::ReleaseRedraw {
@@ -2981,7 +3400,7 @@ fn autoscroll_v_cursor() -> Option<HCURSOR> {
         buf.fill(0);
 
         let set_px = |buf: &mut [u8], x: i32, y: i32, r: u8, g: u8, b: u8, a: u8| {
-            if x >= 0 && x < S && y >= 0 && y < S {
+            if (0..S).contains(&x) && (0..S).contains(&y) {
                 let i = ((y * S + x) * 4) as usize;
                 let af = u16::from(a);
                 buf[i] = ((u16::from(b) * af) / 255) as u8;
@@ -3068,7 +3487,24 @@ unsafe extern "system" fn preview_wnd_proc(
         WM_MOUSEMOVE => {
             let (x, y) = unpack_xy(lparam);
             let _ = with_ui(|st| {
-                if st.preview.on_mouse_move(x, y) && st.preview_anim_start.is_none() {
+                if !st.preview_tracking_mouse {
+                    st.preview_tracking_mouse = true;
+                    track_mouse_leave(hwnd);
+                }
+                let changed = st.preview.on_mouse_move(x, y);
+                if !st.preview.is_tooltip_only() {
+                    st.preview.sync_live_peek(hwnd);
+                }
+                if changed && st.preview_anim_start.is_none() {
+                    st.redraw_preview(255, 0);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let _ = with_ui(|st| {
+                st.preview_tracking_mouse = false;
+                if st.preview.clear_hover() && st.preview_anim_start.is_none() {
                     st.redraw_preview(255, 0);
                 }
             });
@@ -3093,6 +3529,7 @@ unsafe extern "system" fn preview_wnd_proc(
         WM_RBUTTONUP => {
             let (x, y) = unpack_xy(lparam);
             let ctx = with_ui(|st| {
+                st.preview.clear_peek();
                 let idx = st.preview.hit_card_index(x, y)?;
                 let item = st.preview.items.get(idx)?;
                 let sx = st.preview.window_rect.left + x;
@@ -3156,8 +3593,8 @@ unsafe extern "system" fn preview_wnd_proc(
 
 fn install_ll_hooks() {
     let (mouse_hook, kbd_hook) = unsafe {
-        let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0).unwrap_or(HHOOK::default());
-        let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_kbd_proc), None, 0).unwrap_or(HHOOK::default());
+        let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0).unwrap_or_default();
+        let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_kbd_proc), None, 0).unwrap_or_default();
         (mh, kh)
     };
     MOUSE_HOOK_RAW.store(mouse_hook.0 as isize, Ordering::Release);
@@ -3953,10 +4390,12 @@ mod tests {
         assert!(!snap.start.contains(POINT { x: 200, y: 1060 }));
         assert!(snap.taskbar.contains(POINT { x: 500, y: 1060 }));
 
-        let mut cfg = Config::default();
-        cfg.paused = false;
-        cfg.flyout_start = true;
-        cfg.flyout_previews = true;
+        let cfg = Config {
+            paused: false,
+            flyout_start: true,
+            flyout_previews: true,
+            ..Config::default()
+        };
         let flags = pack_enabled_flags(&cfg);
         assert_eq!(flags & FLAG_PAUSED, 0);
         assert_ne!(flags & FLAG_START, 0);

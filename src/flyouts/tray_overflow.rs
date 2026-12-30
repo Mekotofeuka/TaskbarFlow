@@ -125,7 +125,7 @@ impl TrayOverflowState {
 
     pub fn desired_size(&self) -> (i32, i32) {
         let count = self.icons.len().max(1) as i32;
-        let cols = count.min(COLS).max(2);
+        let cols = count.clamp(2, COLS);
         let rows = (count + cols - 1) / cols;
         let w = PAD * 2 + cols * TILE_SIZE + (cols - 1).max(0) * TILE_GAP;
         let h = PAD * 2 + rows * TILE_SIZE + (rows - 1).max(0) * TILE_GAP + FOOTER_H;
@@ -135,7 +135,7 @@ impl TrayOverflowState {
     pub fn render(&self, r: &mut FlyoutRenderer, cfg: &Config, w: i32, h: i32) {
         let pal = r.palette(cfg);
         let ru = cfg.ui_lang == "ru";
-        let cols = (self.icons.len().max(1) as i32).min(COLS).max(2);
+        let cols = (self.icons.len().max(1) as i32).clamp(2, COLS);
 
         if self.icons.is_empty() {
             r.draw_text(
@@ -212,7 +212,7 @@ impl TrayOverflowState {
     }
 
     pub fn on_mouse_move(&mut self, lx: i32, ly: i32) -> bool {
-        let cols = (self.icons.len().max(1) as i32).min(COLS).max(2);
+        let cols = (self.icons.len().max(1) as i32).clamp(2, COLS);
         let mut found = None;
         for i in 0..self.icons.len() {
             let col = (i as i32) % cols;
@@ -315,8 +315,10 @@ struct TrayData64 {
     hicon: u64,
 }
 
+type OwnedIconCache = HashMap<(isize, u32), (u64, HICON)>;
+
 fn read_overflow_icons(
-    mut reuse_owned: Option<&mut HashMap<(isize, u32), (u64, HICON)>>,
+    mut reuse_owned: Option<&mut OwnedIconCache>,
 ) -> Vec<OverflowIcon> {
     let mut out = Vec::new();
     // SAFETY: Standard cross-process ToolbarWindow32 enumeration matching `tray_mirror.rs`.

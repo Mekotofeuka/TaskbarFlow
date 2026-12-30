@@ -1,18 +1,23 @@
 use crate::flyout_canvas::{normalize_win_path, resolve_lnk_target};
-use crate::flyouts::everything_ipc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    WIN32_FIND_DATAW,
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDriveTypeW, GetFileSizeEx,
+    GetLogicalDrives, OPEN_EXISTING, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
+    UnmapViewOfFile,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -32,15 +37,66 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WINDOWS_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
-const LOCAL_INDEX_MAX_ENTRIES: usize = 250_000;
+const LOCAL_INDEX_MAX_ENTRIES: usize = 200_000;
 const QUERY_CACHE_TTL: Duration = Duration::from_millis(1500);
+const INDEX_MAGIC: &[u8; 8] = b"TFIX0001";
+const INDEX_HEADER_BYTES: usize = 64;
+const INDEX_REC_BYTES: usize = 12;
+const NO_PARENT: u32 = u32::MAX;
+const DRIVE_REMOVABLE_TYPE: u32 = 2;
+const DRIVE_FIXED_TYPE: u32 = 3;
+const DRIVE_REMOTE_TYPE: u32 = 4;
+const DRIVE_RAMDISK_TYPE: u32 = 6;
 
-#[derive(Debug, Clone)]
+static NEXT_FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriveInfo {
+    pub letter: char,
+    pub removable: bool,
+}
+
+/// Returns all currently mounted fixed/removable/network/RAM drives via Win32 bitmask (no disk I/O).
+pub fn list_available_drives() -> Vec<DriveInfo> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::with_capacity(8);
+    for bit in 0..26u32 {
+        if (mask & (1u32 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root = HSTRING::from(format!("{letter}:\\"));
+        let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+        if matches!(
+            kind,
+            DRIVE_FIXED_TYPE | DRIVE_REMOVABLE_TYPE | DRIVE_REMOTE_TYPE | DRIVE_RAMDISK_TYPE
+        ) {
+            out.push(DriveInfo {
+                letter,
+                removable: kind == DRIVE_REMOVABLE_TYPE,
+            });
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PinnedTile {
     pub name: String,
     pub target: String,
     pub icon_path: String,
     pub is_uri: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StartTileItem {
+    App(PinnedTile),
+    Folder {
+        id: String,
+        name: String,
+        items: Vec<PinnedTile>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,9 +245,541 @@ struct FrecencyRecord {
     orig_path: String,
 }
 
+enum MappedBacking {
+    Mmap {
+        file: HANDLE,
+        mapping: HANDLE,
+        view: MEMORY_MAPPED_VIEW_ADDRESS,
+        len: usize,
+    },
+    #[cfg(test)]
+    Owned(Vec<u8>),
+}
+
+// SAFETY: The mapped view is strictly read-only (`PAGE_READONLY` + `FILE_MAP_READ`)
+// and its backing handles remain valid until `Drop`.
+unsafe impl Send for MappedBacking {}
+unsafe impl Sync for MappedBacking {}
+
+impl MappedBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mmap { view, len, .. } => unsafe {
+                std::slice::from_raw_parts(view.Value as *const u8, *len)
+            },
+            #[cfg(test)]
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+impl Drop for MappedBacking {
+    fn drop(&mut self) {
+        match self {
+            Self::Mmap {
+                file,
+                mapping,
+                view,
+                ..
+            } => unsafe {
+                if !view.Value.is_null() {
+                    let _ = UnmapViewOfFile(*view);
+                }
+                if !mapping.is_invalid() {
+                    let _ = CloseHandle(*mapping);
+                }
+                if !file.is_invalid() {
+                    let _ = CloseHandle(*file);
+                }
+            },
+            #[cfg(test)]
+            Self::Owned(_) => {}
+        }
+    }
+}
+
+/// Zero-private-RAM read-only memory-mapped file index (`file_index.bin`):
+/// - `parent_id: u32` directory tree (no repeated path prefixes)
+/// - Single UTF-8 string pool (no duplicate `norms` buffer; stack-folded on scan)
+/// - SoA hot/cold layout (12 B hot entry vs cold `mtimes`/`sizes` on separate OS pages)
+struct MmapFileIndex {
+    backing: MappedBacking,
+    dir_count: usize,
+    entry_count: usize,
+    dirs_off: usize,
+    hot_off: usize,
+    mtimes_off: usize,
+    sizes_off: usize,
+    names_off: usize,
+    names_len: usize,
+}
+
+impl MmapFileIndex {
+    fn from_backing(backing: MappedBacking) -> Option<Self> {
+        let bytes = backing.as_slice();
+        if bytes.len() < INDEX_HEADER_BYTES || &bytes[0..8] != INDEX_MAGIC {
+            return None;
+        }
+        let version = read_le_u32(bytes, 8)?;
+        if version != 1 {
+            return None;
+        }
+        let dir_count = read_le_u32(bytes, 12)? as usize;
+        let entry_count = read_le_u32(bytes, 16)? as usize;
+        let dirs_off = read_le_u64(bytes, 24)? as usize;
+        let hot_off = read_le_u64(bytes, 32)? as usize;
+        let mtimes_off = read_le_u64(bytes, 40)? as usize;
+        let sizes_off = read_le_u64(bytes, 48)? as usize;
+        let names_off = read_le_u64(bytes, 56)? as usize;
+        if names_off > bytes.len() {
+            return None;
+        }
+        let names_len = bytes.len() - names_off;
+
+        let dirs_end = dirs_off.checked_add(dir_count.checked_mul(INDEX_REC_BYTES)?)?;
+        let hot_end = hot_off.checked_add(entry_count.checked_mul(INDEX_REC_BYTES)?)?;
+        let mtimes_end = mtimes_off.checked_add(entry_count.checked_mul(4)?)?;
+        let sizes_end = sizes_off.checked_add(entry_count.checked_mul(8)?)?;
+        if dirs_end > bytes.len()
+            || hot_end > bytes.len()
+            || mtimes_end > bytes.len()
+            || sizes_end > bytes.len()
+        {
+            return None;
+        }
+        Some(Self {
+            backing,
+            dir_count,
+            entry_count,
+            dirs_off,
+            hot_off,
+            mtimes_off,
+            sizes_off,
+            names_off,
+            names_len,
+        })
+    }
+
+    fn map_file(path: &Path) -> Option<Self> {
+        let wide = HSTRING::from(path.as_os_str());
+        let file = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .ok()?
+        };
+        if file == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut size_i64 = 0i64;
+        if unsafe { GetFileSizeEx(file, &mut size_i64).is_err() } || size_i64 < INDEX_HEADER_BYTES as i64
+        {
+            unsafe {
+                let _ = CloseHandle(file);
+            }
+            return None;
+        }
+        let len = size_i64 as usize;
+        let mapping = unsafe {
+            CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()).ok()
+        };
+        let Some(mapping) = mapping else {
+            unsafe {
+                let _ = CloseHandle(file);
+            }
+            return None;
+        };
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+        if view.Value.is_null() {
+            unsafe {
+                let _ = CloseHandle(mapping);
+                let _ = CloseHandle(file);
+            }
+            return None;
+        }
+        Self::from_backing(MappedBacking::Mmap {
+            file,
+            mapping,
+            view,
+            len,
+        })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entry_count
+    }
+
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        self.backing.as_slice()
+    }
+
+    #[inline]
+    fn hot_rec(&self, idx: usize) -> (u32, u32, u16, u8, u8) {
+        let b = self.bytes();
+        let o = self.hot_off + idx * INDEX_REC_BYTES;
+        let parent_dir = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let name_off = u32::from_le_bytes([b[o + 4], b[o + 5], b[o + 6], b[o + 7]]);
+        let name_len = u16::from_le_bytes([b[o + 8], b[o + 9]]);
+        let flags = b[o + 10];
+        let drive_upper = b[o + 11];
+        (parent_dir, name_off, name_len, flags, drive_upper)
+    }
+
+    #[inline]
+    fn dir_rec(&self, dir_id: u32) -> Option<(u32, u32, u16)> {
+        let idx = dir_id as usize;
+        if idx >= self.dir_count {
+            return None;
+        }
+        let b = self.bytes();
+        let o = self.dirs_off + idx * INDEX_REC_BYTES;
+        let parent_id = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let name_off = u32::from_le_bytes([b[o + 4], b[o + 5], b[o + 6], b[o + 7]]);
+        let name_len = u16::from_le_bytes([b[o + 8], b[o + 9]]);
+        Some((parent_id, name_off, name_len))
+    }
+
+    #[inline]
+    fn str_at(&self, off: u32, len: u16) -> &str {
+        let s = off as usize;
+        let e = s.saturating_add(len as usize);
+        if e > self.names_len {
+            return "";
+        }
+        let slice = &self.bytes()[self.names_off + s..self.names_off + e];
+        std::str::from_utf8(slice).unwrap_or("")
+    }
+
+    #[inline]
+    fn mtime_of(&self, idx: usize) -> u64 {
+        let b = self.bytes();
+        let o = self.mtimes_off + idx * 4;
+        u64::from(u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]))
+    }
+
+    #[inline]
+    fn size_of(&self, idx: usize) -> u64 {
+        let b = self.bytes();
+        let o = self.sizes_off + idx * 8;
+        u64::from_le_bytes([
+            b[o],
+            b[o + 1],
+            b[o + 2],
+            b[o + 3],
+            b[o + 4],
+            b[o + 5],
+            b[o + 6],
+            b[o + 7],
+        ])
+    }
+
+    /// Reconstructs directory path by walking `parent_id` chain into a reusable buffer.
+    fn write_dir_path(&self, dir_id: u32, out: &mut String) {
+        out.clear();
+        if dir_id == NO_PARENT {
+            return;
+        }
+        let mut chain = [(0u32, 0u16); 64];
+        let mut depth = 0usize;
+        let mut cur = dir_id;
+        while cur != NO_PARENT && depth < chain.len() {
+            let Some((parent, off, len)) = self.dir_rec(cur) else {
+                break;
+            };
+            chain[depth] = (off, len);
+            depth += 1;
+            cur = parent;
+        }
+        for i in (0..depth).rev() {
+            let (off, len) = chain[i];
+            let seg = self.str_at(off, len);
+            if !out.is_empty() && !out.ends_with('\\') {
+                out.push('\\');
+            }
+            out.push_str(seg);
+        }
+    }
+
+    fn materialize(&self, idx: usize) -> Option<SearchEntry> {
+        if idx >= self.entry_count {
+            return None;
+        }
+        let (parent_dir, name_off, name_len, flags, _) = self.hot_rec(idx);
+        let name = self.str_at(name_off, name_len);
+        let mut full_path = String::with_capacity(96);
+        self.write_dir_path(parent_dir, &mut full_path);
+        if !full_path.is_empty() && !full_path.ends_with('\\') {
+            full_path.push('\\');
+        }
+        full_path.push_str(name);
+        let name_lower = normalize_search_text(name);
+        let path_norm = normalize_path_key(&full_path);
+        let is_dir = (flags & 1) != 0;
+        Some(SearchEntry {
+            name: name.to_string(),
+            name_lower,
+            path: full_path,
+            path_norm,
+            keywords_norm: String::new(),
+            kind: if is_dir {
+                EntryKind::Folder
+            } else {
+                EntryKind::File
+            },
+            modified_ts: self.mtime_of(idx),
+            size_bytes: if is_dir { 0 } else { self.size_of(idx) },
+        })
+    }
+
+    #[cfg(test)]
+    fn from_entries(list: Vec<SearchEntry>) -> Self {
+        let mut b = IndexBuilder::default();
+        for item in list {
+            let p = Path::new(&item.path);
+            let dir_str = p
+                .parent()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let dir_id = b.intern_dir_path(&dir_str);
+            let drive_upper = item
+                .path
+                .as_bytes()
+                .first()
+                .copied()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or(0);
+            b.push_entry(
+                dir_id,
+                drive_upper,
+                &item.name,
+                item.kind == EntryKind::Folder,
+                item.modified_ts,
+                item.size_bytes,
+            );
+        }
+        Self::from_backing(MappedBacking::Owned(b.finish_bytes())).expect("valid index bytes")
+    }
+}
+
+/// Builder for the flat SoA `TFIX0001` binary index (dropped immediately after writing `file_index.bin`).
+#[derive(Default)]
+struct IndexBuilder {
+    dir_recs: Vec<(u32, u32, u16, u8)>, // (parent_id, name_off, name_len, drive_upper)
+    dir_lookup: HashMap<(u32, String), u32>,
+    hot_recs: Vec<(u32, u32, u16, u8, u8)>, // (parent_dir, name_off, name_len, flags, drive_upper)
+    mtimes: Vec<u32>,
+    sizes: Vec<u64>,
+    names: Vec<u8>,
+}
+
+impl IndexBuilder {
+    fn len(&self) -> usize {
+        self.hot_recs.len()
+    }
+
+    fn push_str(&mut self, s: &str) -> Option<(u32, u16)> {
+        if s.len() > u16::MAX as usize {
+            return None;
+        }
+        let off = u32::try_from(self.names.len()).ok()?;
+        self.names.extend_from_slice(s.as_bytes());
+        Some((off, s.len() as u16))
+    }
+
+    fn push_dir_segment(&mut self, parent_id: u32, seg: &str, drive_upper: u8) -> u32 {
+        let key = (parent_id, seg.to_string());
+        if let Some(&id) = self.dir_lookup.get(&key) {
+            return id;
+        }
+        let Some((off, len)) = self.push_str(seg) else {
+            return parent_id;
+        };
+        let id = self.dir_recs.len() as u32;
+        self.dir_recs.push((parent_id, off, len, drive_upper));
+        self.dir_lookup.insert(key, id);
+        id
+    }
+
+    fn intern_dir_path(&mut self, path: &str) -> u32 {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return NO_PARENT;
+        }
+        let drive_upper = trimmed
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|b| b.is_ascii_alphabetic())
+            .map(|b| b.to_ascii_uppercase())
+            .unwrap_or(0);
+        let mut parent = NO_PARENT;
+        let bytes = trimmed.as_bytes();
+        let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let root = format!("{}:\\", drive_upper as char);
+            parent = self.push_dir_segment(NO_PARENT, &root, drive_upper);
+            trimmed[2..].trim_start_matches(['\\', '/'])
+        } else {
+            trimmed
+        };
+        for seg in rest.split(['\\', '/']) {
+            if !seg.is_empty() {
+                parent = self.push_dir_segment(parent, seg, drive_upper);
+            }
+        }
+        parent
+    }
+
+    fn push_entry(
+        &mut self,
+        parent_dir: u32,
+        drive_upper: u8,
+        name: &str,
+        is_dir: bool,
+        modified_ts: u64,
+        size_bytes: u64,
+    ) {
+        let Some((off, len)) = self.push_str(name) else {
+            return;
+        };
+        self.hot_recs.push((
+            parent_dir,
+            off,
+            len,
+            u8::from(is_dir),
+            drive_upper,
+        ));
+        self.mtimes.push(modified_ts.min(u64::from(u32::MAX)) as u32);
+        self.sizes.push(if is_dir { 0 } else { size_bytes });
+    }
+
+    fn finish_bytes(self) -> Vec<u8> {
+        let dir_count = self.dir_recs.len();
+        let entry_count = self.hot_recs.len();
+        let dirs_off = INDEX_HEADER_BYTES;
+        let hot_off = dirs_off + dir_count * INDEX_REC_BYTES;
+        // Align cold sections to 4KB page boundary so normal relevance scans never page-fault them!
+        let mtimes_off = align_up(hot_off + entry_count * INDEX_REC_BYTES, 4096);
+        let sizes_off = align_up(mtimes_off + entry_count * 4, 8);
+        let names_off = align_up(sizes_off + entry_count * 8, 4096);
+        let total = names_off + self.names.len();
+
+        let mut out = vec![0u8; total];
+        out[0..8].copy_from_slice(INDEX_MAGIC);
+        out[8..12].copy_from_slice(&1u32.to_le_bytes());
+        out[12..16].copy_from_slice(&(dir_count as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(entry_count as u32).to_le_bytes());
+        out[24..32].copy_from_slice(&(dirs_off as u64).to_le_bytes());
+        out[32..40].copy_from_slice(&(hot_off as u64).to_le_bytes());
+        out[40..48].copy_from_slice(&(mtimes_off as u64).to_le_bytes());
+        out[48..56].copy_from_slice(&(sizes_off as u64).to_le_bytes());
+        out[56..64].copy_from_slice(&(names_off as u64).to_le_bytes());
+
+        for (i, &(parent, off, len, drv)) in self.dir_recs.iter().enumerate() {
+            let o = dirs_off + i * INDEX_REC_BYTES;
+            out[o..o + 4].copy_from_slice(&parent.to_le_bytes());
+            out[o + 4..o + 8].copy_from_slice(&off.to_le_bytes());
+            out[o + 8..o + 10].copy_from_slice(&len.to_le_bytes());
+            out[o + 10] = drv;
+        }
+        for (i, &(parent, off, len, flags, drv)) in self.hot_recs.iter().enumerate() {
+            let o = hot_off + i * INDEX_REC_BYTES;
+            out[o..o + 4].copy_from_slice(&parent.to_le_bytes());
+            out[o + 4..o + 8].copy_from_slice(&off.to_le_bytes());
+            out[o + 8..o + 10].copy_from_slice(&len.to_le_bytes());
+            out[o + 10] = flags;
+            out[o + 11] = drv;
+        }
+        for (i, &mt) in self.mtimes.iter().enumerate() {
+            let o = mtimes_off + i * 4;
+            out[o..o + 4].copy_from_slice(&mt.to_le_bytes());
+        }
+        for (i, &sz) in self.sizes.iter().enumerate() {
+            let o = sizes_off + i * 8;
+            out[o..o + 8].copy_from_slice(&sz.to_le_bytes());
+        }
+        out[names_off..names_off + self.names.len()].copy_from_slice(&self.names);
+        out
+    }
+}
+
+#[inline]
+fn align_up(v: usize, align: usize) -> usize {
+    (v + align - 1) & !(align - 1)
+}
+
+#[inline]
+fn read_le_u32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[inline]
+fn read_le_u64(b: &[u8], off: usize) -> Option<u64> {
+    let s = b.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+/// Zero-allocation stack lowercase + `ё→е` folding for UTF-8 filenames (<=256 B fast path).
+#[inline]
+fn fold_name_into<'a>(raw: &str, stack: &'a mut [u8; 256], overflow: &'a mut String) -> &'a str {
+    if raw.is_ascii() && raw.len() <= stack.len() {
+        for (dst, &src) in stack.iter_mut().zip(raw.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        return std::str::from_utf8(&stack[..raw.len()]).unwrap_or("");
+    }
+    let mut pos = 0usize;
+    let mut fits = true;
+    let mut tmp = [0u8; 4];
+    for ch in raw.chars() {
+        for lc in ch.to_lowercase() {
+            let c = if lc == 'ё' { 'е' } else { lc };
+            let enc = c.encode_utf8(&mut tmp).as_bytes();
+            if pos + enc.len() > stack.len() {
+                fits = false;
+                break;
+            }
+            stack[pos..pos + enc.len()].copy_from_slice(enc);
+            pos += enc.len();
+        }
+        if !fits {
+            break;
+        }
+    }
+    if fits {
+        return std::str::from_utf8(&stack[..pos]).unwrap_or("");
+    }
+    overflow.clear();
+    for ch in raw.chars() {
+        for lc in ch.to_lowercase() {
+            overflow.push(if lc == 'ё' { 'е' } else { lc });
+        }
+    }
+    overflow.as_str()
+}
+
+fn default_file_index_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local).join("TaskbarFlow").join("file_index.bin")
+    } else {
+        std::env::temp_dir().join("taskbarflow_file_index.bin")
+    }
+}
+
 #[derive(Clone)]
 struct QueryCacheEntry {
-    key: (String, SearchFilter, SearchSort, usize),
+    key: (String, SearchFilter, SearchSort, Option<char>, usize),
     at: Instant,
     results: Vec<SearchEntry>,
 }
@@ -199,8 +787,10 @@ struct QueryCacheEntry {
 #[derive(Clone)]
 pub struct SearchIndex {
     apps: Arc<RwLock<Vec<SearchEntry>>>,
-    files: Arc<RwLock<Vec<SearchEntry>>>,
-    pinned_tiles: Arc<RwLock<Vec<PinnedTile>>>,
+    files: Arc<RwLock<Option<MmapFileIndex>>>,
+    index_file_path: Arc<PathBuf>,
+    tile_items: Arc<RwLock<Vec<StartTileItem>>>,
+    layout_path: Arc<PathBuf>,
     recent_mru: Arc<RwLock<HashMap<String, (String, u64)>>>,
     frecency: Arc<RwLock<HashMap<String, FrecencyRecord>>>,
     frecency_path: Arc<PathBuf>,
@@ -227,11 +817,18 @@ impl Drop for ComStaGuard {
 impl SearchIndex {
     pub fn spawn_background() -> Self {
         let frecency_path = default_frecency_path();
+        let layout_path = default_start_layout_path();
+        let index_file_path = default_file_index_path();
         let initial_frecency = load_frecency_file(&frecency_path);
+        let initial_layout = load_start_layout_file(&layout_path);
+        let has_saved_layout = initial_layout.is_some();
+        let initial_mapped = MmapFileIndex::map_file(&index_file_path);
         let idx = Self {
             apps: Arc::new(RwLock::new(Vec::new())),
-            files: Arc::new(RwLock::new(Vec::new())),
-            pinned_tiles: Arc::new(RwLock::new(Vec::new())),
+            files: Arc::new(RwLock::new(initial_mapped)),
+            index_file_path: Arc::new(index_file_path),
+            tile_items: Arc::new(RwLock::new(initial_layout.unwrap_or_default())),
+            layout_path: Arc::new(layout_path),
             recent_mru: Arc::new(RwLock::new(HashMap::new())),
             frecency: Arc::new(RwLock::new(initial_frecency)),
             frecency_path: Arc::new(frecency_path),
@@ -239,17 +836,27 @@ impl SearchIndex {
         };
         let apps_ref = Arc::clone(&idx.apps);
         let files_ref = Arc::clone(&idx.files);
-        let tiles_ref = Arc::clone(&idx.pinned_tiles);
+        let index_dst = (*idx.index_file_path).clone();
+        let tiles_ref = Arc::clone(&idx.tile_items);
+        let layout_dst = (*idx.layout_path).clone();
         let mru_ref = Arc::clone(&idx.recent_mru);
         let cache_ref = Arc::clone(&idx.query_cache);
         thread::spawn(move || {
             let _com = ComStaGuard::enter();
 
-            let tiles = load_windows_pinned_tiles();
-            if !tiles.is_empty()
-                && let Ok(mut g) = tiles_ref.write()
-            {
-                *g = tiles;
+            if !has_saved_layout {
+                let win_tiles: Vec<StartTileItem> = load_windows_pinned_tiles()
+                    .into_iter()
+                    .map(StartTileItem::App)
+                    .collect();
+                if !win_tiles.is_empty() {
+                    if let Ok(mut g) = tiles_ref.write()
+                        && g.is_empty()
+                    {
+                        *g = win_tiles.clone();
+                    }
+                    save_start_layout_file(&layout_dst, &win_tiles);
+                }
             }
 
             let apps = scan_all_apps();
@@ -267,10 +874,24 @@ impl SearchIndex {
                 *g = mru;
             }
 
-            // Priority BFS local fallback index (used seamlessly when Everything is stopped).
-            let files = scan_fast_local_files(LOCAL_INDEX_MAX_ENTRIES);
-            if let Ok(mut g) = files_ref.write() {
-                *g = files;
+            // Build fresh flat SoA binary index and atomically swap `file_index.bin`, then mmap read-only (~0 MB Private RAM).
+            let bytes = scan_fast_local_files(LOCAL_INDEX_MAX_ENTRIES).finish_bytes();
+            if let Some(parent) = index_dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp_path = index_dst.with_extension("bin.tmp");
+            let wrote_file = std::fs::write(&tmp_path, &bytes).is_ok();
+            drop(bytes);
+
+            if wrote_file
+                && let Ok(mut g) = files_ref.write()
+            {
+                // Release active mapping handle before replacing the file on Windows.
+                *g = None;
+                let _ = std::fs::remove_file(&index_dst);
+                if std::fs::rename(&tmp_path, &index_dst).is_ok() {
+                    *g = MmapFileIndex::map_file(&index_dst);
+                }
             }
             if let Ok(mut c) = cache_ref.lock() {
                 *c = None;
@@ -279,16 +900,389 @@ impl SearchIndex {
         idx
     }
 
+    /// Unmaps `file_index.bin` and clears query cache when Start Menu has been idle,
+    /// dropping file-index Working Set and Private Bytes to ~0 MB until next search.
+    pub fn release_idle_memory(&self) {
+        if let Ok(mut c) = self.query_cache.lock() {
+            *c = None;
+        }
+        if let Ok(mut g) = self.files.write()
+            && matches!(g.as_ref().map(|m| &m.backing), Some(MappedBacking::Mmap { .. }))
+        {
+            *g = None;
+        }
+    }
+
+    fn ensure_mapped(&self) {
+        if let Ok(g) = self.files.read()
+            && g.is_some()
+        {
+            return;
+        }
+        if let Some(mapped) = MmapFileIndex::map_file(&self.index_file_path)
+            && let Ok(mut g) = self.files.write()
+            && g.is_none()
+        {
+            *g = Some(mapped);
+        }
+    }
+
     pub fn all_apps(&self) -> Vec<SearchEntry> {
         self.apps.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    pub fn tile_items(&self) -> Vec<StartTileItem> {
+        self.tile_items.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
     pub fn pinned_tiles(&self) -> Vec<PinnedTile> {
-        self.pinned_tiles.read().map(|g| g.clone()).unwrap_or_default()
+        let mut out = Vec::new();
+        if let Ok(g) = self.tile_items.read() {
+            for item in g.iter() {
+                match item {
+                    StartTileItem::App(t) => out.push(t.clone()),
+                    StartTileItem::Folder { items, .. } => out.extend(items.iter().cloned()),
+                }
+            }
+        }
+        out
+    }
+
+    fn persist_layout_snapshot(&self, snapshot: Vec<StartTileItem>) {
+        let dst = (*self.layout_path).clone();
+        thread::spawn(move || {
+            save_start_layout_file(&dst, &snapshot);
+        });
+    }
+
+    #[cfg(test)]
+    pub fn is_pinned(&self, target: &str) -> bool {
+        let needle = normalize_path_key(target);
+        if needle.is_empty() {
+            return false;
+        }
+        let Ok(g) = self.tile_items.read() else {
+            return false;
+        };
+        g.iter().any(|item| match item {
+            StartTileItem::App(t) => normalize_path_key(&t.target) == needle,
+            StartTileItem::Folder { items, .. } => {
+                items.iter().any(|t| normalize_path_key(&t.target) == needle)
+            }
+        })
+    }
+
+    pub fn pin_app(&self, tile: PinnedTile) -> bool {
+        let needle = normalize_path_key(&tile.target);
+        if needle.is_empty() {
+            return false;
+        }
+        let snapshot = if let Ok(mut g) = self.tile_items.write() {
+            let exists = g.iter().any(|item| match item {
+                StartTileItem::App(t) => normalize_path_key(&t.target) == needle,
+                StartTileItem::Folder { items, .. } => {
+                    items.iter().any(|t| normalize_path_key(&t.target) == needle)
+                }
+            });
+            if exists {
+                return false;
+            }
+            g.push(StartTileItem::App(tile));
+            Some(g.clone())
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            self.persist_layout_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn unpin_app(&self, target: &str) -> bool {
+        let needle = normalize_path_key(target);
+        if needle.is_empty() {
+            return false;
+        }
+        let snapshot = if let Ok(mut g) = self.tile_items.write() {
+            let mut changed = false;
+            g.retain(|item| match item {
+                StartTileItem::App(t) => {
+                    let keep = normalize_path_key(&t.target) != needle;
+                    if !keep {
+                        changed = true;
+                    }
+                    keep
+                }
+                StartTileItem::Folder { .. } => true,
+            });
+            for item in g.iter_mut() {
+                if let StartTileItem::Folder { items, .. } = item {
+                    let before = items.len();
+                    items.retain(|t| normalize_path_key(&t.target) != needle);
+                    if items.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+            changed.then(|| g.clone())
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            self.persist_layout_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn create_folder(&self, name: String, initial_items: Vec<PinnedTile>) -> String {
+        let seq = NEXT_FOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("folder_{}_{}", now_unix_secs(), seq);
+        let clean_name = if name.trim().is_empty() {
+            "Папка".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let snapshot = if let Ok(mut g) = self.tile_items.write() {
+            g.push(StartTileItem::Folder {
+                id: id.clone(),
+                name: clean_name,
+                items: initial_items,
+            });
+            Some(g.clone())
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            self.persist_layout_snapshot(snap);
+        }
+        id
+    }
+
+    pub fn add_to_folder(&self, folder_id: &str, tile: PinnedTile) -> bool {
+        let needle = normalize_path_key(&tile.target);
+        if needle.is_empty() {
+            return false;
+        }
+        let snapshot = if let Ok(mut g) = self.tile_items.write() {
+            g.retain(|item| match item {
+                StartTileItem::App(t) => normalize_path_key(&t.target) != needle,
+                StartTileItem::Folder { .. } => true,
+            });
+            let mut added = false;
+            for item in g.iter_mut() {
+                if let StartTileItem::Folder { id, items, .. } = item
+                    && id == folder_id
+                {
+                    if !items.iter().any(|t| normalize_path_key(&t.target) == needle) {
+                        items.push(tile.clone());
+                    }
+                    added = true;
+                    break;
+                }
+            }
+            added.then(|| g.clone())
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            self.persist_layout_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dragging a top-level app tile onto another app creates a folder; onto a folder adds it there.
+    pub fn merge_tiles_into_folder(
+        &self,
+        src_idx: usize,
+        dst_idx: usize,
+        default_name: &str,
+    ) -> Option<String> {
+        if src_idx == dst_idx {
+            return None;
+        }
+        let (folder_id, snapshot) = {
+            let mut g = self.tile_items.write().ok()?;
+            if src_idx >= g.len() || dst_idx >= g.len() {
+                return None;
+            }
+            let src_tile = match &g[src_idx] {
+                StartTileItem::App(t) => t.clone(),
+                StartTileItem::Folder { .. } => return None,
+            };
+            let src_key = normalize_path_key(&src_tile.target);
+            let adj_dst = if src_idx < dst_idx { dst_idx - 1 } else { dst_idx };
+            g.remove(src_idx);
+            let fid = match &mut g[adj_dst] {
+                StartTileItem::Folder { id, items, .. } => {
+                    if !items.iter().any(|t| normalize_path_key(&t.target) == src_key) {
+                        items.push(src_tile);
+                    }
+                    id.clone()
+                }
+                StartTileItem::App(dst_tile) => {
+                    let dst_clone = dst_tile.clone();
+                    let seq = NEXT_FOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let id = format!("folder_{}_{}", now_unix_secs(), seq);
+                    let mut items = vec![dst_clone];
+                    if !items.iter().any(|t| normalize_path_key(&t.target) == src_key) {
+                        items.push(src_tile);
+                    }
+                    g[adj_dst] = StartTileItem::Folder {
+                        id: id.clone(),
+                        name: default_name.to_string(),
+                        items,
+                    };
+                    id
+                }
+            };
+            (fid, g.clone())
+        };
+        self.persist_layout_snapshot(snapshot);
+        Some(folder_id)
+    }
+
+    pub fn remove_from_folder(&self, folder_id: &str, target: &str, move_to_root: bool) -> bool {
+        let needle = normalize_path_key(target);
+        if needle.is_empty() {
+            return false;
+        }
+        let snapshot = if let Ok(mut g) = self.tile_items.write() {
+            let mut removed_tile: Option<PinnedTile> = None;
+            for item in g.iter_mut() {
+                if let StartTileItem::Folder { id, items, .. } = item
+                    && id == folder_id
+                    && let Some(pos) = items
+                        .iter()
+                        .position(|t| normalize_path_key(&t.target) == needle)
+                {
+                    removed_tile = Some(items.remove(pos));
+                    break;
+                }
+            }
+            if let Some(tile) = removed_tile {
+                if move_to_root {
+                    g.push(StartTileItem::App(tile));
+                }
+                Some(g.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            self.persist_layout_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn rename_folder(&self, folder_id: &str, new_name: String) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let snapshot = if let Ok(mut g) = self.tile_items.write() {
+            let mut changed = false;
+            for item in g.iter_mut() {
+                if let StartTileItem::Folder { id, name, .. } = item
+                    && id == folder_id
+                {
+                    *name = trimmed.to_string();
+                    changed = true;
+                    break;
+                }
+            }
+            changed.then(|| g.clone())
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            self.persist_layout_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn ungroup_folder(&self, folder_id: &str) -> bool {
+        let snapshot = if let Ok(mut g) = self.tile_items.write() {
+            if let Some(pos) = g.iter().position(|item| {
+                matches!(item, StartTileItem::Folder { id, .. } if id == folder_id)
+            }) {
+                if let StartTileItem::Folder { items, .. } = g.remove(pos) {
+                    for (offset, t) in items.into_iter().enumerate() {
+                        g.insert(pos + offset, StartTileItem::App(t));
+                    }
+                    Some(g.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            self.persist_layout_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete_folder(&self, folder_id: &str) -> bool {
+        let snapshot = if let Ok(mut g) = self.tile_items.write() {
+            let before = g.len();
+            g.retain(|item| !matches!(item, StartTileItem::Folder { id, .. } if id == folder_id));
+            (g.len() != before).then(|| g.clone())
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            self.persist_layout_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reorder_tile(&self, from_idx: usize, to_idx: usize) -> bool {
+        if from_idx == to_idx {
+            return false;
+        }
+        let snapshot = if let Ok(mut g) = self.tile_items.write() {
+            if from_idx >= g.len() || to_idx >= g.len() {
+                return false;
+            }
+            let item = g.remove(from_idx);
+            g.insert(to_idx, item);
+            Some(g.clone())
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            self.persist_layout_snapshot(snap);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn indexed_file_count(&self) -> usize {
-        self.files.read().map(|g| g.len()).unwrap_or(0)
+        self.files
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(MmapFileIndex::len))
+            .unwrap_or(0)
     }
 
     /// Returns items for the left Start Menu column according to the persisted view and sort mode.
@@ -328,7 +1322,7 @@ impl SearchIndex {
                         continue;
                     }
                     let real_path = if rec.orig_path.is_empty() { path_norm.as_str() } else { rec.orig_path.as_str() };
-                    if let Some(entry) = entry_from_existing_path(real_path, rec.last_used_ts) {
+                    if let Some(entry) = entry_from_cached_path(real_path, rec.last_used_ts) {
                         seen.insert(entry.path_norm.clone());
                         scored.push((compute_frecency_bonus(rec, now_ts), entry));
                     }
@@ -354,7 +1348,7 @@ impl SearchIndex {
                 for (k, (orig, ts)) in &mru_snap {
                     pairs.push((k.clone(), orig.clone(), *ts));
                 }
-                pairs.sort_by(|a, b| b.2.cmp(&a.2));
+                pairs.sort_by_key(|p| std::cmp::Reverse(p.2));
                 let apps_by_path: HashMap<String, SearchEntry> = self
                     .all_apps()
                     .into_iter()
@@ -367,7 +1361,7 @@ impl SearchIndex {
                     if let Some(mut app) = apps_by_path.get(&key).cloned() {
                         app.modified_ts = ts;
                         items.push(app);
-                    } else if let Some(entry) = entry_from_existing_path(&orig, ts) {
+                    } else if let Some(entry) = entry_from_cached_path(&orig, ts) {
                         items.push(entry);
                     }
                     if items.len() >= 60 {
@@ -434,21 +1428,65 @@ impl SearchIndex {
         }
     }
 
-    /// Full Everything-grade query engine supporting `SearchFilter`, `SearchSort`,
-    /// Everything IPC (with BFS local fallback), `ё↔е`, Russian paths/spaces, wildcards, MRU and frecency.
-    pub fn query_filtered(
+    /// Instant (<0.5ms) in-memory app-only search for zero-lag typing while the async worker runs.
+    pub fn query_apps_fast(
+        &self,
+        raw_query: &str,
+        drive_filter: Option<char>,
+        limit: usize,
+    ) -> Vec<SearchEntry> {
+        let trimmed = raw_query.trim();
+        let (effective_drive, effective_query) = extract_drive_prefix(trimmed, drive_filter);
+        if effective_query.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let q = normalize_search_text(effective_query);
+        let alt_raw = swap_ru_en_layout(&q);
+        let alt_norm = normalize_search_text(&alt_raw);
+        let alt_opt = (alt_norm != q).then_some(alt_norm.as_str());
+        let now_ts = now_unix_secs();
+        let frec_guard = self.frecency.read().ok();
+        let mut hits: Vec<(i32, SearchEntry)> = Vec::new();
+        if let Ok(apps) = self.apps.read() {
+            for e in apps.iter() {
+                if let Some(drv) = effective_drive
+                    && !path_matches_drive(&e.path_norm, drv)
+                {
+                    continue;
+                }
+                if let Some(s) = score_search_entry(e, &q, alt_opt, false) {
+                    let bonus = frec_guard
+                        .as_ref()
+                        .and_then(|f| f.get(&e.path_norm))
+                        .map(|r| compute_frecency_bonus(r, now_ts))
+                        .unwrap_or(0);
+                    hits.push((s + 400 + bonus, e.clone()));
+                }
+            }
+        }
+        sort_candidates(&mut hits, SearchSort::Relevance);
+        hits.truncate(limit);
+        hits.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// Standalone native search engine supporting `SearchFilter`, `SearchSort`,
+    /// compact mmap SoA index, `ё↔е`, Russian paths/spaces, wildcards, MRU, frecency,
+    /// drive scoping (`d: query` / `e:\path`) and bounded live `FindFirstFileExW` fallback.
+    pub fn query_filtered_on_drive(
         &self,
         raw_query: &str,
         filter: SearchFilter,
         sort: SearchSort,
+        drive_filter: Option<char>,
         limit: usize,
     ) -> Vec<SearchEntry> {
         let trimmed = raw_query.trim();
-        if trimmed.is_empty() || limit == 0 {
+        let (effective_drive, _) = extract_drive_prefix(trimmed, drive_filter);
+        if (trimmed.is_empty() && effective_drive.is_none()) || limit == 0 {
             return Vec::new();
         }
 
-        let cache_key = (trimmed.to_string(), filter, sort, limit);
+        let cache_key = (trimmed.to_string(), filter, sort, effective_drive, limit);
         if let Ok(guard) = self.query_cache.lock()
             && let Some(hit) = guard.as_ref()
             && hit.key == cache_key
@@ -457,7 +1495,7 @@ impl SearchIndex {
             return hit.results.clone();
         }
 
-        let results = self.query_uncached(trimmed, filter, sort, limit, true);
+        let results = self.query_uncached(trimmed, filter, sort, effective_drive, limit, true);
 
         if let Ok(mut guard) = self.query_cache.lock() {
             *guard = Some(QueryCacheEntry {
@@ -474,10 +1512,12 @@ impl SearchIndex {
         trimmed: &str,
         filter: SearchFilter,
         sort: SearchSort,
+        drive_filter: Option<char>,
         limit: usize,
-        allow_everything: bool,
+        allow_live_drive_scan: bool,
     ) -> Vec<SearchEntry> {
-        let q = normalize_search_text(trimmed);
+        let (effective_drive, effective_query) = extract_drive_prefix(trimmed, drive_filter);
+        let q = normalize_search_text(effective_query);
         let alt_raw = swap_ru_en_layout(&q);
         let alt_norm = normalize_search_text(&alt_raw);
         let alt_opt = (alt_norm != q).then_some(alt_norm.as_str());
@@ -513,16 +1553,22 @@ impl SearchIndex {
         let mut candidates: Vec<(i32, SearchEntry)> = Vec::with_capacity(limit.min(256) + 32);
         let mut seen_paths: HashSet<String> = HashSet::with_capacity(limit.min(256) + 32);
 
-        // 1. Always score Apps (when filter permits).
-        if matches!(filter, SearchFilter::All | SearchFilter::Apps)
+        // 1. Always score Apps (when filter permits and query is non-empty).
+        if !q.is_empty()
+            && matches!(filter, SearchFilter::All | SearchFilter::Apps)
             && let Ok(apps) = self.apps.read()
         {
-            let app_boost = if is_ext_or_wildcard || trimmed.contains(['\\', '/']) {
+            let app_boost = if is_ext_or_wildcard || effective_query.contains(['\\', '/']) {
                 0
             } else {
                 400
             };
             for e in apps.iter() {
+                if let Some(drv) = effective_drive
+                    && !path_matches_drive(&e.path_norm, drv)
+                {
+                    continue;
+                }
                 if let Some(s) = score_search_entry(e, &q, alt_opt, false)
                     && seen_paths.insert(e.path_norm.clone())
                 {
@@ -532,86 +1578,160 @@ impl SearchIndex {
             }
         }
 
-        // 2. Files & Folders: prefer Everything IPC, seamlessly fall back to local BFS index.
+        // 2. Files & Folders: standalone read-only mmap SoA index + live FindFirstFileExW on targeted drive.
         if matches!(
             filter,
             SearchFilter::All | SearchFilter::Folders | SearchFilter::Files
         ) {
-            let fetch_cap = limit.max(200).min(300);
-            let ev_results = if allow_everything {
-                query_everything_with_fallbacks(trimmed, alt_opt, filter, sort, fetch_cap)
-            } else {
-                None
-            };
+            self.ensure_mapped();
+            let drv_byte = effective_drive.map(|c| c.to_ascii_uppercase() as u8);
+            let prefix_only = single_char && !is_ext_or_wildcard && !has_path_or_spaces;
+            let needs_dir_path = has_path_or_spaces || (!prefix_only && q.chars().count() >= 3);
+            let mut file_hits_count = 0usize;
 
-            if let Some(ev_items) = ev_results {
-                for (rank_idx, e) in ev_items.into_iter().enumerate() {
-                    if !matches_kind_filter(e.kind, filter) {
-                        continue;
-                    }
-                    if !seen_paths.insert(e.path_norm.clone()) {
-                        continue;
-                    }
-                    let base = score_search_entry(&e, &q, alt_opt, false)
-                        .unwrap_or_else(|| 480 - (rank_idx as i32).min(240));
-                    let folder_bonus = if e.kind == EntryKind::Folder { 35 } else { 0 };
-                    let total = base + folder_bonus + bonus_for(&e.path_norm);
-                    candidates.push((total, e));
-                }
-            } else if let Ok(files) = self.files.read() {
-                // Local BFS fallback index
+            if let Ok(guard) = self.files.read()
+                && let Some(files) = guard.as_ref()
+            {
                 let pool_cap = limit.max(200);
+                let mut name_stack = [0u8; 256];
+                let mut name_overflow = String::new();
+                let mut cached_dir_id = NO_PARENT;
+                let mut cached_dir_raw = String::new();
+                let mut cached_dir_norm = String::new();
+
                 if sort == SearchSort::Relevance {
                     let mut top: Vec<(i32, usize, usize)> = Vec::with_capacity(pool_cap + 1);
-                    for (idx, e) in files.iter().enumerate() {
-                        if !matches_kind_filter(e.kind, filter) {
+                    for idx in 0..files.len() {
+                        let (parent_dir, name_off, name_len, flags, entry_drv) = files.hot_rec(idx);
+                        let is_dir = (flags & 1) != 0;
+                        let kind = if is_dir {
+                            EntryKind::Folder
+                        } else {
+                            EntryKind::File
+                        };
+                        if !matches_kind_filter(kind, filter) {
                             continue;
                         }
-                        if let Some(s) = score_search_entry(
-                            e,
-                            &q,
-                            alt_opt,
-                            single_char && !is_ext_or_wildcard && !has_path_or_spaces,
-                        ) {
-                            let folder_bonus = if e.kind == EntryKind::Folder { 35 } else { 0 };
-                            let total = s + folder_bonus + bonus_for(&e.path_norm);
-                            let cand = (total, e.name.len(), idx);
+                        if let Some(db) = drv_byte
+                            && entry_drv != db
+                        {
+                            continue;
+                        }
+                        let score_opt = if q.is_empty() {
+                            Some(300)
+                        } else {
+                            let raw_name = files.str_at(name_off, name_len);
+                            let name_norm =
+                                fold_name_into(raw_name, &mut name_stack, &mut name_overflow);
+                            // Fast path: match name first without even walking parent_dir unless needed.
+                            let dir_norm = if needs_dir_path {
+                                if parent_dir != cached_dir_id {
+                                    cached_dir_id = parent_dir;
+                                    files.write_dir_path(parent_dir, &mut cached_dir_raw);
+                                    cached_dir_norm = normalize_path_key(&cached_dir_raw);
+                                }
+                                cached_dir_norm.as_str()
+                            } else {
+                                ""
+                            };
+                            score_parts_with_alt(name_norm, dir_norm, "", &q, alt_opt, prefix_only)
+                        };
+                        if let Some(s) = score_opt {
+                            let folder_bonus = if is_dir { 35 } else { 0 };
+                            let cand = (s + folder_bonus, name_len as usize, idx);
                             insert_top_k(&mut top, cand, pool_cap);
                         }
                     }
-                    for (score, _, idx) in top {
-                        if let Some(e) = files.get(idx)
-                            && seen_paths.insert(e.path_norm.clone())
+                    for (base_score, _, idx) in top {
+                        if let Some(entry) = files.materialize(idx)
+                            && seen_paths.insert(entry.path_norm.clone())
                         {
-                            candidates.push((score, e.clone()));
+                            let total = base_score + bonus_for(&entry.path_norm);
+                            candidates.push((total, entry));
+                            file_hits_count += 1;
                         }
                     }
                 } else {
-                    // Explicit sort (Newest/Oldest/Name/Path/Size): collect matching pool (up to 4000) then sort faithfully!
                     let mut matched: Vec<(i32, usize)> = Vec::new();
-                    for (idx, e) in files.iter().enumerate() {
-                        if !matches_kind_filter(e.kind, filter) {
+                    for idx in 0..files.len() {
+                        let (parent_dir, name_off, name_len, flags, entry_drv) = files.hot_rec(idx);
+                        let is_dir = (flags & 1) != 0;
+                        let kind = if is_dir {
+                            EntryKind::Folder
+                        } else {
+                            EntryKind::File
+                        };
+                        if !matches_kind_filter(kind, filter) {
                             continue;
                         }
-                        if let Some(s) = score_search_entry(
-                            e,
-                            &q,
-                            alt_opt,
-                            single_char && !is_ext_or_wildcard && !has_path_or_spaces,
-                        ) {
-                            matched.push((s + bonus_for(&e.path_norm), idx));
+                        if let Some(db) = drv_byte
+                            && entry_drv != db
+                        {
+                            continue;
+                        }
+                        let score_opt = if q.is_empty() {
+                            Some(300)
+                        } else {
+                            let raw_name = files.str_at(name_off, name_len);
+                            let name_norm =
+                                fold_name_into(raw_name, &mut name_stack, &mut name_overflow);
+                            let dir_norm = if needs_dir_path {
+                                if parent_dir != cached_dir_id {
+                                    cached_dir_id = parent_dir;
+                                    files.write_dir_path(parent_dir, &mut cached_dir_raw);
+                                    cached_dir_norm = normalize_path_key(&cached_dir_raw);
+                                }
+                                cached_dir_norm.as_str()
+                            } else {
+                                ""
+                            };
+                            score_parts_with_alt(name_norm, dir_norm, "", &q, alt_opt, prefix_only)
+                        };
+                        if let Some(s) = score_opt {
+                            matched.push((s, idx));
                             if matched.len() >= 4000 {
                                 break;
                             }
                         }
                     }
-                    for (score, idx) in matched {
-                        if let Some(e) = files.get(idx)
-                            && seen_paths.insert(e.path_norm.clone())
+                    for (base_score, idx) in matched {
+                        if let Some(entry) = files.materialize(idx)
+                            && seen_paths.insert(entry.path_norm.clone())
                         {
-                            candidates.push((score, e.clone()));
+                            let total = base_score + bonus_for(&entry.path_norm);
+                            candidates.push((total, entry));
+                            file_hits_count += 1;
                         }
                     }
+                }
+            }
+
+            // If user explicitly targeted a drive/subpath (e.g. removable USB or deep dir) and
+            // compact index had few matches there, supplement with bounded live FindFirstFileExW scan.
+            if allow_live_drive_scan
+                && let Some(drv) = effective_drive
+                && file_hits_count < 20
+            {
+                let live_hits = live_scan_drive_for_query(
+                    drv,
+                    effective_query,
+                    &q,
+                    alt_opt,
+                    filter,
+                    limit.max(80),
+                );
+                for (rank_idx, e) in live_hits.into_iter().enumerate() {
+                    if !seen_paths.insert(e.path_norm.clone()) {
+                        continue;
+                    }
+                    let base = if q.is_empty() {
+                        480 - (rank_idx as i32).min(240)
+                    } else {
+                        score_search_entry(&e, &q, alt_opt, false)
+                            .unwrap_or_else(|| 440 - (rank_idx as i32).min(240))
+                    };
+                    let folder_bonus = if e.kind == EntryKind::Folder { 35 } else { 0 };
+                    candidates.push((base + folder_bonus + bonus_for(&e.path_norm), e));
                 }
             }
         }
@@ -622,44 +1742,167 @@ impl SearchIndex {
     }
 }
 
-fn query_everything_with_fallbacks(
-    trimmed: &str,
+/// Extracts an inline drive prefix like `d: query`, `d:`, or `e:\path\file`, falling back to `explicit_drive`.
+pub fn extract_drive_prefix(raw_query: &str, explicit_drive: Option<char>) -> (Option<char>, &str) {
+    let trimmed = raw_query.trim();
+    let b = trimmed.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let letter = (b[0] as char).to_ascii_uppercase();
+        if b.len() == 2 {
+            return (Some(letter), "");
+        }
+        if b[2].is_ascii_whitespace() {
+            return (Some(letter), trimmed[2..].trim());
+        }
+        if b[2] == b'\\' || b[2] == b'/' {
+            return (Some(letter), trimmed);
+        }
+    }
+    (
+        explicit_drive
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_uppercase()),
+        trimmed,
+    )
+}
+
+fn path_matches_drive(path_norm: &str, drive: char) -> bool {
+    let b = path_norm.as_bytes();
+    b.len() >= 3
+        && b[0].to_ascii_uppercase() == drive.to_ascii_uppercase() as u8
+        && b[1] == b':'
+        && b[2] == b'\\'
+}
+
+/// Bounded live `FindFirstFileExW` BFS fallback for a single drive (e.g. FAT32/exFAT USB not yet in the local index).
+fn live_scan_drive_for_query(
+    drive: char,
+    effective_query: &str,
+    q_norm: &str,
     alt_opt: Option<&str>,
     filter: SearchFilter,
-    sort: SearchSort,
-    fetch_cap: usize,
-) -> Option<Vec<SearchEntry>> {
-    let mut items = everything_ipc::query_everything(trimmed, filter, sort, fetch_cap, false)?;
-
-    // For single-token relevance queries that returned few filename matches, widen once to path match.
-    let single_non_path = !trimmed.contains(['\\', '/'])
-        && trimmed.split_whitespace().count() == 1
-        && !is_extension_or_wildcard_query(&normalize_search_text(trimmed));
-    if items.len() < 15 && single_non_path && trimmed.chars().count() >= 3
-        && let Some(path_items) =
-            everything_ipc::query_everything(trimmed, filter, sort, fetch_cap, true)
-    {
-        let mut have: HashSet<String> = items.iter().map(|e| e.path_norm.clone()).collect();
-        for extra in path_items {
-            if have.insert(extra.path_norm.clone()) {
-                items.push(extra);
-                if items.len() >= fetch_cap {
-                    break;
-                }
-            }
+    limit: usize,
+) -> Vec<SearchEntry> {
+    let drv = drive.to_ascii_uppercase();
+    let mut start_dir = format!("{drv}:\\");
+    if effective_query.contains(['\\', '/']) {
+        let candidate_raw = effective_query.replace('/', "\\");
+        let first_tok = candidate_raw.split_whitespace().next().unwrap_or("");
+        let p = Path::new(first_tok);
+        if p.is_dir() {
+            start_dir = first_tok.to_string();
+        } else if let Some(parent) = p.parent()
+            && parent.is_dir()
+        {
+            start_dir = parent.to_string_lossy().to_string();
         }
     }
 
-    // Automatic RU<->EN layout fallback when Everything found 0 matches on the original query.
-    if items.is_empty()
-        && let Some(alt) = alt_opt
-        && !trimmed.contains(['\\', '/'])
-        && let Some(alt_items) = everything_ipc::query_everything(alt, filter, sort, fetch_cap, false)
-    {
-        items = alt_items;
-    }
+    let deadline = Instant::now() + Duration::from_millis(120);
+    let max_visited = 15_000usize;
+    let mut visited = 0usize;
+    let mut queue: VecDeque<(String, u32)> = VecDeque::new();
+    queue.push_back((start_dir, 5));
+    let mut out = Vec::with_capacity(limit.min(128));
+    let single_char = q_norm.chars().count() == 1
+        && !is_extension_or_wildcard_query(q_norm)
+        && !q_norm.contains(['\\', '/']);
 
-    Some(items)
+    while let Some((dir, depth)) = queue.pop_front() {
+        if out.len() >= limit || visited >= max_visited || Instant::now() >= deadline || depth == 0
+        {
+            break;
+        }
+        let pattern = if dir.ends_with('\\') {
+            format!("{dir}*")
+        } else {
+            format!("{dir}\\*")
+        };
+        let wide = HSTRING::from(&pattern);
+        let mut data = WIN32_FIND_DATAW::default();
+        let handle = unsafe {
+            FindFirstFileExW(
+                PCWSTR(wide.as_ptr()),
+                FindExInfoBasic,
+                (&mut data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        let Ok(handle) = handle else {
+            continue;
+        };
+
+        loop {
+            if out.len() >= limit || visited >= max_visited || Instant::now() >= deadline {
+                break;
+            }
+            visited += 1;
+            let name_len = data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.cFileName.len());
+            if name_len > 0 {
+                let name = String::from_utf16_lossy(&data.cFileName[..name_len]);
+                if name != "." && name != ".." {
+                    let attrs = data.dwFileAttributes;
+                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                        let lower = normalize_search_text(&name);
+                        if !should_skip_name(&lower) {
+                            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                            let full_path = if dir.ends_with('\\') {
+                                format!("{dir}{name}")
+                            } else {
+                                format!("{dir}\\{name}")
+                            };
+                            if is_dir && depth > 1 {
+                                queue.push_back((full_path.clone(), depth - 1));
+                            }
+                            let kind = if is_dir {
+                                EntryKind::Folder
+                            } else {
+                                EntryKind::File
+                            };
+                            if matches_kind_filter(kind, filter) {
+                                let modified_ts = filetime_pair_to_unix_secs(data.ftLastWriteTime);
+                                let size_bytes = if is_dir {
+                                    0
+                                } else {
+                                    ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+                                };
+                                let path_norm = normalize_path_key(&full_path);
+                                let entry = SearchEntry {
+                                    name,
+                                    name_lower: lower,
+                                    path: full_path,
+                                    path_norm,
+                                    keywords_norm: String::new(),
+                                    kind,
+                                    modified_ts,
+                                    size_bytes,
+                                };
+                                if q_norm.is_empty()
+                                    || score_search_entry(&entry, q_norm, alt_opt, single_char)
+                                        .is_some()
+                                {
+                                    out.push(entry);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if unsafe { FindNextFileW(handle, &mut data).is_err() } {
+                break;
+            }
+        }
+        unsafe {
+            let _ = FindClose(handle);
+        }
+    }
+    out
 }
 
 fn matches_kind_filter(kind: EntryKind, filter: SearchFilter) -> bool {
@@ -766,9 +2009,29 @@ fn score_search_entry(
     alt: Option<&str>,
     prefix_only: bool,
 ) -> Option<i32> {
-    let s1 = score_entry_for_query(entry, q, prefix_only);
+    score_parts_with_alt(
+        &entry.name_lower,
+        &entry.path_norm,
+        &entry.keywords_norm,
+        q,
+        alt,
+        prefix_only,
+    )
+}
+
+fn score_parts_with_alt(
+    name_lower: &str,
+    path_or_dir_norm: &str,
+    keywords_norm: &str,
+    q: &str,
+    alt: Option<&str>,
+    prefix_only: bool,
+) -> Option<i32> {
+    let s1 = score_parts_for_query(name_lower, path_or_dir_norm, keywords_norm, q, prefix_only);
     let s2 = alt
-        .and_then(|a| score_entry_for_query(entry, a, prefix_only))
+        .and_then(|a| {
+            score_parts_for_query(name_lower, path_or_dir_norm, keywords_norm, a, prefix_only)
+        })
         .map(|s| s - 15);
     match (s1, s2) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -778,7 +2041,13 @@ fn score_search_entry(
     }
 }
 
-fn score_entry_for_query(entry: &SearchEntry, q: &str, prefix_only: bool) -> Option<i32> {
+fn score_parts_for_query(
+    name_lower: &str,
+    path_or_dir_norm: &str,
+    keywords_norm: &str,
+    q: &str,
+    prefix_only: bool,
+) -> Option<i32> {
     let q_slash = if q.contains('/') {
         q.replace('/', "\\")
     } else {
@@ -792,15 +2061,15 @@ fn score_entry_for_query(entry: &SearchEntry, q: &str, prefix_only: bool) -> Opt
         && !ext.contains(['\\', '*', '?', ' '])
         && ext.chars().all(|c| c.is_alphanumeric() || c == '_')
     {
-        return score_extension(&entry.name_lower, ext);
+        return score_extension(name_lower, ext);
     }
 
     // 2. Wildcard query (`*.png`, `*отчет*.docx`, `*.jp*g`)
     if q_ref.contains(['*', '?']) && !q_ref.contains(' ') && !q_ref.contains('\\') {
         if q_ref == "*.jpg" || q_ref == "*.jpeg" {
-            return score_extension(&entry.name_lower, "jpg");
+            return score_extension(name_lower, "jpg");
         }
-        return wildcard_match(&entry.name_lower, q_ref).then_some(760);
+        return wildcard_match(name_lower, q_ref).then_some(760);
     }
 
     // 3. Multi-token (spaces) or explicit path (`\` / `/`) query -> match all tokens across path + name + keywords
@@ -813,23 +2082,30 @@ fn score_entry_for_query(entry: &SearchEntry, q: &str, prefix_only: bool) -> Opt
                 && !ext.contains(['\\', '*', '?'])
                 && ext.chars().all(|c| c.is_alphanumeric() || c == '_')
             {
-                score_extension(&entry.name_lower, ext)
+                score_extension(name_lower, ext)
             } else if tok.contains(['*', '?']) {
-                if wildcard_match(&entry.name_lower, tok) {
+                if wildcard_match(name_lower, tok) {
                     Some(680)
-                } else if wildcard_match(&entry.path_norm, tok) {
+                } else if wildcard_match(path_or_dir_norm, tok) {
                     Some(520)
                 } else {
                     None
                 }
-            } else if let Some(ns) = score_single(&entry.name_lower, tok, false) {
+            } else if let Some(ns) = score_single(name_lower, tok, false) {
                 Some(ns + 80)
-            } else if !entry.keywords_norm.is_empty()
-                && let Some(ks) = score_keywords(&entry.keywords_norm, tok)
+            } else if !keywords_norm.is_empty()
+                && let Some(ks) = score_keywords(keywords_norm, tok)
             {
                 Some(ks + 40)
-            } else if let Some(pos) = entry.path_norm.find(tok) {
+            } else if let Some(pos) = path_or_dir_norm.find(tok) {
                 Some(460 - (pos.min(180) as i32))
+            } else if tok.contains('\\') {
+                let full_norm = if path_or_dir_norm.ends_with('\\') {
+                    format!("{path_or_dir_norm}{name_lower}")
+                } else {
+                    format!("{path_or_dir_norm}\\{name_lower}")
+                };
+                full_norm.find(tok).map(|pos| 460 - (pos.min(180) as i32))
             } else {
                 None
             };
@@ -839,16 +2115,16 @@ fn score_entry_for_query(entry: &SearchEntry, q: &str, prefix_only: bool) -> Opt
     }
 
     // 4. Single-token query: name > keywords/aliases > path substring (for >= 3 chars)
-    let mut best = score_single(&entry.name_lower, q_ref, prefix_only);
-    if !entry.keywords_norm.is_empty()
-        && let Some(ks) = score_keywords(&entry.keywords_norm, q_ref)
+    let mut best = score_single(name_lower, q_ref, prefix_only);
+    if !keywords_norm.is_empty()
+        && let Some(ks) = score_keywords(keywords_norm, q_ref)
     {
         best = Some(best.map_or(ks, |b| b.max(ks)));
     }
     if best.is_none()
         && !prefix_only
         && q_ref.chars().count() >= 3
-        && let Some(pos) = entry.path_norm.find(q_ref)
+        && let Some(pos) = path_or_dir_norm.find(q_ref)
     {
         best = Some(320 - (pos.min(180) as i32));
     }
@@ -1561,56 +2837,61 @@ fn friendly_aumid_name(aumid: &str) -> String {
 // Priority BFS Local File Indexer (FindFirstFileExW + LARGE_FETCH)
 // ============================================================================
 
-/// Fast priority-BFS local file indexer (fallback when Everything is stopped).
-/// Phase 1 completely indexes USERPROFILE user directories (depth 7);
-/// Phase 2 sweeps non-system drives `D:`..`Z:` breadth-first up to `max_entries`.
-fn scan_fast_local_files(max_entries: usize) -> Vec<SearchEntry> {
-    let mut out = Vec::with_capacity(16_384);
+/// Fast priority-BFS local file indexer into a flat SoA `parent_id` binary index.
+/// Phase 1 indexes USERPROFILE user directories (depth 7);
+/// Phase 2 sweeps all mounted non-system drives breadth-first up to `max_entries`.
+fn scan_fast_local_files(max_entries: usize) -> IndexBuilder {
+    let mut out = IndexBuilder::default();
 
     // Phase 1: Complete user profile folders first so Desktop/Downloads/Documents are never starved.
-    let mut user_queue: VecDeque<(String, u32)> = VecDeque::new();
+    let mut user_queue: VecDeque<(String, u32, u32)> = VecDeque::new();
     if let Ok(up) = std::env::var("USERPROFILE") {
         let base = PathBuf::from(up);
         for sub in ["Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music"] {
             let p = base.join(sub);
             if p.exists() {
-                user_queue.push_back((p.to_string_lossy().to_string(), 7));
+                let s = p.to_string_lossy().to_string();
+                let dir_id = out.intern_dir_path(&s);
+                user_queue.push_back((s, dir_id, 7));
             }
         }
     }
     bfs_scan_queue(&mut user_queue, max_entries, &mut out);
 
-    // Phase 2: Breadth-first across non-system local drives (D:, E:, F:, ...).
-    let mut drive_queue: VecDeque<(String, u32)> = VecDeque::new();
-    for letter in b'D'..=b'Z' {
-        let root = format!("{}:\\", letter as char);
-        if Path::new(&root).exists() {
-            drive_queue.push_back((root, 6));
+    // Phase 2: Breadth-first across all dynamically mounted non-system drives (D:, E:, F:, ...).
+    let mut drive_queue: VecDeque<(String, u32, u32)> = VecDeque::new();
+    for drv in list_available_drives() {
+        if drv.letter == 'C' {
+            continue;
         }
+        let root = format!("{}:\\", drv.letter);
+        let dir_id = out.intern_dir_path(&root);
+        drive_queue.push_back((root, dir_id, 6));
     }
     bfs_scan_queue(&mut drive_queue, max_entries, &mut out);
     out
 }
 
 fn bfs_scan_queue(
-    queue: &mut VecDeque<(String, u32)>,
+    queue: &mut VecDeque<(String, u32, u32)>,
     max_entries: usize,
-    out: &mut Vec<SearchEntry>,
+    out: &mut IndexBuilder,
 ) {
-    while let Some((dir, depth)) = queue.pop_front() {
+    while let Some((dir, dir_id, depth)) = queue.pop_front() {
         if out.len() >= max_entries || depth == 0 {
             break;
         }
-        scan_dir_win32(&dir, depth, max_entries, queue, out);
+        scan_dir_win32(&dir, dir_id, depth, max_entries, queue, out);
     }
 }
 
 fn scan_dir_win32(
     dir: &str,
+    dir_id: u32,
     depth: u32,
     max_entries: usize,
-    queue: &mut VecDeque<(String, u32)>,
-    out: &mut Vec<SearchEntry>,
+    queue: &mut VecDeque<(String, u32, u32)>,
+    out: &mut IndexBuilder,
 ) {
     let pattern = if dir.ends_with('\\') {
         format!("{dir}*")
@@ -1635,6 +2916,14 @@ fn scan_dir_win32(
         return;
     };
 
+    let drive_upper = dir
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|b| b.is_ascii_alphabetic())
+        .map(|b| b.to_ascii_uppercase())
+        .unwrap_or(0);
+
     loop {
         if out.len() >= max_entries {
             break;
@@ -1653,34 +2942,28 @@ fn scan_dir_win32(
                     let lower = normalize_search_text(&name);
                     if !should_skip_name(&lower) {
                         let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                        let full_path = if dir.ends_with('\\') {
-                            format!("{dir}{name}")
-                        } else {
-                            format!("{dir}\\{name}")
-                        };
                         let modified_ts = filetime_pair_to_unix_secs(data.ftLastWriteTime);
                         let size_bytes = if is_dir {
                             0
                         } else {
                             ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
                         };
-                        let path_norm = normalize_path_key(&full_path);
-                        out.push(SearchEntry {
-                            name,
-                            name_lower: lower,
-                            path: full_path.clone(),
-                            path_norm,
-                            keywords_norm: String::new(),
-                            kind: if is_dir {
-                                EntryKind::Folder
-                            } else {
-                                EntryKind::File
-                            },
+                        out.push_entry(
+                            dir_id,
+                            drive_upper,
+                            &name,
+                            is_dir,
                             modified_ts,
                             size_bytes,
-                        });
+                        );
                         if is_dir && depth > 1 {
-                            queue.push_back((full_path, depth - 1));
+                            let child_dir_id = out.push_dir_segment(dir_id, &name, drive_upper);
+                            let full_path = if dir.ends_with('\\') {
+                                format!("{dir}{name}")
+                            } else {
+                                format!("{dir}\\{name}")
+                            };
+                            queue.push_back((full_path, child_dir_id, depth - 1));
                         }
                     }
                 }
@@ -1766,23 +3049,40 @@ fn load_windows_recent_mru() -> HashMap<String, (String, u64)> {
     map
 }
 
-fn entry_from_existing_path(path: &str, mtime: u64) -> Option<SearchEntry> {
-    let p = Path::new(path);
-    let meta = std::fs::metadata(p).ok()?;
-    let is_dir = meta.is_dir();
+/// Builds a `SearchEntry` directly from a cached path string with zero disk I/O
+/// (avoids stalling the UI thread on sleeping HDDs or disconnected shares).
+fn entry_from_cached_path(path: &str, mtime: u64) -> Option<SearchEntry> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
     let name = p
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string)
-        .unwrap_or_else(|| path.to_string());
-    let size = if is_dir { 0 } else { meta.len() };
+        .unwrap_or_else(|| trimmed.to_string());
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let kind = if trimmed.starts_with("shell:") || trimmed.starts_with("ms-settings:") {
+        EntryKind::App
+    } else if trimmed.ends_with('\\') || trimmed.ends_with('/') || ext.is_empty() {
+        EntryKind::Folder
+    } else if matches!(ext.as_str(), "lnk" | "exe" | "url" | "appref-ms" | "msc" | "cpl") {
+        EntryKind::App
+    } else {
+        EntryKind::File
+    };
     Some(SearchEntry::new(
         name,
-        path.to_string(),
+        trimmed.to_string(),
         "",
-        if is_dir { EntryKind::Folder } else { EntryKind::File },
+        kind,
         mtime,
-        size,
+        0,
     ))
 }
 
@@ -1800,16 +3100,14 @@ fn collect_quick_folders(ru: bool) -> Vec<SearchEntry> {
         ];
         for (sub, label) in user_dirs {
             let p = base.join(sub);
-            if p.exists() {
-                out.push(SearchEntry::new(
-                    label.to_string(),
-                    p.to_string_lossy().to_string(),
-                    sub,
-                    EntryKind::Folder,
-                    0,
-                    0,
-                ));
-            }
+            out.push(SearchEntry::new(
+                label.to_string(),
+                p.to_string_lossy().to_string(),
+                sub,
+                EntryKind::Folder,
+                0,
+                0,
+            ));
         }
         out.push(SearchEntry::new(
             if ru { "Профиль пользователя" } else { "User profile" }.to_string(),
@@ -1840,17 +3138,21 @@ fn collect_quick_folders(ru: bool) -> Vec<SearchEntry> {
             0,
         ));
     }
-    // Local drives C:\ .. Z:\
-    for letter in b'C'..=b'Z' {
-        let root = format!("{}:\\", letter as char);
-        if Path::new(&root).exists() {
-            let label = if ru {
-                format!("Диск ({}:)", letter as char)
+    // Dynamic drives via Win32 bitmask (zero synchronous disk stat / Path::exists).
+    for drv in list_available_drives() {
+        let root = format!("{}:\\", drv.letter);
+        let label = if ru {
+            if drv.removable {
+                format!("Съёмный диск ({}:)", drv.letter)
             } else {
-                format!("Local Disk ({}:)", letter as char)
-            };
-            out.push(SearchEntry::new(label, root, "", EntryKind::Folder, 0, 0));
-        }
+                format!("Диск ({}:)", drv.letter)
+            }
+        } else if drv.removable {
+            format!("Removable ({}:)", drv.letter)
+        } else {
+            format!("Local Disk ({}:)", drv.letter)
+        };
+        out.push(SearchEntry::new(label, root, "", EntryKind::Folder, 0, 0));
     }
     // Top-level Start Menu Programs folders (like Open-Shell / StartAllBack)
     let mut seen_names: HashSet<String> = out.iter().map(|e| e.name_lower.clone()).collect();
@@ -1961,19 +3263,44 @@ fn collect_system_tools_list(ru: bool) -> Vec<SearchEntry> {
     ];
     let mut out = Vec::with_capacity(tools.len());
     for (name_ru, name_en, path) in tools {
-        if path.starts_with("ms-settings:") || Path::new(path).exists() {
-            let label = if ru { *name_ru } else { *name_en };
-            out.push(SearchEntry::new(
-                label.to_string(),
-                path.clone(),
-                &format!("{name_ru}|{name_en}"),
-                EntryKind::App,
-                0,
-                0,
-            ));
-        }
+        let label = if ru { *name_ru } else { *name_en };
+        out.push(SearchEntry::new(
+            label.to_string(),
+            path.clone(),
+            &format!("{name_ru}|{name_en}"),
+            EntryKind::App,
+            0,
+            0,
+        ));
     }
     out
+}
+
+fn default_start_layout_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local)
+            .join("TaskbarFlow")
+            .join("start_layout.json")
+    } else {
+        std::env::temp_dir().join("taskbarflow_start_layout.json")
+    }
+}
+
+fn load_start_layout_file(path: &Path) -> Option<Vec<StartTileItem>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_start_layout_file(path: &Path, items: &[StartTileItem]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(items) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, path).or_else(|_| std::fs::write(path, &json));
+        }
+    }
 }
 
 fn default_frecency_path() -> PathBuf {
@@ -2011,7 +3338,7 @@ fn prune_frecency_map(map: &mut HashMap<String, FrecencyRecord>, keep: usize) {
         .iter()
         .map(|(k, v)| (k.clone(), compute_frecency_bonus(v, now)))
         .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.1));
     for (k, _) in ranked.into_iter().skip(keep) {
         map.remove(&k);
     }
@@ -2263,15 +3590,17 @@ mod tests {
     use super::*;
 
     fn test_index(apps: Vec<SearchEntry>, files: Vec<SearchEntry>) -> SearchIndex {
+        let pid = std::process::id();
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
         SearchIndex {
             apps: Arc::new(RwLock::new(apps)),
-            files: Arc::new(RwLock::new(files)),
-            pinned_tiles: Arc::new(RwLock::new(Vec::new())),
+            files: Arc::new(RwLock::new(Some(MmapFileIndex::from_entries(files)))),
+            index_file_path: Arc::new(base.join(format!("tf_test_idx_{pid}.bin"))),
+            tile_items: Arc::new(RwLock::new(Vec::new())),
+            layout_path: Arc::new(base.join(format!("tf_test_layout_{pid}.json"))),
             recent_mru: Arc::new(RwLock::new(HashMap::new())),
             frecency: Arc::new(RwLock::new(HashMap::new())),
-            frecency_path: Arc::new(
-                std::env::temp_dir().join(format!("tf_test_frec_{}.json", std::process::id())),
-            ),
+            frecency_path: Arc::new(base.join(format!("tf_test_frec_{pid}.json"))),
             query_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -2309,11 +3638,11 @@ mod tests {
                 ),
             ],
         );
-        let r1 = idx.query_uncached("отчет", SearchFilter::All, SearchSort::Relevance, 10, false);
+        let r1 = idx.query_uncached("отчет", SearchFilter::All, SearchSort::Relevance, None, 10, false);
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].name, "Отчёт 2026.docx");
 
-        let r2 = idx.query_uncached("ёлка", SearchFilter::All, SearchSort::Relevance, 10, false);
+        let r2 = idx.query_uncached("ёлка", SearchFilter::All, SearchSort::Relevance, None, 10, false);
         assert_eq!(r2.len(), 1);
         assert_eq!(r2[0].name, "Елка.png");
 
@@ -2321,6 +3650,7 @@ mod tests {
             "учеба отчет 2026",
             SearchFilter::All,
             SearchSort::Relevance,
+            None,
             10,
             false,
         );
@@ -2368,7 +3698,7 @@ mod tests {
 
         // App alias lookup works both RU & EN
         assert_eq!(
-            idx.query_uncached("calc", SearchFilter::Apps, SearchSort::Relevance, 10, false)[0]
+            idx.query_uncached("calc", SearchFilter::Apps, SearchSort::Relevance, None, 10, false)[0]
                 .name,
             "Калькулятор"
         );
@@ -2377,6 +3707,7 @@ mod tests {
                 "калькулятор",
                 SearchFilter::Apps,
                 SearchSort::Relevance,
+                None,
                 10,
                 false
             )[0]
@@ -2385,27 +3716,35 @@ mod tests {
         );
 
         // `.jpg` matches both `.jpg` and `.jpeg`
-        let jpgs = idx.query_uncached(".jpg", SearchFilter::Files, SearchSort::Size, 10, false);
+        let jpgs = idx.query_uncached(".jpg", SearchFilter::Files, SearchSort::Size, None, 10, false);
         assert_eq!(jpgs.len(), 2);
         assert_eq!(jpgs[0].name, "a_large.jpeg");
         assert_eq!(jpgs[1].name, "z_small.jpg");
 
         // Oldest vs Newest
-        let oldest = idx.query_uncached("*.jp*g", SearchFilter::Files, SearchSort::Oldest, 10, false);
+        let oldest = idx.query_uncached("*.jp*g", SearchFilter::Files, SearchSort::Oldest, None, 10, false);
         assert_eq!(oldest[0].name, "z_small.jpg");
-        let newest = idx.query_uncached("*.jp*g", SearchFilter::Files, SearchSort::Newest, 10, false);
+        let newest = idx.query_uncached("*.jp*g", SearchFilter::Files, SearchSort::Newest, None, 10, false);
         assert_eq!(newest[0].name, "a_large.jpeg");
 
         // Name & Path sort
-        let by_name = idx.query_uncached(".jpg", SearchFilter::Files, SearchSort::Name, 10, false);
+        let by_name = idx.query_uncached(".jpg", SearchFilter::Files, SearchSort::Name, None, 10, false);
         assert_eq!(by_name[0].name, "a_large.jpeg");
-        let by_path = idx.query_uncached(".jpg", SearchFilter::Files, SearchSort::Path, 10, false);
+        let by_path = idx.query_uncached(".jpg", SearchFilter::Files, SearchSort::Path, None, 10, false);
         assert_eq!(by_path[0].path, r"C:\Images\a_large.jpeg");
 
         // Folders filter
-        let dirs = idx.query_uncached("photo", SearchFilter::Folders, SearchSort::Relevance, 10, false);
+        let dirs = idx.query_uncached("photo", SearchFilter::Folders, SearchSort::Relevance, None, 10, false);
         assert_eq!(dirs.len(), 1);
         assert_eq!(dirs[0].kind, EntryKind::Folder);
+
+        // Drive-scoped filter (both explicit and inline `d: ...`)
+        let d_only = idx.query_uncached(".jpg", SearchFilter::Files, SearchSort::Relevance, Some('D'), 10, false);
+        assert_eq!(d_only.len(), 1);
+        assert_eq!(d_only[0].name, "z_small.jpg");
+        let c_inline = idx.query_uncached("c: .jpg", SearchFilter::Files, SearchSort::Relevance, None, 10, false);
+        assert_eq!(c_inline.len(), 1);
+        assert_eq!(c_inline[0].name, "a_large.jpeg");
     }
 
     #[test]
@@ -2442,7 +3781,7 @@ mod tests {
                 orig_path: r"D:\Work\report_b.docx".to_string(),
             },
         );
-        let res = idx.query_uncached("report", SearchFilter::Files, SearchSort::Relevance, 10, false);
+        let res = idx.query_uncached("report", SearchFilter::Files, SearchSort::Relevance, None, 10, false);
         assert_eq!(res[0].name, "report_b.docx");
     }
 
@@ -2483,7 +3822,7 @@ mod tests {
             ));
         }
         let idx = test_index(apps, files);
-        let res = idx.query_uncached("1", SearchFilter::All, SearchSort::Relevance, 10, false);
+        let res = idx.query_uncached("1", SearchFilter::All, SearchSort::Relevance, None, 10, false);
         assert_eq!(res.len(), 3);
         assert_eq!(res[0].name, "1Password");
         assert_eq!(res[1].name, "Formula 1");
@@ -2523,14 +3862,14 @@ mod tests {
     }
 
     #[test]
-    fn live_apps_folder_and_everything_ipc_integration() {
+    fn live_apps_folder_and_views_integration() {
         let _com = ComStaGuard::enter();
         let apps = scan_all_apps();
         assert!(!apps.is_empty(), "scan_all_apps must return installed apps");
 
         let idx = test_index(apps, Vec::new());
         for q in ["калькулятор", "calc", "блокнот", "notepad", "параметры", "диспетчер задач"] {
-            let hits = idx.query_uncached(q, SearchFilter::Apps, SearchSort::Relevance, 10, false);
+            let hits = idx.query_uncached(q, SearchFilter::Apps, SearchSort::Relevance, None, 10, false);
             assert!(!hits.is_empty(), "expected app match for query `{q}`");
         }
 
@@ -2541,21 +3880,61 @@ mod tests {
                 assert!(!list.is_empty(), "view {view:?} should not be empty");
             }
         }
+    }
 
-        // Live Everything IPC check when Everything is running on the host machine.
-        if everything_ipc::is_everything_available() {
-            let pngs = idx.query_filtered("*.png", SearchFilter::Files, SearchSort::Newest, 20);
-            assert!(!pngs.is_empty(), "Everything IPC should find *.png files");
-            assert!(pngs.iter().all(|e| e.kind == EntryKind::File));
-            assert!(pngs.windows(2).all(|w| w[0].modified_ts >= w[1].modified_ts));
+    #[test]
+    fn custom_pins_folders_and_drive_prefix_work() {
+        assert_eq!(extract_drive_prefix("d: отчет", None), (Some('D'), "отчет"));
+        assert_eq!(extract_drive_prefix("e:\\Work\\a.txt", None), (Some('E'), "e:\\Work\\a.txt"));
+        assert_eq!(extract_drive_prefix("notes", Some('f')), (Some('F'), "notes"));
+        assert!(!list_available_drives().is_empty());
 
-            let dot_png = idx.query_filtered(".png", SearchFilter::Files, SearchSort::Size, 20);
-            assert!(!dot_png.is_empty(), "Everything IPC should resolve .png shorthand");
-            assert!(dot_png.windows(2).all(|w| w[0].size_bytes >= w[1].size_bytes));
+        let idx = test_index(vec![], vec![]);
+        let a = PinnedTile {
+            name: "App A".to_string(),
+            target: r"C:\Apps\A.exe".to_string(),
+            icon_path: r"C:\Apps\A.exe".to_string(),
+            is_uri: false,
+        };
+        let b = PinnedTile {
+            name: "App B".to_string(),
+            target: r"C:\Apps\B.exe".to_string(),
+            icon_path: r"C:\Apps\B.exe".to_string(),
+            is_uri: false,
+        };
+        assert!(idx.pin_app(a.clone()));
+        assert!(!idx.pin_app(a.clone())); // duplicate rejected
+        assert!(idx.pin_app(b.clone()));
+        assert!(idx.is_pinned(&a.target));
 
-            let dirs = idx.query_filtered("Windows", SearchFilter::Folders, SearchSort::Name, 20);
-            assert!(!dirs.is_empty(), "Everything IPC folder: filter should find folders");
-            assert!(dirs.iter().all(|e| e.kind == EntryKind::Folder));
-        }
+        let fid = idx.merge_tiles_into_folder(0, 1, "Work").expect("merge should create folder");
+        assert_eq!(idx.tile_items().len(), 1);
+        assert!(idx.rename_folder(&fid, "Dev".to_string()));
+        assert!(idx.remove_from_folder(&fid, &a.target, true));
+        assert_eq!(idx.tile_items().len(), 2);
+        assert!(idx.reorder_tile(0, 1));
+        assert!(idx.ungroup_folder(&fid));
+        assert_eq!(idx.tile_items().len(), 2);
+        assert!(idx.unpin_app(&b.target));
+        assert!(!idx.is_pinned(&b.target));
+
+        // Verify real on-disk TFIX0001 binary + Win32 MapViewOfFile roundtrip + idle unmap.
+        let tmp_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("tf_mmap_test_{}.bin", std::process::id()));
+        let mut builder = IndexBuilder::default();
+        let d_id = builder.intern_dir_path(r"D:\Учёба\2026");
+        builder.push_entry(d_id, b'D', "Отчёт.docx", false, 1_767_225_600, 42_000);
+        let raw = builder.finish_bytes();
+        std::fs::write(&tmp_bin, &raw).expect("write test bin");
+        let mapped = MmapFileIndex::map_file(&tmp_bin).expect("map_file");
+        assert_eq!(mapped.len(), 1);
+        let mat = mapped.materialize(0).expect("materialize");
+        assert_eq!(mat.name, "Отчёт.docx");
+        assert_eq!(mat.path, r"D:\Учёба\2026\Отчёт.docx");
+        assert_eq!(mat.size_bytes, 42_000);
+        assert_eq!(mat.modified_ts, 1_767_225_600);
+        drop(mapped);
+        let _ = std::fs::remove_file(&tmp_bin);
     }
 }

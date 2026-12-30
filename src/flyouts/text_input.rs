@@ -1,4 +1,3 @@
-use std::ffi::c_void;
 use std::time::Instant;
 use windows::Win32::Foundation::{GlobalFree, HANDLE};
 use windows::Win32::System::DataExchange::{
@@ -38,7 +37,7 @@ impl TextInputState {
     }
 
     pub fn is_caret_visible(&self) -> bool {
-        (self.blink_at.elapsed().as_millis() / 530) % 2 == 0
+        (self.blink_at.elapsed().as_millis() / 530).is_multiple_of(2)
     }
 
     pub fn char_len(&self) -> usize {
@@ -339,7 +338,7 @@ pub fn get_clipboard_text() -> Option<String> {
             if handle.is_invalid() {
                 return None;
             }
-            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0 as *mut c_void);
+            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
             let ptr = GlobalLock(hmem) as *const u16;
             if ptr.is_null() {
                 return None;

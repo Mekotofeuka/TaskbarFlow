@@ -3,7 +3,8 @@ use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign};
 use crate::win32_api::{self, TaskbarButtonInfo};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LocalFree, POINT, RECT,
     WPARAM,
@@ -17,6 +18,7 @@ use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
 };
@@ -35,13 +37,65 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenuEx, WM_CANCELMODE, WM_CLOSE, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_VISIBLE, WindowFromPoint,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::core::{BOOL, HRESULT, HSTRING, PCSTR, PCWSTR, PWSTR};
 
 const CARD_W: i32 = 228;
 const CARD_H: i32 = 166;
 const CARD_GAP: i32 = 10;
 const PAD: i32 = 12;
 const HEADER_H: i32 = 30;
+const TOOLTIP_H: i32 = 34;
+const PEEK_HOVER_DELAY: Duration = Duration::from_millis(120);
+
+type DwmpActivateLivePreviewFn = unsafe extern "system" fn(
+    u32,
+    HWND,
+    HWND,
+    u32,
+    usize,
+    usize,
+) -> HRESULT;
+
+static LIVE_PREVIEW_FN: OnceLock<Option<DwmpActivateLivePreviewFn>> = OnceLock::new();
+static LIVE_PREVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn dwmp_activate_live_preview() -> Option<DwmpActivateLivePreviewFn> {
+    *LIVE_PREVIEW_FN.get_or_init(|| unsafe {
+        let name = windows::core::w!("dwmapi.dll");
+        let hmod = GetModuleHandleW(name).or_else(|_| LoadLibraryW(name)).ok()?;
+        let proc = GetProcAddress(hmod, PCSTR(113 as *const u8))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            DwmpActivateLivePreviewFn,
+        >(proc))
+    })
+}
+
+/// Activates native Windows DWM Aero Peek for `target_hwnd`, keeping `caller_hwnd` (the preview strip) on top.
+pub fn activate_live_preview(target_hwnd: HWND, caller_hwnd: HWND) {
+    if target_hwnd.is_invalid() || !win32_api::is_valid_window(target_hwnd) {
+        return;
+    }
+    if let Some(f) = dwmp_activate_live_preview() {
+        // SAFETY: Ordinal #113 in dwmapi.dll (DwmpActivateLivePreview); Win64 caller-clean ABI safely passes 0 for reserved args 5..6.
+        let hr = unsafe { f(1, target_hwnd, caller_hwnd, 1, 0, 0) };
+        if hr.is_ok() {
+            LIVE_PREVIEW_ACTIVE.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Deactivates DWM Aero Peek if currently active (idempotent and safe from any cleanup/recovery path).
+pub fn deactivate_live_preview() {
+    if !LIVE_PREVIEW_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(f) = dwmp_activate_live_preview() {
+        unsafe {
+            let _ = f(0, HWND::default(), HWND::default(), 1, 0, 0);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PreviewWindowItem {
@@ -54,10 +108,13 @@ pub struct PreviewWindowItem {
 
 pub struct PreviewState {
     pub group_label: String,
+    pub tooltip_label: Option<String>,
     pub anchor_rect: RECT,
     pub items: Vec<PreviewWindowItem>,
     pub hover_idx: Option<usize>,
     pub hover_close: Option<usize>,
+    pub peek_hwnd: Option<HWND>,
+    pub peek_pending: Option<(HWND, Instant)>,
     pub window_rect: RECT,
 }
 
@@ -65,15 +122,78 @@ impl PreviewState {
     pub fn empty() -> Self {
         Self {
             group_label: String::new(),
+            tooltip_label: None,
             anchor_rect: RECT::default(),
             items: Vec::new(),
             hover_idx: None,
             hover_close: None,
+            peek_hwnd: None,
+            peek_pending: None,
             window_rect: RECT::default(),
         }
     }
 
+    pub fn is_tooltip_only(&self) -> bool {
+        self.tooltip_label.is_some() && self.items.is_empty()
+    }
+
+    pub fn has_content(&self) -> bool {
+        !self.items.is_empty() || self.tooltip_label.is_some()
+    }
+
+    pub fn clear_peek(&mut self) {
+        self.peek_pending = None;
+        self.peek_hwnd = None;
+        deactivate_live_preview();
+    }
+
+    /// Drives Aero Peek activation when hovering a preview card (120ms initial dwell, instant switch between cards).
+    pub fn sync_live_peek(&mut self, host_hwnd: HWND) {
+        if self.is_tooltip_only() || self.hover_close.is_some() {
+            self.clear_peek();
+            return;
+        }
+        let target = self.hover_idx.and_then(|i| self.items.get(i)).map(|it| it.hwnd);
+        match target {
+            Some(hwnd) => {
+                if self.peek_hwnd == Some(hwnd) {
+                    self.peek_pending = None;
+                    return;
+                }
+                // Once Aero Peek is active, switching to a sibling window card is instantaneous (0ms).
+                if self.peek_hwnd.is_some() {
+                    self.peek_pending = None;
+                    activate_live_preview(hwnd, host_hwnd);
+                    self.peek_hwnd = Some(hwnd);
+                    return;
+                }
+                match self.peek_pending {
+                    Some((ph, since)) if ph == hwnd => {
+                        if since.elapsed() >= PEEK_HOVER_DELAY {
+                            self.peek_pending = None;
+                            activate_live_preview(hwnd, host_hwnd);
+                            self.peek_hwnd = Some(hwnd);
+                        }
+                    }
+                    _ => {
+                        self.peek_pending = Some((hwnd, Instant::now()));
+                    }
+                }
+            }
+            None => self.clear_peek(),
+        }
+    }
+
+    pub fn clear_hover(&mut self) -> bool {
+        let changed = self.hover_idx.is_some() || self.hover_close.is_some();
+        self.hover_idx = None;
+        self.hover_close = None;
+        self.clear_peek();
+        changed
+    }
+
     pub fn unregister_all(&mut self) {
+        self.clear_peek();
         for item in &mut self.items {
             if item.thumb_handle != 0 {
                 // SAFETY: Releases DWM thumbnail handle previously created by DwmRegisterThumbnail.
@@ -85,6 +205,43 @@ impl PreviewState {
         }
     }
 
+    pub fn load_tooltip(
+        &mut self,
+        raw_label: String,
+        anchor_rect: RECT,
+        work_area: RECT,
+        renderer: &FlyoutRenderer,
+    ) -> Option<RECT> {
+        self.unregister_all();
+        self.items.clear();
+        let clean = normalize_taskbar_button_label(&raw_label);
+        if clean.is_empty() {
+            self.tooltip_label = None;
+            return None;
+        }
+        let text_w = renderer.measure_text_x(&clean, clean.chars().count(), FontKind::Sm);
+        let total_w = (text_w.ceil() as i32 + 28).clamp(64, 280);
+        let total_h = TOOLTIP_H;
+        let cx = (anchor_rect.left + anchor_rect.right) / 2;
+        let x = (cx - total_w / 2).clamp(
+            work_area.left + 8,
+            (work_area.right - total_w - 8).max(work_area.left + 8),
+        );
+        let y = (anchor_rect.top - total_h - 8).max(work_area.top + 8);
+        self.group_label = raw_label;
+        self.tooltip_label = Some(clean);
+        self.anchor_rect = anchor_rect;
+        self.hover_idx = None;
+        self.hover_close = None;
+        self.window_rect = RECT {
+            left: x,
+            top: y,
+            right: x + total_w,
+            bottom: y + total_h,
+        };
+        Some(self.window_rect)
+    }
+
     pub fn load_for_group(
         &mut self,
         host_hwnd: HWND,
@@ -93,6 +250,7 @@ impl PreviewState {
         work_area: RECT,
     ) -> Option<RECT> {
         self.unregister_all();
+        self.tooltip_label = None;
         let windows = find_windows_for_taskbar_button(&label);
         if windows.is_empty() {
             self.items.clear();
@@ -209,6 +367,15 @@ impl PreviewState {
 
     pub fn render(&self, r: &mut FlyoutRenderer, cfg: &Config) {
         let pal = r.palette(cfg);
+        if let Some(tip) = &self.tooltip_label
+            && self.items.is_empty()
+        {
+            let w = (self.window_rect.right - self.window_rect.left) as f32;
+            let h = (self.window_rect.bottom - self.window_rect.top) as f32;
+            r.stroke_rounded_rect(0.5, 0.5, w - 1.0, h - 1.0, 11.0, 1.0, pal.border);
+            r.draw_text(tip, 12.0, 0.0, w - 24.0, h, FontKind::Sm, TextAlign::Center, pal.text);
+            return;
+        }
         for (i, item) in self.items.iter().enumerate() {
             let cx = (PAD + (i as i32) * (CARD_W + CARD_GAP)) as f32;
             let cy = PAD as f32;
@@ -306,15 +473,17 @@ impl PreviewState {
             && !middle
             && self.items.get(i).is_some()
         {
+            self.clear_peek();
             return PreviewClickResult::CloseIndex(i);
         }
         if let Some(i) = self.hover_idx
-            && let Some(item) = self.items.get(i)
+            && let Some(target_hwnd) = self.items.get(i).map(|it| it.hwnd)
         {
+            self.clear_peek();
             if middle {
                 return PreviewClickResult::CloseIndex(i);
             }
-            activate_target_window(item.hwnd);
+            activate_target_window(target_hwnd);
             return PreviewClickResult::Activated;
         }
         PreviewClickResult::None
@@ -509,7 +678,7 @@ pub fn is_point_on_taskbar_surface(sx: i32, sy: i32) -> bool {
     }
 }
 
-/// Pure in-memory hit-test against background-cached `MSTaskListWClass` buttons (zero COM/IPC).
+/// Pure in-memory hit-test against background-cached `MSTaskListWClass` buttons (running windows only).
 pub fn find_taskbar_button_at(
     buttons: &[TaskbarButtonInfo],
     sx: i32,
@@ -521,6 +690,17 @@ pub fn find_taskbar_button_at(
             && sx < b.rect.right
             && sy >= b.rect.top
             && sy < b.rect.bottom
+    })
+}
+
+/// Pure in-memory hit-test against ALL taskbar buttons (both running apps and unlaunched pinned icons).
+pub fn find_any_taskbar_button_at(
+    buttons: &[TaskbarButtonInfo],
+    sx: i32,
+    sy: i32,
+) -> Option<&TaskbarButtonInfo> {
+    buttons.iter().find(|b| {
+        sx >= b.rect.left && sx < b.rect.right && sy >= b.rect.top && sy < b.rect.bottom
     })
 }
 
@@ -1087,7 +1267,7 @@ mod tests {
     fn exe_match_does_not_leak_unrelated_windows_with_matching_title_word() {
         let windows = vec![
             PreviewWindowItem {
-                hwnd: HWND(1 as *mut _),
+                hwnd: HWND(std::ptr::dangling_mut()),
                 title: "T3MAIN / TaskbarFlow: лаг Пуска, скролл поиска".to_string(),
                 exe_path: r"C:\Apps\T3 Code (Nightly).exe".to_string(),
                 thumb_handle: 0,
@@ -1167,7 +1347,7 @@ mod tests {
         st.anchor_rect = RECT { left: 400, top: 1040, right: 448, bottom: 1080 };
         st.items = vec![
             PreviewWindowItem {
-                hwnd: HWND(1 as *mut _),
+                hwnd: HWND(std::ptr::dangling_mut()),
                 title: "First".into(),
                 exe_path: String::new(),
                 thumb_handle: 0,

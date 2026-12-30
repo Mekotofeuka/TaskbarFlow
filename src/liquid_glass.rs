@@ -1361,6 +1361,19 @@ pub struct FlyoutBackdropCache {
     last_cfg_sig: u64,
 }
 
+impl FlyoutBackdropCache {
+    /// Releases all retained pixel buffers back to the OS allocator when flyouts are idle.
+    pub fn release_buffers(&mut self) {
+        self.src = Vec::new();
+        self.wp_buf = Vec::new();
+        self.half_a = Vec::new();
+        self.half_b = Vec::new();
+        self.wp_valid = false;
+        self.last_hash = 0;
+        self.last_dims = (0, 0);
+    }
+}
+
 /// Computes a config signature for flyout backdrop caching so callers can reuse rendered frames.
 pub fn flyout_cfg_sig(cfg: &Config, radius: i32) -> u64 {
     let is_dark = cfg.ui_theme == UiTheme::Dark;

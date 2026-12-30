@@ -14,6 +14,7 @@
 
 use crate::display_mgr::tray_bgra_to_premul_overlay_into;
 use crate::win32_api;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -42,8 +43,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    AccessibleObjectFromWindow, CUIAutomation, IAccessible, IUIAutomation,
-    IUIAutomationInvokePattern, TreeScope_Descendants, UIA_InvokePatternId,
+    AccessibleObjectFromWindow, CUIAutomation, HWINEVENTHOOK, IAccessible, IUIAutomation,
+    IUIAutomationInvokePattern, SetWinEventHook, TreeScope_Descendants, UIA_InvokePatternId,
+    UnhookWinEvent,
 };
 use windows::Win32::UI::Controls::{
     TB_BUTTONCOUNT, TB_GETBUTTON, TB_GETITEMRECT, TBSTATE_HIDDEN, WM_MOUSELEAVE,
@@ -51,14 +53,16 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BM_CLICK, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT,
+    DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_SHOW, EnumChildWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT,
     GWL_EXSTYLE, GWLP_USERDATA, GetMessagePos, GetMessageW, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic,
     IsWindowVisible, KillTimer, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MSG, OBJID_CLIENT,
     PW_RENDERFULLCONTENT, PostMessageW, PostQuitMessage, RegisterClassW, SC_MINIMIZE, SW_HIDE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU,
+    ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CANCELMODE,
+    WM_CLOSE, WM_CONTEXTMENU,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
@@ -73,12 +77,20 @@ const WM_STOP_THREAD: u32 = WM_APP + 3;
 const WM_HOVER_REDRAW: u32 = WM_APP + 5;
 const WM_TRAY_CHANGED: u32 = WM_APP + 6;
 const WM_CHECK_VISIBILITY: u32 = WM_APP + 7;
+const WM_ARM_POPUP_WATCH: u32 = WM_APP + 8;
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_FAST_MS: u32 = 400;
-const TIMER_WATCH_MS: u32 = 500;
 const TIMER_OCCLUDED_MS: u32 = 350;
 const TIMER_IDLE_MS: u32 = 2000;
 const FAST_BURST_WINDOW: Duration = Duration::from_millis(2500);
+/// Idle redraw threshold, slightly under one idle tick so timer jitter never skips a cycle.
+const IDLE_REDRAW_AFTER: Duration = Duration::from_millis(TIMER_IDLE_MS as u64 - 100);
+/// A tracked popup that hid this recently before a mouse-down was light-dismissed BY that click.
+const RECENT_DISMISS_WINDOW: Duration = Duration::from_millis(300);
+/// How long a flyout gets to light-dismiss after focus transfer before a fallback nudge.
+const DISMISS_GRACE: Duration = Duration::from_millis(40);
+/// Upper bound for waiting on popup A to close before opening popup B (cross-dismiss).
+const CROSS_DISMISS_WAIT: Duration = Duration::from_millis(80);
 
 const NIN_SELECT: u32 = 0x0400;
 const MK_LBUTTON_WP: usize = 0x0001;
@@ -131,6 +143,8 @@ struct SharedMirrorState {
     targets: Mutex<Vec<MirrorTarget>>,
     cmd_hwnd: AtomicIsize,
     active_popup: Mutex<Option<ActivePopup>>,
+    /// `(popup_hwnd, when)` of the last hide/cloak/destroy of the tracked active popup.
+    popup_hidden: Mutex<Option<(u64, Instant)>>,
 }
 
 pub struct TrayMirrorHandle {
@@ -145,6 +159,7 @@ impl TrayMirrorHandle {
             targets: Mutex::new(Vec::new()),
             cmd_hwnd: AtomicIsize::new(0),
             active_popup: Mutex::new(None),
+            popup_hidden: Mutex::new(None),
         });
         let worker_shared = Arc::clone(&shared);
         let join = thread::Builder::new()
@@ -345,6 +360,144 @@ impl Drop for MirrorWindow {
     }
 }
 
+/// Timer cadence while at least one mirror is visible: 400ms burst after clicks/tray events,
+/// otherwise a 2s idle safety tick (WinEvents already push `WM_TRAY_CHANGED` on real changes).
+fn visible_cadence_ms(now: Instant, fast_until: Instant) -> u32 {
+    if now < fast_until {
+        TIMER_FAST_MS
+    } else {
+        TIMER_IDLE_MS
+    }
+}
+
+struct PopupWatch {
+    hooks: [HWINEVENTHOOK; 2],
+    popup: u64,
+    shared: Arc<SharedMirrorState>,
+}
+
+thread_local! {
+    /// Pid-scoped WinEvent watch on the tracked active popup; lives on `mirror_thread` only.
+    static POPUP_WATCH: RefCell<Option<PopupWatch>> = const { RefCell::new(None) };
+}
+
+fn unhook_all(hooks: [HWINEVENTHOOK; 2]) {
+    for h in hooks {
+        if !h.is_invalid() {
+            // SAFETY: Unhooks a WinEvent hook installed by `arm_popup_watch` on this thread.
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+    }
+}
+
+fn disarm_popup_watch() {
+    if let Some(pw) = POPUP_WATCH.with(|w| w.borrow_mut().take()) {
+        unhook_all(pw.hooks);
+    }
+}
+
+/// Records the exact moment the tracked popup hides, so a mirror click whose pointer-down
+/// light-dismissed the popup (before our `WM_MOUSEACTIVATE` snapshot) still counts as a toggle.
+fn arm_popup_watch(shared: &Arc<SharedMirrorState>, popup: u64) {
+    disarm_popup_watch();
+    if let Ok(mut g) = shared.popup_hidden.lock() {
+        *g = None;
+    }
+    let hwnd = HWND(popup as usize as *mut c_void);
+    if !is_popup_still_visible(hwnd) {
+        return;
+    }
+    let mut pid = 0u32;
+    // SAFETY: Read-only owner-process lookup of a live popup window.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: Out-of-context hooks scoped to the popup's process; callbacks run on this thread's
+    // message loop and are filtered to a single HWND.
+    let hooks = [
+        (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+        (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CLOAKED),
+    ]
+    .map(|(min, max)| unsafe {
+        SetWinEventHook(min, max, None, Some(popup_watch_proc), pid, 0, WINEVENT_OUTOFCONTEXT)
+    });
+    POPUP_WATCH.with(|w| {
+        *w.borrow_mut() = Some(PopupWatch {
+            hooks,
+            popup,
+            shared: Arc::clone(shared),
+        });
+    });
+}
+
+unsafe extern "system" fn popup_watch_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != 0 || id_child != 0 || event == EVENT_OBJECT_SHOW {
+        return;
+    }
+    let id = win32_api::hwnd_to_u64(hwnd);
+    let fired = POPUP_WATCH.with(|w| {
+        let mut slot = w.borrow_mut();
+        if slot.as_ref().is_some_and(|pw| pw.popup == id) {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    if let Some(pw) = fired {
+        if let Ok(mut g) = pw.shared.popup_hidden.lock() {
+            *g = Some((id, Instant::now()));
+        }
+        unhook_all(pw.hooks);
+    }
+}
+
+/// Adds the tracked popup to the mouse-down snapshot when it was light-dismissed by this very
+/// pointer-down, so a same-slot click closes it instead of reopening it.
+fn include_recently_dismissed(
+    popups: &mut Vec<(u64, String)>,
+    active: Option<&ActivePopup>,
+    hidden: Option<(u64, Duration)>,
+) {
+    let (Some(active), Some((hidden_id, ago))) = (active, hidden) else {
+        return;
+    };
+    if hidden_id == active.popup_hwnd
+        && ago <= RECENT_DISMISS_WINDOW
+        && !popups.iter().any(|(id, _)| *id == hidden_id)
+    {
+        popups.push((hidden_id, active.popup_cls.clone()));
+    }
+}
+
+fn capture_mouse_down_state(ctx: &mut WindowClickCtx) {
+    let mut popups = snapshot_visible_popups_with_class();
+    let active = ctx.shared.active_popup.lock().ok().and_then(|g| g.clone());
+    let hidden = ctx
+        .shared
+        .popup_hidden
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|(id, at)| (id, at.elapsed()));
+    include_recently_dismissed(&mut popups, active.as_ref(), hidden);
+    ctx.mouse_down_popups = popups;
+    ctx.mouse_down_active = active;
+    ctx.mouse_down_captured_at = Some(Instant::now());
+}
+
 fn set_timer_cadence(cmd_hwnd: HWND, current_ms: &mut u32, desired_ms: u32) {
     if *current_ms == desired_ms {
         return;
@@ -441,11 +594,7 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                                     ensure_zorder(&windows);
                                     last_redraw = Instant::now();
                                 } else {
-                                    let desired = if Instant::now() < fast_until {
-                                        TIMER_FAST_MS
-                                    } else {
-                                        TIMER_WATCH_MS
-                                    };
+                                    let desired = visible_cadence_ms(Instant::now(), fast_until);
                                     set_timer_cadence(cmd_hwnd, &mut timer_ms, desired);
                                 }
                             } else {
@@ -489,7 +638,7 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                             let now = Instant::now();
                             let due = revealed
                                 || now < fast_until
-                                || last_redraw.elapsed() >= Duration::from_millis(u64::from(TIMER_IDLE_MS));
+                                || last_redraw.elapsed() >= IDLE_REDRAW_AFTER;
                             if due {
                                 ensure_zorder(&windows);
                                 redraw_all(
@@ -500,18 +649,18 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                                 );
                                 last_redraw = now;
                             }
-                            let desired = if now < fast_until {
-                                TIMER_FAST_MS
-                            } else {
-                                TIMER_WATCH_MS
-                            };
-                            set_timer_cadence(cmd_hwnd, &mut timer_ms, desired);
+                            set_timer_cadence(cmd_hwnd, &mut timer_ms, visible_cadence_ms(now, fast_until));
                         } else {
                             set_timer_cadence(cmd_hwnd, &mut timer_ms, 0);
                         }
                         continue;
                     }
+                    WM_ARM_POPUP_WATCH => {
+                        arm_popup_watch(&shared, msg.wParam.0 as u64);
+                        continue;
+                    }
                     WM_STOP_THREAD => {
+                        disarm_popup_watch();
                         set_timer_cadence(cmd_hwnd, &mut timer_ms, 0);
                         windows.clear();
                         capture_surf.free();
@@ -526,6 +675,7 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
             DispatchMessageW(&msg);
         }
     }
+    disarm_popup_watch();
     shared.cmd_hwnd.store(0, Ordering::Release);
     windows.clear();
 }
@@ -1712,58 +1862,79 @@ fn is_popup_still_visible(hwnd: HWND) -> bool {
         && !win32_api::is_window_cloaked(hwnd)
 }
 
-/// Cleanly dismisses an open tray flyout or context menu WITHOUT ever calling `ShowWindow(SW_HIDE)`
-/// or `PostMessageW(WM_CLOSE)` on Windows 10 UWP `CoreWindow` / DirectUI `Shell_InputSwitchTopLevelWindow`
-/// singletons (which would restart `ShellExperienceHost.exe` or crash `explorer.exe` in `DUI70.dll`).
-fn dismiss_popup(popup_id: u64, cls: &str, notify: HWND, mirror_hwnd: HWND) {
+fn wait_until_hidden(hwnd: HWND, max: Duration) -> bool {
+    let deadline = Instant::now() + max;
+    loop {
+        if !is_popup_still_visible(hwnd) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Light-dismisses flyouts the way a real taskbar click does: foreground moves to the clicked
+/// `Shell_SecondaryTrayWnd` (the mirror's owner, so Z-order stays atomic and flicker-free).
+fn transfer_focus_for_dismiss(sec_tray: HWND, mirror_hwnd: HWND) {
+    let target = if win32_api::is_valid_window(sec_tray) {
+        sec_tray
+    } else {
+        mirror_hwnd
+    };
+    if !win32_api::is_valid_window(target) {
+        return;
+    }
+    // SAFETY: Foreground hand-off to a shell window on an explicit user click; no input injection.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetForegroundWindow(target);
+    }
+}
+
+/// Cleanly dismisses an open tray flyout or context menu. Never `ShowWindow(SW_HIDE)` /
+/// `WM_CLOSE` on Windows 10 UWP `CoreWindow` or DirectUI `Shell_InputSwitchTopLevelWindow`
+/// singletons (that breaks `ShellExperienceHost` flyouts or crashes `explorer.exe` in `DUI70.dll`).
+/// Toggle re-clicks are only a last resort because they reopen a popup that is already closing.
+fn dismiss_popup(popup_id: u64, cls: &str, notify: HWND, sec_tray: HWND, mirror_hwnd: HWND) {
     let hwnd = HWND(popup_id as usize as *mut c_void);
     if !is_popup_still_visible(hwnd) {
         return;
     }
-    // SAFETY: Uses native Win32/MSAA toggles and non-destructive `WM_SYSCOMMAND(SC_MINIMIZE)`
-    // appropriate to each system popup class.
+    if cls == "#32768" {
+        // SAFETY: Standard menu-mode cancellation messages to a context menu window.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        return;
+    }
+    transfer_focus_for_dismiss(sec_tray, mirror_hwnd);
+    if wait_until_hidden(hwnd, DISMISS_GRACE) {
+        return;
+    }
+    // SAFETY: Non-destructive per-class fallbacks, each re-checked right before posting.
     unsafe {
         match cls {
             "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland" => {
-                if let Some(btn) = win32_api::find_child_by_class(notify, "Button") {
+                // Synthetic WA_INACTIVE hides the overflow without toggling the chevron.
+                let _ = PostMessageW(Some(hwnd), WM_ACTIVATE, WPARAM(0), LPARAM(0));
+                if !wait_until_hidden(hwnd, DISMISS_GRACE)
+                    && let Some(btn) = win32_api::find_child_by_class(notify, "Button")
+                {
                     let _ = PostMessageW(Some(btn), BM_CLICK, WPARAM(0), LPARAM(0));
-                } else {
-                    let _ = PostMessageW(Some(hwnd), WM_ACTIVATE, WPARAM(0), LPARAM(0));
                 }
-            }
-            "#32768" => {
-                let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             "Shell_InputSwitchTopLevelWindow" => {
-                // DirectUI singleton inside explorer.exe: NEVER send WM_CLOSE (crashes DUI70.dll).
-                // Toggle cleanly via MSAA on InputIndicatorButton (closes in ~7ms).
-                let _ = find_input_indicator_button(notify).is_some_and(invoke_msaa_default);
-                let grace = Instant::now() + Duration::from_millis(80);
-                while Instant::now() < grace {
-                    if !is_popup_still_visible(hwnd) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(8));
-                }
-                if is_popup_still_visible(hwnd) && win32_api::is_valid_window(mirror_hwnd) {
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let _ = SetForegroundWindow(mirror_hwnd);
+                // DirectUI singleton: toggle via MSAA on InputIndicatorButton, never WM_CLOSE.
+                if is_popup_still_visible(hwnd) {
+                    let _ = find_input_indicator_button(notify).is_some_and(invoke_msaa_default);
                 }
             }
             _ => {
-                // `Windows.UI.Core.CoreWindow` (Clock, Volume, Network) & XAML popups:
-                // On real mouse clicks, `WM_MOUSEACTIVATE => MA_ACTIVATE` already deactivated it.
-                // Give ShellExperienceHost a brief window to cloak natively before nudging.
-                let grace = Instant::now() + Duration::from_millis(45);
-                while Instant::now() < grace {
-                    if !is_popup_still_visible(hwnd) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                // `WM_SYSCOMMAND(SC_MINIMIZE)` cleanly cloaks Clock, Volume, and Network CoreWindows
-                // in ~30ms without killing/restarting ShellExperienceHost and allows instant reopen.
+                // CoreWindow (Clock, Volume, Network) & XAML popups: `SC_MINIMIZE` cloaks them
+                // without restarting ShellExperienceHost and allows instant reopen.
                 if is_popup_still_visible(hwnd) {
                     let _ = PostMessageW(
                         Some(hwnd),
@@ -1780,16 +1951,17 @@ fn dismiss_popup(popup_id: u64, cls: &str, notify: HWND, mirror_hwnd: HWND) {
 fn dismiss_popups_and_wait(
     popups: &[(u64, String)],
     notify: HWND,
+    sec_tray: HWND,
     mirror_hwnd: HWND,
     wait_for_close: bool,
 ) {
     for (id, cls) in popups {
-        dismiss_popup(*id, cls, notify, mirror_hwnd);
+        dismiss_popup(*id, cls, notify, sec_tray, mirror_hwnd);
     }
     if !wait_for_close || popups.is_empty() {
         return;
     }
-    let deadline = Instant::now() + Duration::from_millis(220);
+    let deadline = Instant::now() + CROSS_DISMISS_WAIT;
     while Instant::now() < deadline {
         let any_open = popups
             .iter()
@@ -1797,7 +1969,7 @@ fn dismiss_popups_and_wait(
         if !any_open {
             break;
         }
-        thread::sleep(Duration::from_millis(8));
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1841,8 +2013,9 @@ fn find_new_popup(
             && cx <= target_work.right
             && cy >= target_work.top
             && cy <= target_work.bottom + 96;
-        let align_right = is_core || cls == "Shell_InputSwitchTopLevelWindow";
-        found = Some((hwnd, cls, r, align_right, inside_target));
+        // CoreWindow flyouts hug the right edge like native; menus, overflow and the language
+        // switcher center on the clicked slot right above the mirror.
+        found = Some((hwnd, cls, r, is_core, inside_target));
         false
     });
     found
@@ -2066,14 +2239,14 @@ fn forward_click(
         if matches!(kind, ClickKind::Left | ClickKind::Right) {
             match decide_click_action(&slot_key, &mouse_down_popups, mouse_down_active.as_ref()) {
                 ClickDecision::CloseOnly(to_close) if kind == ClickKind::Left => {
-                    dismiss_popups_and_wait(&to_close, notify, mirror, false);
+                    dismiss_popups_and_wait(&to_close, notify, sec_tray, mirror, false);
                     if let Ok(mut g) = shared.active_popup.lock() {
                         *g = None;
                     }
                     return;
                 }
                 ClickDecision::CloseOnly(to_close) | ClickDecision::DismissThenOpen(to_close) => {
-                    dismiss_popups_and_wait(&to_close, notify, mirror, true);
+                    dismiss_popups_and_wait(&to_close, notify, sec_tray, mirror, true);
                     if let Ok(mut g) = shared.active_popup.lock() {
                         *g = None;
                     }
@@ -2287,6 +2460,17 @@ fn forward_click(
             }
         }
 
+        if let Some((popup_hwnd, _)) = spawned.as_ref() {
+            // SAFETY: Valid hidden command window handle (if thread stopped, PostMessageW safely fails).
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(cmd_raw as *mut _)),
+                    WM_ARM_POPUP_WATCH,
+                    WPARAM(*popup_hwnd as usize),
+                    LPARAM(0),
+                );
+            }
+        }
         if let Ok(mut g) = shared.active_popup.lock() {
             *g = spawned.map(|(popup_hwnd, popup_cls)| ActivePopup {
                 slot: slot_key,
@@ -2381,16 +2565,7 @@ unsafe extern "system" fn mirror_wnd_proc(
                 let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowClickCtx;
                 if !ptr.is_null() {
                     let ctx = unsafe { &mut *ptr };
-                    let popups = snapshot_visible_popups_with_class();
-                    let active = ctx
-                        .shared
-                        .active_popup
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone());
-                    ctx.mouse_down_popups = popups;
-                    ctx.mouse_down_active = active;
-                    ctx.mouse_down_captured_at = Some(Instant::now());
+                    capture_mouse_down_state(ctx);
                     let pos = unsafe { GetMessagePos() };
                     let mx = (pos & 0xFFFF) as i16 as i32;
                     let my = ((pos >> 16) & 0xFFFF) as i16 as i32;
@@ -2473,13 +2648,7 @@ unsafe extern "system" fn mirror_wnd_proc(
                     .mouse_down_captured_at
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
                 if !fresh {
-                    ctx.mouse_down_popups = snapshot_visible_popups_with_class();
-                    ctx.mouse_down_active = ctx
-                        .shared
-                        .active_popup
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone());
+                    capture_mouse_down_state(ctx);
                 }
                 unsafe {
                     let _ = PostMessageW(Some(ctx.cmd_hwnd), WM_HOVER_REDRAW, WPARAM(0), LPARAM(0));
@@ -2590,6 +2759,57 @@ mod tests {
             decide_click_action(&SlotKey::InputIndicator, &open_input, None),
             ClickDecision::CloseOnly(open_input)
         );
+    }
+
+    #[test]
+    fn popup_light_dismissed_by_the_same_pointer_down_toggles_closed() {
+        let core = "Windows.UI.Core.CoreWindow".to_string();
+        let active_clock = ActivePopup {
+            slot: SlotKey::Clock,
+            popup_hwnd: 500,
+            popup_cls: core.clone(),
+        };
+
+        // Clock hid 20ms before our snapshot: same-slot click must close, not reopen.
+        let mut popups = Vec::new();
+        include_recently_dismissed(&mut popups, Some(&active_clock), Some((500, Duration::from_millis(20))));
+        assert_eq!(popups, vec![(500u64, core.clone())]);
+        assert_eq!(
+            decide_click_action(&SlotKey::Clock, &popups, Some(&active_clock)),
+            ClickDecision::CloseOnly(popups.clone())
+        );
+        // ...while another slot still opens its own popup after the (no-op) dismiss.
+        assert_eq!(
+            decide_click_action(&SlotKey::InputIndicator, &popups, Some(&active_clock)),
+            ClickDecision::DismissThenOpen(popups.clone())
+        );
+
+        // Hidden long ago (user dismissed it elsewhere) -> a fresh click reopens.
+        let mut stale = Vec::new();
+        include_recently_dismissed(&mut stale, Some(&active_clock), Some((500, Duration::from_millis(900))));
+        assert!(stale.is_empty());
+        assert_eq!(decide_click_action(&SlotKey::Clock, &stale, Some(&active_clock)), ClickDecision::OpenOnly);
+
+        // A different HWND hiding, or nothing tracked, never fakes an open popup.
+        let mut other = Vec::new();
+        include_recently_dismissed(&mut other, Some(&active_clock), Some((501, Duration::from_millis(10))));
+        include_recently_dismissed(&mut other, None, Some((500, Duration::from_millis(10))));
+        assert!(other.is_empty());
+
+        // Still visible in the snapshot -> not duplicated.
+        let mut visible = vec![(500u64, core.clone())];
+        include_recently_dismissed(&mut visible, Some(&active_clock), Some((500, Duration::from_millis(5))));
+        assert_eq!(visible.len(), 1);
+    }
+
+    #[test]
+    fn visible_cadence_bursts_after_events_then_idles_at_2s() {
+        let now = Instant::now();
+        assert_eq!(visible_cadence_ms(now, now + FAST_BURST_WINDOW), TIMER_FAST_MS);
+        assert_eq!(visible_cadence_ms(now + FAST_BURST_WINDOW, now + FAST_BURST_WINDOW), TIMER_IDLE_MS);
+        assert_eq!(TIMER_IDLE_MS, 2000);
+        assert!(IDLE_REDRAW_AFTER < Duration::from_millis(u64::from(TIMER_IDLE_MS)));
+        assert!(CROSS_DISMISS_WAIT <= Duration::from_millis(80));
     }
 
     #[test]

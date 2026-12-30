@@ -17,7 +17,8 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -72,6 +73,7 @@ pub fn open_app_folder() {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcRequest {
     ApplyConfig { config: Config },
     SetTheme { theme: UiTheme },
@@ -300,6 +302,50 @@ fn create_daemon_window() -> anyhow::Result<HWND> {
             None,
         )?;
         Ok(hwnd)
+    }
+}
+
+/// Displays a Windows tray balloon/toast notification via the daemon's tray icon (e.g. calendar reminders).
+pub fn show_tray_notification(title: &str, body: &str) {
+    let Some(ctx) = DAEMON_CTX.get() else {
+        return;
+    };
+    let raw_hwnd = ctx.daemon_hwnd.read().map(|g| *g).unwrap_or(0);
+    if raw_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+    let tray_added = ctx.tray_added.read().map(|g| *g).unwrap_or(false);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    for (dst, src) in nid
+        .szInfoTitle
+        .iter_mut()
+        .take(63)
+        .zip(title.encode_utf16())
+    {
+        *dst = src;
+    }
+    for (dst, src) in nid.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {
+        *dst = src;
+    }
+    // SAFETY: Updates the daemon tray icon with a balloon/toast notification.
+    unsafe {
+        if tray_added {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        } else {
+            let icon_px = GetSystemMetrics(SM_CXSMICON).max(16);
+            nid.uFlags |= NIF_ICON | NIF_TIP;
+            nid.hIcon = win32_api::load_embedded_icon(icon_px);
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
     }
 }
 
@@ -710,7 +756,7 @@ unsafe extern "system" fn daemon_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn sync_start_prefs_from_disk(cfg: &mut Config, path: &PathBuf) {
+fn sync_start_prefs_from_disk(cfg: &mut Config, path: &std::path::Path) {
     if path.exists() {
         let disk = Config::load_or_default(path);
         cfg.start_apps_view = disk.start_apps_view;

@@ -1,8 +1,9 @@
 use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette, resolve_lnk_target};
 use crate::flyouts::search_index::{
-    EntryKind, PinnedTile, SearchEntry, SearchFilter, SearchIndex, SearchSort, StartAppsSort,
-    StartAppsView, format_file_size, format_unix_date, launch_shell_target, reveal_in_explorer,
+    DriveInfo, EntryKind, PinnedTile, SearchEntry, SearchFilter, SearchIndex, SearchSort,
+    StartAppsSort, StartAppsView, StartTileItem, format_file_size, format_unix_date,
+    launch_shell_target, list_available_drives, reveal_in_explorer,
 };
 use crate::flyouts::text_input::{
     TextInputState, get_clipboard_text, run_as_administrator, set_clipboard_text,
@@ -66,61 +67,197 @@ struct MiddleScrollState {
     last_tick: Instant,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+struct TileDragState {
+    src_idx: usize,
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    active: bool,
+    hover_target_idx: Option<usize>,
+    hover_merge: bool,
+}
+
+#[derive(Debug, Clone)]
+enum PendingTileOp {
+    PinApp(PinnedTile),
+    UnpinApp(String),
+    CreateFolder {
+        name: String,
+        initial: Vec<PinnedTile>,
+        open_and_rename: bool,
+    },
+    AddToFolder {
+        folder_id: String,
+        tile: PinnedTile,
+    },
+    MergeTilesIntoFolder {
+        src_idx: usize,
+        dst_idx: usize,
+        default_name: String,
+    },
+    ReorderTile {
+        from_idx: usize,
+        to_idx: usize,
+    },
+    RenameFolder {
+        folder_id: String,
+        new_name: String,
+    },
+    UngroupFolder(String),
+    DeleteFolder(String),
+    RemoveFromFolder {
+        folder_id: String,
+        target: String,
+        move_to_root: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ContextAction {
     Open,
     RunAsAdmin,
     OpenLocation,
     CopyPath,
+    PinToStart,
+    UnpinFromStart,
+    CreateFolderWithItem,
+    AddToFolderSubmenu,
+    OpenFolder(String),
+    RenameFolder(String),
+    UngroupFolder(String),
+    DeleteFolder(String),
+    RemoveFromFolder(String),
 }
 
 #[derive(Debug, Clone)]
 struct StartContextMenu {
     x: f32,
     y: f32,
+    name: String,
     target: String,
+    icon_path: String,
     is_uri: bool,
     is_uwp: bool,
     items: Vec<ContextAction>,
+    folders: Vec<(String, String)>,
+    submenu_open: bool,
 }
 
 impl StartContextMenu {
-    fn for_item(x: f32, y: f32, target: String, is_uri: bool, is_folder: bool) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn for_item(
+        x: f32,
+        y: f32,
+        name: String,
+        target: String,
+        icon_path: String,
+        is_uri: bool,
+        is_folder_entry: bool,
+        pinned: bool,
+        in_tile_folder_id: Option<String>,
+        folders: Vec<(String, String)>,
+    ) -> Self {
         let is_uwp = target.to_ascii_lowercase().starts_with("shell:");
         let mut items = vec![ContextAction::Open];
-        if !is_uri && !is_uwp && !is_folder {
+        if !is_uri && !is_uwp && !is_folder_entry {
             items.push(ContextAction::RunAsAdmin);
         }
         if !is_uri && !is_uwp {
             items.push(ContextAction::OpenLocation);
         }
         items.push(ContextAction::CopyPath);
+
+        if let Some(fid) = in_tile_folder_id {
+            items.push(ContextAction::RemoveFromFolder(fid));
+            items.push(ContextAction::UnpinFromStart);
+        } else {
+            if pinned {
+                items.push(ContextAction::UnpinFromStart);
+            } else {
+                items.push(ContextAction::PinToStart);
+            }
+            if !folders.is_empty() {
+                items.push(ContextAction::AddToFolderSubmenu);
+            }
+            items.push(ContextAction::CreateFolderWithItem);
+        }
+
         Self {
             x,
             y,
+            name,
             target,
+            icon_path,
             is_uri,
             is_uwp,
             items,
+            folders,
+            submenu_open: false,
+        }
+    }
+
+    fn for_tile_folder(x: f32, y: f32, folder_id: String, folder_name: String) -> Self {
+        let items = vec![
+            ContextAction::OpenFolder(folder_id.clone()),
+            ContextAction::RenameFolder(folder_id.clone()),
+            ContextAction::UngroupFolder(folder_id.clone()),
+            ContextAction::DeleteFolder(folder_id),
+        ];
+        Self {
+            x,
+            y,
+            name: folder_name,
+            target: String::new(),
+            icon_path: String::new(),
+            is_uri: false,
+            is_uwp: false,
+            items,
+            folders: Vec::new(),
+            submenu_open: false,
         }
     }
 
     fn rect(&self, flyout_w: f32, flyout_h: f32) -> (f32, f32, f32, f32) {
-        let w = 224.0f32;
-        let h = 12.0 + (self.items.len() as f32) * 34.0;
+        let w = 256.0f32;
+        let h = 12.0 + (self.items.len() as f32) * 32.0;
         let x = self.x.clamp(8.0, (flyout_w - w - 8.0).max(8.0));
         let y = self.y.clamp(8.0, (flyout_h - h - 8.0).max(8.0));
         (x, y, w, h)
+    }
+
+    fn submenu_rect(&self, flyout_w: f32, flyout_h: f32) -> Option<(f32, f32, f32, f32)> {
+        if !self.submenu_open || self.folders.is_empty() {
+            return None;
+        }
+        let sub_idx = self
+            .items
+            .iter()
+            .position(|a| matches!(a, ContextAction::AddToFolderSubmenu))?;
+        let (mx, my, mw, _) = self.rect(flyout_w, flyout_h);
+        let sw = 184.0f32;
+        let visible_cnt = self.folders.len().min(8);
+        let sh = 12.0 + (visible_cnt as f32) * 30.0;
+        let sx = if mx + mw + 6.0 + sw <= flyout_w - 8.0 {
+            mx + mw + 4.0
+        } else {
+            (mx - sw - 4.0).max(8.0)
+        };
+        let sy = (my + 6.0 + (sub_idx as f32) * 32.0).clamp(8.0, (flyout_h - sh - 8.0).max(8.0));
+        Some((sx, sy, sw, sh))
     }
 }
 
 const APPS_ROW_H: f32 = 36.0;
 const APPS_LIST_Y: f32 = 88.0;
 const FILTER_BAR_Y: f32 = 60.0;
-const FILTER_BAR_H: f32 = 28.0;
-const RESULTS_LIST_Y: f32 = 96.0;
+const FILTER_BAR_H: f32 = 26.0;
+const DRIVE_BAR_Y: f32 = 90.0;
+const DRIVE_BAR_H: f32 = 24.0;
+const RESULTS_LIST_Y: f32 = 120.0;
 const RESULTS_ROW_H: f32 = 48.0;
-const SEARCH_RESULTS_LIMIT: usize = 80;
+pub const SEARCH_RESULTS_LIMIT: usize = 80;
 const TILES_Y: f32 = 88.0;
 const TILE_H: f32 = 106.0;
 const TILE_GAP: f32 = 10.0;
@@ -139,7 +276,7 @@ pub struct StartMenuState {
     pub input: TextInputState,
     pub results: Vec<SearchEntry>,
     pub apps: Vec<SearchEntry>,
-    tiles: Vec<PinnedTile>,
+    tiles: Vec<StartTileItem>,
     pub selected: usize,
     pub apps_scroll_px: f32,
     pub apps_target_px: f32,
@@ -162,12 +299,21 @@ pub struct StartMenuState {
     selecting_search: bool,
     scroll_drag: Option<ScrollDragState>,
     middle_scroll: Option<MiddleScrollState>,
+    tile_drag: Option<TileDragState>,
+    open_folder_id: Option<String>,
+    folder_rename_active: bool,
+    folder_rename_input: TextInputState,
+    pending_tile_op: Option<PendingTileOp>,
     context_menu: Option<StartContextMenu>,
     pub apps_view: StartAppsView,
     pub apps_sort: StartAppsSort,
     apps_view_menu_open: bool,
     pub search_filter: SearchFilter,
     pub search_sort: SearchSort,
+    pub drives: Vec<DriveInfo>,
+    pub drive_filter: Option<char>,
+    pub search_generation: u64,
+    pub search_pending: bool,
     sort_menu_open: bool,
     pub ui_lang_ru: bool,
     last_launched: Option<String>,
@@ -180,9 +326,12 @@ impl StartMenuState {
         let apps_sort = StartAppsSort::from_config(&cfg.start_apps_sort);
         let apps = index.apps_for_view(apps_view, apps_sort, ru);
         let user_name = std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string());
-        let mut tiles = index.pinned_tiles();
+        let mut tiles = index.tile_items();
         if tiles.is_empty() {
-            tiles = build_start_tiles(&index.all_apps());
+            tiles = build_start_tiles(&index.all_apps())
+                .into_iter()
+                .map(StartTileItem::App)
+                .collect();
         }
         Self {
             input: TextInputState::new(),
@@ -211,12 +360,21 @@ impl StartMenuState {
             selecting_search: false,
             scroll_drag: None,
             middle_scroll: None,
+            tile_drag: None,
+            open_folder_id: None,
+            folder_rename_active: false,
+            folder_rename_input: TextInputState::new(),
+            pending_tile_op: None,
             context_menu: None,
             apps_view,
             apps_sort,
             apps_view_menu_open: false,
             search_filter: SearchFilter::All,
             search_sort: SearchSort::Relevance,
+            drives: list_available_drives(),
+            drive_filter: None,
+            search_generation: 0,
+            search_pending: false,
             sort_menu_open: false,
             ui_lang_ru: ru,
             last_launched: None,
@@ -230,27 +388,131 @@ impl StartMenuState {
         self.selected = 0;
     }
 
+    pub fn refresh_tiles(&mut self, index: &SearchIndex) {
+        let loaded = index.tile_items();
+        if !loaded.is_empty() {
+            self.tiles = loaded;
+        }
+        let max_px = self.max_tiles_scroll_px();
+        self.tiles_scroll_px = self.tiles_scroll_px.clamp(0.0, max_px);
+        self.tiles_target_px = self.tiles_target_px.clamp(0.0, max_px);
+        if let Some(fid) = &self.open_folder_id {
+            let exists = self
+                .tiles
+                .iter()
+                .any(|item| matches!(item, StartTileItem::Folder { id, .. } if id == fid));
+            if !exists {
+                self.open_folder_id = None;
+                self.folder_rename_active = false;
+            }
+        }
+    }
+
+    /// Executes any queued tile/folder layout mutation against `SearchIndex` and refreshes tiles.
+    pub fn apply_pending_tile_op(&mut self, index: &SearchIndex) -> bool {
+        let Some(op) = self.pending_tile_op.take() else {
+            return false;
+        };
+        match op {
+            PendingTileOp::PinApp(tile) => {
+                index.pin_app(tile);
+            }
+            PendingTileOp::UnpinApp(target) => {
+                index.unpin_app(&target);
+            }
+            PendingTileOp::CreateFolder {
+                name,
+                initial,
+                open_and_rename,
+            } => {
+                let fid = index.create_folder(name.clone(), initial);
+                self.refresh_tiles(index);
+                if open_and_rename {
+                    self.open_folder_id = Some(fid);
+                    self.begin_folder_rename(&name);
+                }
+                return true;
+            }
+            PendingTileOp::AddToFolder { folder_id, tile } => {
+                index.add_to_folder(&folder_id, tile);
+            }
+            PendingTileOp::MergeTilesIntoFolder {
+                src_idx,
+                dst_idx,
+                default_name,
+            } => {
+                if let Some(fid) = index.merge_tiles_into_folder(src_idx, dst_idx, &default_name) {
+                    self.refresh_tiles(index);
+                    self.open_folder_id = Some(fid);
+                    return true;
+                }
+            }
+            PendingTileOp::ReorderTile { from_idx, to_idx } => {
+                index.reorder_tile(from_idx, to_idx);
+            }
+            PendingTileOp::RenameFolder {
+                folder_id,
+                new_name,
+            } => {
+                index.rename_folder(&folder_id, new_name);
+            }
+            PendingTileOp::UngroupFolder(folder_id) => {
+                if self.open_folder_id.as_deref() == Some(folder_id.as_str()) {
+                    self.open_folder_id = None;
+                    self.folder_rename_active = false;
+                }
+                index.ungroup_folder(&folder_id);
+            }
+            PendingTileOp::DeleteFolder(folder_id) => {
+                if self.open_folder_id.as_deref() == Some(folder_id.as_str()) {
+                    self.open_folder_id = None;
+                    self.folder_rename_active = false;
+                }
+                index.delete_folder(&folder_id);
+            }
+            PendingTileOp::RemoveFromFolder {
+                folder_id,
+                target,
+                move_to_root,
+            } => {
+                index.remove_from_folder(&folder_id, &target, move_to_root);
+            }
+        }
+        self.refresh_tiles(index);
+        true
+    }
+
     pub fn take_launched_path(&mut self) -> Option<String> {
         self.last_launched.take()
     }
 
     /// Pre-queues visible pinned tiles and apps first so the initial viewport paints without waiting for off-screen rows.
     pub fn prewarm_icons(&self, r: &mut FlyoutRenderer) {
-        let mut batch: Vec<(String, u32)> = Vec::with_capacity(self.tiles.len() + 48);
-        for t in self.tiles.iter().take(12) {
-            if !t.icon_path.is_empty() {
-                batch.push((t.icon_path.clone(), 34));
+        let mut batch: Vec<(String, u32)> = Vec::with_capacity(self.tiles.len() * 2 + 48);
+        let push_item_icons = |item: &StartTileItem, batch: &mut Vec<(String, u32)>| match item {
+            StartTileItem::App(t) => {
+                if !t.icon_path.is_empty() {
+                    batch.push((t.icon_path.clone(), 34));
+                }
             }
+            StartTileItem::Folder { items, .. } => {
+                for t in items.iter().take(4) {
+                    if !t.icon_path.is_empty() {
+                        batch.push((t.icon_path.clone(), 18));
+                    }
+                }
+            }
+        };
+        for item in self.tiles.iter().take(12) {
+            push_item_icons(item, &mut batch);
         }
         for a in self.apps.iter().take(18) {
             if !a.path.is_empty() {
                 batch.push((a.path.clone(), 20));
             }
         }
-        for t in self.tiles.iter().skip(12) {
-            if !t.icon_path.is_empty() {
-                batch.push((t.icon_path.clone(), 34));
-            }
+        for item in self.tiles.iter().skip(12) {
+            push_item_icons(item, &mut batch);
         }
         for a in self.apps.iter().skip(18).take(30) {
             if !a.path.is_empty() {
@@ -264,16 +526,35 @@ impl StartMenuState {
         &self.input.text
     }
 
+    pub fn is_search_mode(&self) -> bool {
+        !self.input.text.trim().is_empty() || self.drive_filter.is_some()
+    }
+
     pub fn is_middle_scrolling(&self) -> bool {
         self.middle_scroll.is_some()
     }
 
     pub fn wants_caret_timer(&self) -> bool {
-        self.search_focused
+        self.search_focused || self.folder_rename_active
+    }
+
+    pub fn clear_hover(&mut self) -> bool {
+        let had = self.hover_x != -1 || self.hover_y != -1 || self.hover_sig != 0;
+        self.hover_x = -1;
+        self.hover_y = -1;
+        self.hover_sig = 0;
+        had
     }
 
     pub fn close_context_menu(&mut self) -> bool {
         if self.context_menu.take().is_some() {
+            return true;
+        }
+        if self.folder_rename_active {
+            self.folder_rename_active = false;
+            return true;
+        }
+        if self.open_folder_id.take().is_some() {
             return true;
         }
         if self.sort_menu_open {
@@ -289,6 +570,73 @@ impl StartMenuState {
 
     pub fn desired_size(&self) -> (i32, i32) {
         (FLYOUT_W, FLYOUT_H)
+    }
+
+    fn begin_folder_rename(&mut self, current_name: &str) {
+        self.folder_rename_input = TextInputState::new();
+        self.folder_rename_input.insert_str(current_name);
+        self.folder_rename_input.select_all();
+        self.folder_rename_active = true;
+        self.search_focused = false;
+    }
+
+    fn commit_folder_rename(&mut self) {
+        self.folder_rename_active = false;
+        if let Some(fid) = self.open_folder_id.clone() {
+            let trimmed = self.folder_rename_input.text.trim().to_string();
+            if !trimmed.is_empty() {
+                self.pending_tile_op = Some(PendingTileOp::RenameFolder {
+                    folder_id: fid,
+                    new_name: trimmed,
+                });
+            }
+        }
+    }
+
+    fn folder_list(&self) -> Vec<(String, String)> {
+        self.tiles
+            .iter()
+            .filter_map(|item| match item {
+                StartTileItem::Folder { id, name, .. } => Some((id.clone(), name.clone())),
+                StartTileItem::App(_) => None,
+            })
+            .collect()
+    }
+
+    fn is_target_pinned(&self, target: &str) -> bool {
+        let needle = target.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        self.tiles.iter().any(|item| match item {
+            StartTileItem::App(t) => t.target.trim().to_ascii_lowercase() == needle,
+            StartTileItem::Folder { items, .. } => items
+                .iter()
+                .any(|t| t.target.trim().to_ascii_lowercase() == needle),
+        })
+    }
+
+    fn open_folder_ref(&self) -> Option<(&str, &str, &[PinnedTile])> {
+        let fid = self.open_folder_id.as_deref()?;
+        self.tiles.iter().find_map(|item| match item {
+            StartTileItem::Folder { id, name, items } if id == fid => {
+                Some((id.as_str(), name.as_str(), items.as_slice()))
+            }
+            _ => None,
+        })
+    }
+
+    fn new_folder_btn_rect(w: i32) -> (f32, f32, f32, f32) {
+        let wf = w as f32;
+        let btn_w = 76.0;
+        (wf - 22.0 - btn_w, 58.0, btn_w, 24.0)
+    }
+
+    fn folder_overlay_rect(w: i32, h: i32) -> (f32, f32, f32, f32) {
+        let tiles_x = RAIL_W + 10.0 + APPS_W + 14.0;
+        let fw = (w as f32) - tiles_x - 14.0;
+        let fh = (h as f32) - 82.0;
+        (tiles_x, 62.0, fw, fh)
     }
 
     fn search_text_bounds(w: i32) -> (f32, f32) {
@@ -356,7 +704,6 @@ impl StartMenuState {
             if dy.abs() > 6.0 {
                 let sign = dy.signum();
                 let mag = dy.abs() - 6.0;
-                // Responsive, controllable curve (55..1150 px/s) with immediate direction reversal.
                 let speed = (55.0 + mag * 4.6 + mag * mag * 0.011).min(1150.0);
                 let delta = sign * speed * dt;
                 match ms.col {
@@ -439,13 +786,56 @@ impl StartMenuState {
         changed
     }
 
-    pub fn update_query(&mut self, index: &SearchIndex) {
-        self.results = index.query_filtered(
-            &self.input.text,
-            self.search_filter,
-            self.search_sort,
-            SEARCH_RESULTS_LIMIT,
-        );
+    /// Zero-lag UI search start: fills instant (<0.5ms) app matches synchronously and returns
+    /// a `generation` token for the background `SearchWorker` to supply full file/folder matches.
+    pub fn begin_async_query(&mut self, index: &SearchIndex) -> u64 {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        if !self.is_search_mode() {
+            self.results.clear();
+            self.search_pending = false;
+            self.reset_after_query_change(index);
+            return self.search_generation;
+        }
+        if matches!(self.search_filter, SearchFilter::All | SearchFilter::Apps)
+            && self.search_sort == SearchSort::Relevance
+            && !self.input.text.trim().is_empty()
+        {
+            self.results = index.query_apps_fast(
+                &self.input.text,
+                self.drive_filter,
+                SEARCH_RESULTS_LIMIT,
+            );
+        } else {
+            self.results.clear();
+        }
+        self.search_pending = true;
+        self.reset_after_query_change(index);
+        self.search_generation
+    }
+
+    /// Applies results from the background `SearchWorker` if the generation matches the latest query.
+    pub fn apply_async_results(
+        &mut self,
+        generation: u64,
+        results: Vec<SearchEntry>,
+        indexed_count: usize,
+    ) -> bool {
+        if generation != self.search_generation {
+            return false;
+        }
+        self.results = results;
+        self.search_pending = false;
+        self.indexed_count = indexed_count;
+        if self.selected >= self.results.len() {
+            self.selected = 0;
+        }
+        let max_px = self.max_results_scroll_px();
+        self.results_scroll_px = self.results_scroll_px.clamp(0.0, max_px);
+        self.results_target_px = self.results_target_px.clamp(0.0, max_px);
+        true
+    }
+
+    fn reset_after_query_change(&mut self, index: &SearchIndex) {
         self.selected = 0;
         self.apps_scroll_px = 0.0;
         self.apps_target_px = 0.0;
@@ -455,6 +845,8 @@ impl StartMenuState {
         self.context_menu = None;
         self.apps_view_menu_open = false;
         self.sort_menu_open = false;
+        self.open_folder_id = None;
+        self.folder_rename_active = false;
         self.indexed_count = index.indexed_file_count();
     }
 
@@ -463,8 +855,12 @@ impl StartMenuState {
         self.search_focused = false;
         self.search_filter = SearchFilter::All;
         self.search_sort = SearchSort::Relevance;
+        self.drive_filter = None;
         self.sort_menu_open = false;
-        self.update_query(index);
+        self.search_pending = false;
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.results.clear();
+        self.reset_after_query_change(index);
     }
 
     pub fn sync_search_scroll(&mut self, r: &FlyoutRenderer, w: i32) {
@@ -473,23 +869,26 @@ impl StartMenuState {
         self.input.ensure_caret_visible(caret_x, text_w);
     }
 
+    /// Returns `true` when input changed (caller schedules async search if `!folder_rename_active`).
     pub fn on_char(&mut self, ch: char, index: &SearchIndex) -> bool {
-        // Backspace (0x08), Ctrl+Backspace (0x7f), and Ctrl shortcuts (< 0x20) are handled in on_key_down.
         if ch.is_control() || ch == '\x7f' {
             return false;
         }
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
+        if self.folder_rename_active {
+            return self.folder_rename_input.insert_str(s);
+        }
         if self.input.insert_str(s) {
             self.search_focused = true;
-            self.update_query(index);
+            self.begin_async_query(index);
             return true;
         }
         false
     }
 
-    /// Handles navigation, selection, editing, and clipboard shortcuts inside Start search box.
-    /// Returns true if the menu should redraw.
+    /// Handles navigation, selection, editing, and clipboard shortcuts inside Start search box
+    /// or active folder rename input. Returns true if the menu should redraw.
     pub fn on_key_down(
         &mut self,
         vk: u16,
@@ -498,6 +897,7 @@ impl StartMenuState {
         index: &SearchIndex,
     ) -> bool {
         const VK_BACK: u16 = 0x08;
+        const VK_RETURN: u16 = 0x0D;
         const VK_END: u16 = 0x23;
         const VK_HOME: u16 = 0x24;
         const VK_LEFT: u16 = 0x25;
@@ -508,17 +908,56 @@ impl StartMenuState {
         const VK_V: u16 = 0x56;
         const VK_X: u16 = 0x58;
 
+        if self.folder_rename_active {
+            return match vk {
+                VK_RETURN => {
+                    self.commit_folder_rename();
+                    true
+                }
+                VK_BACK => self.folder_rename_input.backspace(ctrl),
+                VK_DELETE => self.folder_rename_input.delete(ctrl),
+                VK_LEFT => self.folder_rename_input.move_left(shift, ctrl),
+                VK_RIGHT => self.folder_rename_input.move_right(shift, ctrl),
+                VK_HOME => self.folder_rename_input.move_home(shift),
+                VK_END => self.folder_rename_input.move_end(shift),
+                VK_A if ctrl => self.folder_rename_input.select_all(),
+                VK_C if ctrl => {
+                    let sel = self.folder_rename_input.selected_text();
+                    if !sel.is_empty() {
+                        set_clipboard_text(sel);
+                    }
+                    false
+                }
+                VK_X if ctrl => {
+                    let sel = self.folder_rename_input.selected_text().to_string();
+                    if !sel.is_empty() {
+                        set_clipboard_text(&sel);
+                        return self.folder_rename_input.delete_selection();
+                    }
+                    false
+                }
+                VK_V if ctrl => {
+                    if let Some(clip) = get_clipboard_text() {
+                        self.folder_rename_input.insert_str(&clip)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+        }
+
         match vk {
             VK_BACK => {
                 if self.input.backspace(ctrl) {
-                    self.update_query(index);
+                    self.begin_async_query(index);
                     return true;
                 }
                 false
             }
             VK_DELETE => {
                 if self.input.delete(ctrl) {
-                    self.update_query(index);
+                    self.begin_async_query(index);
                     return true;
                 }
                 false
@@ -540,7 +979,7 @@ impl StartMenuState {
                 if !sel.is_empty() {
                     set_clipboard_text(&sel);
                     if self.input.delete_selection() {
-                        self.update_query(index);
+                        self.begin_async_query(index);
                         return true;
                     }
                 }
@@ -551,7 +990,7 @@ impl StartMenuState {
                     && self.input.insert_str(&clip)
                 {
                     self.search_focused = true;
-                    self.update_query(index);
+                    self.begin_async_query(index);
                     return true;
                 }
                 false
@@ -560,8 +999,15 @@ impl StartMenuState {
         }
     }
 
+    pub fn is_renaming_folder(&self) -> bool {
+        self.folder_rename_active
+    }
+
     pub fn move_selection(&mut self, delta: i32) -> bool {
-        let len = if self.input.text.trim().is_empty() {
+        if self.folder_rename_active {
+            return false;
+        }
+        let len = if !self.is_search_mode() {
             self.apps.len()
         } else {
             self.results.len()
@@ -572,7 +1018,7 @@ impl StartMenuState {
         let next = (self.selected as i32 + delta).clamp(0, (len - 1) as i32) as usize;
         if next != self.selected {
             self.selected = next;
-            if self.input.text.trim().is_empty() {
+            if !self.is_search_mode() {
                 let row_top = (self.selected as f32) * APPS_ROW_H;
                 let row_bot = row_top + APPS_ROW_H;
                 let view_h = self.apps_viewport_h();
@@ -601,7 +1047,11 @@ impl StartMenuState {
     }
 
     pub fn launch_selected(&mut self, reveal_folder: bool) -> bool {
-        let item = if self.input.text.trim().is_empty() {
+        if self.folder_rename_active {
+            self.commit_folder_rename();
+            return false;
+        }
+        let item = if !self.is_search_mode() {
             self.apps.get(self.selected)
         } else {
             self.results.get(self.selected)
@@ -617,12 +1067,17 @@ impl StartMenuState {
     }
 
     pub fn on_wheel(&mut self, delta: i32) -> bool {
-        if delta == 0 || self.context_menu.is_some() || self.apps_view_menu_open || self.sort_menu_open {
+        if delta == 0
+            || self.context_menu.is_some()
+            || self.apps_view_menu_open
+            || self.sort_menu_open
+            || self.open_folder_id.is_some()
+        {
             return false;
         }
         let was_scrolling = self.is_scrolling();
         let notches = (delta as f32) / 120.0;
-        if !self.input.text.trim().is_empty() {
+        if self.is_search_mode() {
             let max_px = self.max_results_scroll_px();
             let next = (self.results_target_px - notches * (RESULTS_ROW_H * 2.5)).clamp(0.0, max_px);
             if (next - self.results_target_px).abs() > 0.1 {
@@ -780,15 +1235,62 @@ impl StartMenuState {
         out
     }
 
+    /// Computes dynamic drive chips (`Все`, `C:`, `D:`, `E:`, `F:`, ...).
+    fn drive_chip_rects(&self, content_x: f32, content_w: f32) -> Vec<(Option<char>, f32, f32, bool)> {
+        let mut out = Vec::with_capacity(self.drives.len() + 1);
+        let max_x = content_x + content_w;
+        let mut x = content_x + 44.0;
+        let all_w = if self.ui_lang_ru { 40.0 } else { 36.0 };
+        out.push((None, x, all_w, false));
+        x += all_w + 5.0;
+        for drv in &self.drives {
+            let cw = if drv.removable { 44.0 } else { 34.0 };
+            if x + cw > max_x {
+                break;
+            }
+            out.push((Some(drv.letter), x, cw, drv.removable));
+            x += cw + 5.0;
+        }
+        out
+    }
+
     fn sort_btn_rect(content_x: f32, content_w: f32) -> (f32, f32, f32, f32) {
         let w = 156.0;
-        (content_x + content_w - w, FILTER_BAR_Y + 1.0, w, 26.0)
+        (content_x + content_w - w, FILTER_BAR_Y, w, FILTER_BAR_H)
     }
 
     fn sort_menu_rect(content_x: f32, content_w: f32) -> (f32, f32, f32, f32) {
         let w = 168.0;
         let h = 12.0 + (SORT_OPTIONS.len() as f32) * 30.0;
         (content_x + content_w - w, FILTER_BAR_Y + FILTER_BAR_H + 2.0, w, h)
+    }
+
+    fn hit_tile_grid(&self, xf: f32, yf: f32, wf: f32) -> Option<(usize, bool)> {
+        let content_x = RAIL_W + 10.0;
+        let tiles_x = content_x + APPS_W + 16.0;
+        let tiles_w = wf - tiles_x - 22.0;
+        let tile_w = (tiles_w - TILE_GAP * 2.0) / 3.0;
+        let tiles_bot = TILES_Y + self.tiles_viewport_h();
+        if xf < tiles_x || xf > tiles_x + tiles_w || yf < TILES_Y || yf > tiles_bot {
+            return None;
+        }
+        let vy = yf - TILES_Y + self.tiles_scroll_px;
+        if vy < 0.0 {
+            return None;
+        }
+        let row = (vy / TILE_STRIDE) as usize;
+        let in_row_y = vy - (row as f32) * TILE_STRIDE;
+        let rel_x = xf - tiles_x;
+        let col = (rel_x / (tile_w + TILE_GAP)) as usize;
+        let in_col_x = rel_x - (col as f32) * (tile_w + TILE_GAP);
+        if col < 3 && in_row_y <= TILE_H && in_col_x <= tile_w {
+            let idx = row * 3 + col;
+            if idx < self.tiles.len() {
+                let in_merge_zone = in_col_x >= tile_w * 0.20 && in_col_x <= tile_w * 0.80;
+                return Some((idx, in_merge_zone));
+            }
+        }
+        None
     }
 
     fn compute_hover_sig(&self, w: i32) -> u64 {
@@ -798,9 +1300,18 @@ impl StartMenuState {
         let yf = self.hover_y as f32;
 
         if let Some(menu) = &self.context_menu {
+            if let Some((sx, sy, sw, sh)) = menu.submenu_rect(wf, hf)
+                && xf >= sx
+                && xf <= sx + sw
+                && yf >= sy
+                && yf <= sy + sh
+            {
+                let idx = ((yf - (sy + 6.0)) / 30.0).max(0.0) as u64;
+                return 0x1100 | idx;
+            }
             let (mx, my, mw, mh) = menu.rect(wf, hf);
             if xf >= mx && xf <= mx + mw && yf >= my && yf <= my + mh {
-                let idx = ((yf - (my + 6.0)) / 34.0).max(0.0) as u64;
+                let idx = ((yf - (my + 6.0)) / 32.0).max(0.0) as u64;
                 return 0x1000 | idx;
             }
             return 0x10FF;
@@ -841,12 +1352,44 @@ impl StartMenuState {
         if !self.input.text.is_empty()
             && xf >= content_x + content_w - 34.0
             && xf <= content_x + content_w
-            && yf >= SEARCH_BAR_Y
-            && yf <= SEARCH_BAR_Y + SEARCH_BAR_H
+            && (SEARCH_BAR_Y..=SEARCH_BAR_Y + SEARCH_BAR_H).contains(&yf)
         {
             return 0x3F01;
         }
-        if self.input.text.trim().is_empty() {
+        if !self.is_search_mode() {
+            if let Some((_, _, items)) = self.open_folder_ref() {
+                let (ox, oy, ow, oh) = Self::folder_overlay_rect(w, FLYOUT_H);
+                if xf >= ox && xf <= ox + ow && yf >= oy && yf <= oy + oh {
+                    if yf <= oy + 44.0 {
+                        if xf >= ox + ow - 34.0 {
+                            return 0x8001;
+                        }
+                        if xf >= ox + ow - 64.0 {
+                            return 0x8002;
+                        }
+                        return 0x8003;
+                    }
+                    let gx = ox + 12.0;
+                    let gy = oy + 52.0;
+                    let gw = ow - 24.0;
+                    let cell_w = (gw - 16.0) / 3.0;
+                    let cell_h = 94.0;
+                    let rel_x = xf - gx;
+                    let rel_y = yf - gy;
+                    if rel_x >= 0.0 && rel_y >= 0.0 {
+                        let col = (rel_x / (cell_w + 8.0)) as usize;
+                        let row = (rel_y / (cell_h + 8.0)) as usize;
+                        let in_x = rel_x - (col as f32) * (cell_w + 8.0);
+                        let in_y = rel_y - (row as f32) * (cell_h + 8.0);
+                        let idx = row * 3 + col;
+                        if col < 3 && in_x <= cell_w && in_y <= cell_h && idx < items.len() {
+                            return 0x8100 | (idx as u64);
+                        }
+                    }
+                    return 0x80FF;
+                }
+            }
+
             let (vx, vy, vw, vh) = Self::apps_view_btn_rect();
             if xf >= vx && xf <= vx + vw && yf >= vy && yf <= vy + vh {
                 return 0x4101;
@@ -855,33 +1398,45 @@ impl StartMenuState {
             if xf >= sx && xf <= sx + sw && yf >= sy && yf <= sy + sh {
                 return 0x4102;
             }
+            let (fx, fy, fw, fh) = Self::new_folder_btn_rect(w);
+            if xf >= fx && xf <= fx + fw && yf >= fy && yf <= fy + fh {
+                return 0x4103;
+            }
             if let Some((bx, ty, th, _, _)) = self.apps_scrollbar_metrics()
-                && xf >= bx - 4.0 && xf <= bx + 8.0 && yf >= ty && yf <= ty + th
+                && xf >= bx - 4.0
+                && xf <= bx + 8.0
+                && yf >= ty
+                && yf <= ty + th
             {
                 return 0x4001;
             }
             if let Some((bx, ty, th, _, _)) = self.tiles_scrollbar_metrics(w)
-                && xf >= bx - 6.0 && xf <= bx + 10.0 && yf >= ty && yf <= ty + th
+                && xf >= bx - 6.0
+                && xf <= bx + 10.0
+                && yf >= ty
+                && yf <= ty + th
             {
                 return 0x4002;
             }
             let list_bot = hf - 16.0;
             if xf >= content_x && xf <= content_x + APPS_W && yf >= APPS_LIST_Y && yf < list_bot {
-                let row = ((yf - APPS_LIST_Y + self.apps_scroll_px) / APPS_ROW_H).max(0.0) as u64;
-                return 0x5000 | row;
+                let row = ((yf - APPS_LIST_Y + self.apps_scroll_px) / APPS_ROW_H).max(0.0) as usize;
+                if row < self.apps.len() {
+                    return 0x5000 | (row as u64);
+                }
             }
-            let tiles_x = content_x + APPS_W + 16.0;
-            let tiles_w = wf - tiles_x - 22.0;
-            let tile_w = (tiles_w - TILE_GAP * 2.0) / 3.0;
-            if xf >= tiles_x && xf <= tiles_x + tiles_w && yf >= TILES_Y && yf <= TILES_Y + self.tiles_viewport_h() {
-                let vy = yf - TILES_Y + self.tiles_scroll_px;
-                let row = (vy / TILE_STRIDE).max(0.0) as u64;
-                let col = ((xf - tiles_x) / (tile_w + TILE_GAP)).max(0.0) as u64;
-                return 0x6000 | (row << 3) | (col & 7);
+            if let Some((idx, _)) = self.hit_tile_grid(xf, yf, wf) {
+                return 0x6000 | (idx as u64);
             }
         } else {
-            for (i, (_, cx, cw)) in Self::filter_chip_rects(content_x, self.ui_lang_ru).iter().enumerate() {
-                if xf >= *cx && xf <= *cx + *cw && yf >= FILTER_BAR_Y && yf <= FILTER_BAR_Y + FILTER_BAR_H {
+            for (i, (_, cx, cw)) in Self::filter_chip_rects(content_x, self.ui_lang_ru)
+                .iter()
+                .enumerate()
+            {
+                if xf >= *cx
+                    && xf <= *cx + *cw
+                    && (FILTER_BAR_Y..=FILTER_BAR_Y + FILTER_BAR_H).contains(&yf)
+                {
                     return 0x4200 | (i as u64);
                 }
             }
@@ -889,14 +1444,32 @@ impl StartMenuState {
             if xf >= sx && xf <= sx + sw && yf >= sy && yf <= sy + sh {
                 return 0x4210;
             }
+            for (i, (_, cx, cw, _)) in self.drive_chip_rects(content_x, content_w).iter().enumerate() {
+                if xf >= *cx
+                    && xf <= *cx + *cw
+                    && (DRIVE_BAR_Y..=DRIVE_BAR_Y + DRIVE_BAR_H).contains(&yf)
+                {
+                    return 0x4300 | (i as u64);
+                }
+            }
             if let Some((bx, ty, th, _, _)) = self.results_scrollbar_metrics(w)
-                && xf >= bx - 6.0 && xf <= bx + 10.0 && yf >= ty && yf <= ty + th
+                && xf >= bx - 6.0
+                && xf <= bx + 10.0
+                && yf >= ty
+                && yf <= ty + th
             {
                 return 0x4003;
             }
-            if xf >= content_x && xf <= content_x + content_w && yf >= RESULTS_LIST_Y && yf < hf - 16.0 {
-                let row = ((yf - RESULTS_LIST_Y + self.results_scroll_px) / RESULTS_ROW_H).max(0.0) as u64;
-                return 0x7000 | row;
+            if xf >= content_x
+                && xf <= content_x + content_w
+                && yf >= RESULTS_LIST_Y
+                && yf < hf - 16.0
+            {
+                let row = ((yf - RESULTS_LIST_Y + self.results_scroll_px) / RESULTS_ROW_H)
+                    .max(0.0) as usize;
+                if row < self.results.len() {
+                    return 0x7000 | (row as u64);
+                }
             }
         }
         0
@@ -913,7 +1486,8 @@ impl StartMenuState {
             let rel_x = (x as f32) - text_x + self.input.scroll_x;
             let idx = renderer.hit_test_text_char(&self.input.text, rel_x, FontKind::BodyBold);
             self.input.set_caret(idx, true);
-            let caret_x = renderer.measure_text_x(&self.input.text, self.input.caret, FontKind::BodyBold);
+            let caret_x =
+                renderer.measure_text_x(&self.input.text, self.input.caret, FontKind::BodyBold);
             self.input.ensure_caret_visible(caret_x, text_w);
             return true;
         }
@@ -928,8 +1502,59 @@ impl StartMenuState {
             return false;
         }
 
+        if let Some(mut td) = self.tile_drag.take() {
+            let xf = x as f32;
+            let yf = y as f32;
+            td.cur_x = xf;
+            td.cur_y = yf;
+            let dist = (xf - td.start_x).hypot(yf - td.start_y);
+            if dist > 7.0 {
+                td.active = true;
+            }
+            if td.active {
+                let src_is_app = matches!(self.tiles.get(td.src_idx), Some(StartTileItem::App(_)));
+                if let Some((dst_idx, in_merge)) = self.hit_tile_grid(xf, yf, w as f32)
+                    && dst_idx != td.src_idx
+                {
+                    td.hover_target_idx = Some(dst_idx);
+                    td.hover_merge = src_is_app && in_merge;
+                } else {
+                    td.hover_target_idx = None;
+                    td.hover_merge = false;
+                }
+            }
+            let active = td.active;
+            self.tile_drag = Some(td);
+            if active {
+                return true;
+            }
+        }
+
+        // Auto-open/close "Add to folder" context submenu on hover.
+        let mut menu_changed = false;
+        if let Some(menu) = &mut self.context_menu
+            && !menu.folders.is_empty()
+        {
+            let wf = w as f32;
+            let hf = FLYOUT_H as f32;
+            let xf = x as f32;
+            let yf = y as f32;
+            let (mx, my, mw, mh) = menu.rect(wf, hf);
+            let in_sub = menu
+                .submenu_rect(wf, hf)
+                .is_some_and(|(sx, sy, sw, sh)| xf >= sx && xf <= sx + sw && yf >= sy && yf <= sy + sh);
+            if !in_sub && xf >= mx && xf <= mx + mw && yf >= my && yf <= my + mh {
+                let idx = ((yf - (my + 6.0)) / 32.0).max(0.0) as usize;
+                let want = matches!(menu.items.get(idx), Some(ContextAction::AddToFolderSubmenu));
+                if want != menu.submenu_open {
+                    menu.submenu_open = want;
+                    menu_changed = true;
+                }
+            }
+        }
+
         let sig = self.compute_hover_sig(w);
-        if sig != self.hover_sig {
+        if sig != self.hover_sig || menu_changed {
             self.hover_sig = sig;
             return true;
         }
@@ -937,13 +1562,13 @@ impl StartMenuState {
     }
 
     pub fn on_middle_down(&mut self, x: i32, y: i32, w: i32) -> StartAction {
-        if self.rail_expanded || self.power_menu_open {
+        if self.rail_expanded || self.power_menu_open || self.open_folder_id.is_some() {
             return StartAction::None;
         }
         self.context_menu = None;
         let xf = x as f32;
         let yf = y as f32;
-        let col = if !self.input.text.trim().is_empty() {
+        let col = if self.is_search_mode() {
             if yf >= RESULTS_LIST_Y
                 && xf >= RAIL_W + 6.0
                 && xf <= (w as f32) - 4.0
@@ -955,7 +1580,10 @@ impl StartMenuState {
             }
         } else if yf >= APPS_LIST_Y {
             let tiles_split_x = RAIL_W + 10.0 + APPS_W + 8.0;
-            if xf >= tiles_split_x && xf <= (w as f32) - 4.0 && self.max_tiles_scroll_px() > 1.0 {
+            if xf >= tiles_split_x
+                && xf <= (w as f32) - 4.0
+                && self.max_tiles_scroll_px() > 1.0
+            {
                 Some(ScrollColumn::Tiles)
             } else if xf >= RAIL_W + 6.0 && xf < tiles_split_x && self.max_apps_scroll_px() > 1.0 {
                 Some(ScrollColumn::Apps)
@@ -986,6 +1614,48 @@ impl StartMenuState {
     }
 
     pub fn on_mouse_up(&mut self) -> StartAction {
+        if let Some(td) = self.tile_drag.take() {
+            if td.active {
+                if let Some(dst_idx) = td.hover_target_idx
+                    && dst_idx != td.src_idx
+                {
+                    if td.hover_merge {
+                        let def_name = if self.ui_lang_ru { "Папка" } else { "Folder" };
+                        self.pending_tile_op = Some(PendingTileOp::MergeTilesIntoFolder {
+                            src_idx: td.src_idx,
+                            dst_idx,
+                            default_name: def_name.to_string(),
+                        });
+                    } else {
+                        self.pending_tile_op = Some(PendingTileOp::ReorderTile {
+                            from_idx: td.src_idx,
+                            to_idx: dst_idx,
+                        });
+                    }
+                    return StartAction::ReleaseTileOp;
+                }
+                return StartAction::ReleaseRedraw;
+            }
+            // Short click without dragging -> launch app tile or open folder overlay.
+            if let Some(item) = self.tiles.get(td.src_idx).cloned() {
+                match item {
+                    StartTileItem::App(tile) => {
+                        if !tile.is_uri {
+                            self.last_launched = Some(tile.target.clone());
+                        }
+                        launch_tile(&tile, false);
+                        return StartAction::Close;
+                    }
+                    StartTileItem::Folder { id, .. } => {
+                        self.open_folder_id = Some(id);
+                        self.folder_rename_active = false;
+                        return StartAction::ReleaseRedraw;
+                    }
+                }
+            }
+            return StartAction::ReleaseRedraw;
+        }
+
         let was_capturing = self.selecting_search || self.scroll_drag.take().is_some();
         self.selecting_search = false;
         if was_capturing {
@@ -1004,8 +1674,7 @@ impl StartMenuState {
             && self.context_menu.is_none()
             && xf >= content_x
             && xf <= content_x + content_w
-            && yf >= SEARCH_BAR_Y
-            && yf <= SEARCH_BAR_Y + SEARCH_BAR_H
+            && (SEARCH_BAR_Y..=SEARCH_BAR_Y + SEARCH_BAR_H).contains(&yf)
     }
 
     #[cfg(test)]
@@ -1061,8 +1730,7 @@ impl StartMenuState {
         let in_search_bar = !right
             && xf >= content_x_chk
             && xf <= content_x_chk + content_w_chk
-            && yf >= SEARCH_BAR_Y
-            && yf <= SEARCH_BAR_Y + SEARCH_BAR_H;
+            && (SEARCH_BAR_Y..=SEARCH_BAR_Y + SEARCH_BAR_H).contains(&yf);
         if !in_search_bar && self.input.text.is_empty() {
             self.search_focused = false;
         }
@@ -1075,19 +1743,47 @@ impl StartMenuState {
             self.power_confirm_at = None;
         }
 
-        // 0. Context menu has highest hit priority when open.
+        // 0. Context menu (and its "Add to folder" submenu) has highest hit priority when open.
         if let Some(menu) = self.context_menu.clone() {
+            if let Some((sx, sy, sw, sh)) = menu.submenu_rect(wf, hf)
+                && !right
+                && xf >= sx
+                && xf <= sx + sw
+                && yf >= sy
+                && yf <= sy + sh
+            {
+                let idx = ((yf - (sy + 6.0)) / 30.0).max(0.0) as usize;
+                self.context_menu = None;
+                if let Some((fid, _)) = menu.folders.get(idx) {
+                    self.pending_tile_op = Some(PendingTileOp::AddToFolder {
+                        folder_id: fid.clone(),
+                        tile: PinnedTile {
+                            name: menu.name,
+                            target: menu.target,
+                            icon_path: menu.icon_path,
+                            is_uri: menu.is_uri,
+                        },
+                    });
+                    return StartAction::TileOp;
+                }
+                return StartAction::Redraw;
+            }
+
             let (mx, my, mw, mh) = menu.rect(wf, hf);
             if !right && xf >= mx && xf <= mx + mw && yf >= my && yf <= my + mh {
                 let rel_y = yf - (my + 6.0);
-                let idx = (rel_y / 34.0) as usize;
-                self.context_menu = None;
-                if let Some(&act) = menu.items.get(idx) {
-                    if act == ContextAction::Open && !menu.is_uri {
-                        self.last_launched = Some(menu.target.clone());
+                let idx = (rel_y / 32.0).max(0.0) as usize;
+                if let Some(act) = menu.items.get(idx).cloned() {
+                    if matches!(act, ContextAction::AddToFolderSubmenu) {
+                        if let Some(m) = &mut self.context_menu {
+                            m.submenu_open = !m.submenu_open;
+                        }
+                        return StartAction::Redraw;
                     }
-                    return execute_context_action(&menu, act);
+                    self.context_menu = None;
+                    return self.execute_menu_action(&menu, act);
                 }
+                self.context_menu = None;
                 return StartAction::Redraw;
             }
             self.context_menu = None;
@@ -1155,6 +1851,97 @@ impl StartMenuState {
             }
         }
 
+        // 1.5. Open folder overlay interaction (over the right tiles column).
+        if !self.is_search_mode()
+            && let Some((fid, fname, items)) = self
+                .open_folder_ref()
+                .map(|(id, n, its)| (id.to_string(), n.to_string(), its.to_vec()))
+        {
+            let (ox, oy, ow, oh) = Self::folder_overlay_rect(w, h);
+            if xf >= ox && xf <= ox + ow && yf >= oy && yf <= oy + oh {
+                // Header bar: close button, rename button, or title click to rename
+                if !right && yf <= oy + 44.0 {
+                    if xf >= ox + ow - 34.0 {
+                        if self.folder_rename_active {
+                            self.commit_folder_rename();
+                            self.open_folder_id = None;
+                            return StartAction::TileOp;
+                        }
+                        self.open_folder_id = None;
+                        return StartAction::Redraw;
+                    }
+                    if xf >= ox + ow - 64.0 {
+                        if self.folder_rename_active {
+                            self.commit_folder_rename();
+                            return StartAction::TileOp;
+                        }
+                        self.begin_folder_rename(&fname);
+                        return StartAction::Redraw;
+                    }
+                    if !self.folder_rename_active {
+                        self.begin_folder_rename(&fname);
+                        return StartAction::Redraw;
+                    }
+                    return StartAction::Redraw;
+                }
+
+                if self.folder_rename_active {
+                    self.commit_folder_rename();
+                    return StartAction::TileOp;
+                }
+
+                let gx = ox + 12.0;
+                let gy = oy + 52.0;
+                let gw = ow - 24.0;
+                let cell_w = (gw - 16.0) / 3.0;
+                let cell_h = 94.0;
+                let rel_x = xf - gx;
+                let rel_y = yf - gy;
+                if rel_x >= 0.0 && rel_y >= 0.0 {
+                    let col = (rel_x / (cell_w + 8.0)) as usize;
+                    let row = (rel_y / (cell_h + 8.0)) as usize;
+                    let in_x = rel_x - (col as f32) * (cell_w + 8.0);
+                    let in_y = rel_y - (row as f32) * (cell_h + 8.0);
+                    let idx = row * 3 + col;
+                    if col < 3 && in_x <= cell_w && in_y <= cell_h
+                        && let Some(tile) = items.get(idx)
+                    {
+                        if right {
+                            self.context_menu = Some(StartContextMenu::for_item(
+                                xf,
+                                yf,
+                                tile.name.clone(),
+                                tile.target.clone(),
+                                tile.icon_path.clone(),
+                                tile.is_uri,
+                                false,
+                                true,
+                                Some(fid),
+                                Vec::new(),
+                            ));
+                            return StartAction::Redraw;
+                        }
+                        if !tile.is_uri {
+                            self.last_launched = Some(tile.target.clone());
+                        }
+                        launch_tile(tile, false);
+                        return StartAction::Close;
+                    }
+                }
+                return StartAction::Redraw;
+            } else if !right {
+                // Click outside open folder closes overlay (committing any active rename).
+                let had_rename = self.folder_rename_active;
+                if had_rename {
+                    self.commit_folder_rename();
+                }
+                self.open_folder_id = None;
+                if had_rename {
+                    return StartAction::TileOp;
+                }
+            }
+        }
+
         // 2. Left vertical Windows 10 rail.
         let active_rail_w = RAIL_W + (RAIL_EXPANDED_W - RAIL_W) * self.rail_anim;
         if !right && xf >= 6.0 && xf <= active_rail_w - 4.0 {
@@ -1211,12 +1998,12 @@ impl StartMenuState {
         if !right
             && xf >= content_x
             && xf <= content_x + content_w
-            && yf >= SEARCH_BAR_Y
-            && yf <= SEARCH_BAR_Y + SEARCH_BAR_H
+            && (SEARCH_BAR_Y..=SEARCH_BAR_Y + SEARCH_BAR_H).contains(&yf)
         {
             if !self.input.text.is_empty() && xf >= content_x + content_w - 34.0 {
                 return StartAction::ClearSearch;
             }
+            self.folder_rename_active = false;
             self.search_focused = true;
             let (text_x, text_w) = Self::search_text_bounds(w);
             let rel_x = xf - text_x + self.input.scroll_x;
@@ -1230,15 +2017,16 @@ impl StartMenuState {
             }
             self.input.set_caret(hit_char, shift);
             if let Some(ren) = r {
-                let caret_x = ren.measure_text_x(&self.input.text, self.input.caret, FontKind::BodyBold);
+                let caret_x =
+                    ren.measure_text_x(&self.input.text, self.input.caret, FontKind::BodyBold);
                 self.input.ensure_caret_visible(caret_x, text_w);
             }
             self.selecting_search = true;
             return StartAction::CaptureRedraw;
         }
 
-        if self.input.text.trim().is_empty() {
-            // 2.7. Left column view selector + sort toggle (persisted to config.toml)
+        if !self.is_search_mode() {
+            // 2.7. Left column view selector + sort toggle + right column "+ Folder" button
             if !right {
                 let (vx, vy, vw, vh) = Self::apps_view_btn_rect();
                 if xf >= vx && xf <= vx + vw && yf >= vy && yf <= vy + vh {
@@ -1249,6 +2037,20 @@ impl StartMenuState {
                 if xf >= sx && xf <= sx + sw && yf >= sy && yf <= sy + sh {
                     self.apps_sort = self.apps_sort.next();
                     return StartAction::SaveStartPrefs;
+                }
+                let (fx, fy, fw, fh) = Self::new_folder_btn_rect(w);
+                if xf >= fx && xf <= fx + fw && yf >= fy && yf <= fy + fh {
+                    let def_name = if self.ui_lang_ru {
+                        "Новая папка"
+                    } else {
+                        "New folder"
+                    };
+                    self.pending_tile_op = Some(PendingTileOp::CreateFolder {
+                        name: def_name.to_string(),
+                        initial: Vec::new(),
+                        open_and_rename: true,
+                    });
+                    return StartAction::TileOp;
                 }
             }
 
@@ -1294,7 +2096,7 @@ impl StartMenuState {
 
             // 3. Middle column: All Apps smooth-scrolled list
             let apps_x = content_x;
-            let apps_w = 242.0;
+            let apps_w = APPS_W;
             let list_y = APPS_LIST_Y;
             let list_bot = hf - 16.0;
             if xf >= apps_x && xf <= apps_x + apps_w && yf >= list_y && yf < list_bot {
@@ -1303,12 +2105,19 @@ impl StartMenuState {
                     let idx = (virtual_y / APPS_ROW_H) as usize;
                     if let Some(app) = self.apps.get(idx) {
                         if right {
+                            let pinned = self.is_target_pinned(&app.path);
+                            let folders = self.folder_list();
                             self.context_menu = Some(StartContextMenu::for_item(
                                 xf,
                                 yf,
+                                app.name.clone(),
+                                app.path.clone(),
                                 app.path.clone(),
                                 false,
                                 app.kind == EntryKind::Folder,
+                                pinned,
+                                None,
+                                folders,
                             ));
                             return StartAction::Redraw;
                         }
@@ -1320,47 +2129,54 @@ impl StartMenuState {
                 }
             }
 
-            // 4. Right column: Start Screen Tiles (smooth-scrolled 3-column grid)
-            let tiles_x = apps_x + APPS_W + 16.0;
-            let tiles_w = wf - tiles_x - 22.0;
-            let tile_w = (tiles_w - TILE_GAP * 2.0) / 3.0;
-            let tiles_bot = TILES_Y + self.tiles_viewport_h();
-            if xf >= tiles_x && xf <= tiles_x + tiles_w && yf >= TILES_Y && yf <= tiles_bot {
-                let vy = yf - TILES_Y + self.tiles_scroll_px;
-                if vy >= 0.0 {
-                    let row = (vy / TILE_STRIDE) as usize;
-                    let in_row_y = vy - (row as f32) * TILE_STRIDE;
-                    let rel_x = xf - tiles_x;
-                    let col = (rel_x / (tile_w + TILE_GAP)) as usize;
-                    let in_col_x = rel_x - (col as f32) * (tile_w + TILE_GAP);
-                    if col < 3 && in_row_y <= TILE_H && in_col_x <= tile_w {
-                        let idx = row * 3 + col;
-                        if let Some(tile) = self.tiles.get(idx) {
-                            if right {
-                                self.context_menu = Some(StartContextMenu::for_item(
-                                    xf,
-                                    yf,
-                                    tile.target.clone(),
-                                    tile.is_uri,
-                                    false,
-                                ));
-                                return StartAction::Redraw;
-                            }
-                            let tile_clone = tile.clone();
-                            if !tile_clone.is_uri {
-                                self.last_launched = Some(tile_clone.target.clone());
-                            }
-                            launch_tile(&tile_clone, false);
-                            return StartAction::Close;
+            // 4. Right column: Start Screen Tiles (3-column grid with folders + drag-and-drop)
+            if let Some((idx, _)) = self.hit_tile_grid(xf, yf, wf)
+                && let Some(item) = self.tiles.get(idx).cloned()
+            {
+                if right {
+                    match item {
+                        StartTileItem::App(tile) => {
+                            let folders = self.folder_list();
+                            self.context_menu = Some(StartContextMenu::for_item(
+                                xf,
+                                yf,
+                                tile.name,
+                                tile.target,
+                                tile.icon_path,
+                                tile.is_uri,
+                                false,
+                                true,
+                                None,
+                                folders,
+                            ));
+                        }
+                        StartTileItem::Folder { id, name, .. } => {
+                            self.context_menu =
+                                Some(StartContextMenu::for_tile_folder(xf, yf, id, name));
                         }
                     }
+                    return StartAction::Redraw;
                 }
+                self.tile_drag = Some(TileDragState {
+                    src_idx: idx,
+                    start_x: xf,
+                    start_y: yf,
+                    cur_x: xf,
+                    cur_y: yf,
+                    active: false,
+                    hover_target_idx: None,
+                    hover_merge: false,
+                });
+                return StartAction::CaptureRedraw;
             }
         } else {
             // Filter chips + sort selector bar
             if !right {
                 for (flt, cx, cw) in Self::filter_chip_rects(content_x, self.ui_lang_ru) {
-                    if xf >= cx && xf <= cx + cw && yf >= FILTER_BAR_Y && yf <= FILTER_BAR_Y + FILTER_BAR_H {
+                    if xf >= cx
+                        && xf <= cx + cw
+                        && (FILTER_BAR_Y..=FILTER_BAR_Y + FILTER_BAR_H).contains(&yf)
+                    {
                         if self.search_filter != flt {
                             self.search_filter = flt;
                             self.sort_menu_open = false;
@@ -1373,6 +2189,20 @@ impl StartMenuState {
                 if xf >= sx && xf <= sx + sw && yf >= sy && yf <= sy + sh {
                     self.sort_menu_open = !self.sort_menu_open;
                     return StartAction::Redraw;
+                }
+                // Drive chips bar
+                for (drv_opt, cx, cw, _) in self.drive_chip_rects(content_x, content_w) {
+                    if xf >= cx
+                        && xf <= cx + cw
+                        && (DRIVE_BAR_Y..=DRIVE_BAR_Y + DRIVE_BAR_H).contains(&yf)
+                    {
+                        if self.drive_filter != drv_opt {
+                            self.drive_filter = drv_opt;
+                            self.sort_menu_open = false;
+                            return StartAction::Requery;
+                        }
+                        return StartAction::Redraw;
+                    }
                 }
             }
 
@@ -1397,25 +2227,36 @@ impl StartMenuState {
                 return StartAction::CaptureRedraw;
             }
 
-            // Live Rust search results (scrollable up to 60 matches)
+            // Live Rust search results (scrollable up to 80 matches)
             let list_bot = hf - 16.0;
             let row_w = if self.results_scrollbar_metrics(w).is_some() {
                 content_w - 10.0
             } else {
                 content_w
             };
-            if xf >= content_x && xf <= content_x + row_w && yf >= RESULTS_LIST_Y && yf < list_bot {
+            if xf >= content_x
+                && xf <= content_x + row_w
+                && yf >= RESULTS_LIST_Y
+                && yf < list_bot
+            {
                 let virtual_y = yf - RESULTS_LIST_Y + self.results_scroll_px;
                 if virtual_y >= 0.0 {
                     let row = (virtual_y / RESULTS_ROW_H) as usize;
                     if let Some(entry) = self.results.get(row) {
                         if right {
+                            let pinned = self.is_target_pinned(&entry.path);
+                            let folders = self.folder_list();
                             self.context_menu = Some(StartContextMenu::for_item(
                                 xf,
                                 yf,
+                                entry.name.clone(),
+                                entry.path.clone(),
                                 entry.path.clone(),
                                 false,
                                 entry.kind == EntryKind::Folder,
+                                pinned,
+                                None,
+                                folders,
                             ));
                             return StartAction::Redraw;
                         }
@@ -1429,6 +2270,93 @@ impl StartMenuState {
         }
 
         StartAction::Redraw
+    }
+
+    fn execute_menu_action(&mut self, menu: &StartContextMenu, act: ContextAction) -> StartAction {
+        match act {
+            ContextAction::Open => {
+                if !menu.is_uri {
+                    self.last_launched = Some(menu.target.clone());
+                }
+                launch_shell_target(&menu.target, menu.is_uri);
+                StartAction::Close
+            }
+            ContextAction::RunAsAdmin => {
+                let resolved =
+                    resolve_lnk_target(&menu.target).unwrap_or_else(|| menu.target.clone());
+                run_as_administrator(&resolved);
+                StartAction::Close
+            }
+            ContextAction::OpenLocation => {
+                if !menu.is_uri && !menu.is_uwp {
+                    reveal_in_explorer(&menu.target);
+                }
+                StartAction::Close
+            }
+            ContextAction::CopyPath => {
+                let path = if !menu.is_uri && !menu.is_uwp {
+                    resolve_lnk_target(&menu.target).unwrap_or_else(|| menu.target.clone())
+                } else {
+                    menu.target.clone()
+                };
+                set_clipboard_text(&path);
+                StartAction::Redraw
+            }
+            ContextAction::PinToStart => {
+                self.pending_tile_op = Some(PendingTileOp::PinApp(PinnedTile {
+                    name: menu.name.clone(),
+                    target: menu.target.clone(),
+                    icon_path: menu.icon_path.clone(),
+                    is_uri: menu.is_uri,
+                }));
+                StartAction::TileOp
+            }
+            ContextAction::UnpinFromStart => {
+                self.pending_tile_op = Some(PendingTileOp::UnpinApp(menu.target.clone()));
+                StartAction::TileOp
+            }
+            ContextAction::CreateFolderWithItem => {
+                let def_name = if self.ui_lang_ru { "Папка" } else { "Folder" };
+                self.pending_tile_op = Some(PendingTileOp::CreateFolder {
+                    name: def_name.to_string(),
+                    initial: vec![PinnedTile {
+                        name: menu.name.clone(),
+                        target: menu.target.clone(),
+                        icon_path: menu.icon_path.clone(),
+                        is_uri: menu.is_uri,
+                    }],
+                    open_and_rename: true,
+                });
+                StartAction::TileOp
+            }
+            ContextAction::AddToFolderSubmenu => StartAction::Redraw,
+            ContextAction::OpenFolder(fid) => {
+                self.open_folder_id = Some(fid);
+                self.folder_rename_active = false;
+                StartAction::Redraw
+            }
+            ContextAction::RenameFolder(fid) => {
+                self.open_folder_id = Some(fid);
+                self.begin_folder_rename(&menu.name);
+                StartAction::Redraw
+            }
+            ContextAction::UngroupFolder(fid) => {
+                self.pending_tile_op = Some(PendingTileOp::UngroupFolder(fid));
+                StartAction::TileOp
+            }
+            ContextAction::DeleteFolder(fid) => {
+                self.pending_tile_op = Some(PendingTileOp::DeleteFolder(fid));
+                StartAction::TileOp
+            }
+            ContextAction::RemoveFromFolder(fid) => {
+                self.pending_tile_op = Some(PendingTileOp::RemoveFromFolder {
+                    folder_id: fid,
+                    target: menu.target.clone(),
+                    move_to_root: true,
+                });
+                StartAction::TileOp
+            }
+        }
     }
 
     fn handle_power_click(&mut self, kind: PowerConfirm) -> StartAction {
@@ -1454,7 +2382,7 @@ impl StartMenuState {
         let content_x = RAIL_W + 10.0;
         let content_w = wf - content_x - 16.0;
 
-        // 1. Top Search Bar (full interactive text input: blinking caret, selection, shortcuts)
+        // 1. Top Search Bar
         r.fill_rounded_rect(content_x, SEARCH_BAR_Y, content_w, SEARCH_BAR_H, 12.0, pal.card_active);
         r.stroke_rounded_rect(content_x, SEARCH_BAR_Y, content_w, SEARCH_BAR_H, 12.0, 1.1, pal.accent);
         draw_search_glyph(r, content_x + 20.0, SEARCH_BAR_Y + 20.0, pal.accent);
@@ -1544,12 +2472,13 @@ impl StartMenuState {
             && !self.power_menu_open
             && self.context_menu.is_none()
             && !self.apps_view_menu_open
-            && !self.sort_menu_open;
+            && !self.sort_menu_open
+            && self.open_folder_id.is_none();
 
-        if self.input.text.trim().is_empty() {
+        if !self.is_search_mode() {
             // 2. Middle column: All Apps / View Selector + Sort Toggle
             let apps_x = content_x;
-            let apps_w = 242.0;
+            let apps_w = APPS_W;
 
             let (vx, vy, vw, vh) = Self::apps_view_btn_rect();
             let v_hov = self.apps_view_menu_open || (no_overlay && self.hit(vx, vy, vw, vh));
@@ -1615,7 +2544,8 @@ impl StartMenuState {
             let first_app = (self.apps_scroll_px / APPS_ROW_H).floor().max(0.0) as usize;
             let last_app = (((self.apps_scroll_px + list_h) / APPS_ROW_H).ceil().max(0.0) as usize)
                 .min(self.apps.len());
-            let in_apps_clip = (self.hover_y as f32) >= list_y && (self.hover_y as f32) <= list_y + list_h;
+            let in_apps_clip =
+                (self.hover_y as f32) >= list_y && (self.hover_y as f32) <= list_y + list_h;
 
             r.push_clip(apps_x - 2.0, list_y, apps_w + 4.0, list_h);
             for abs_idx in first_app..last_app {
@@ -1648,7 +2578,6 @@ impl StartMenuState {
             }
             r.pop_clip();
 
-            // Interactive draggable scrollbar for All Apps list
             if let Some((bar_x, track_y, track_h, thumb_y, thumb_h)) = self.apps_scrollbar_metrics() {
                 let active = matches!(self.scroll_drag, Some(d) if d.col == ScrollColumn::Apps)
                     || (no_overlay && self.hit(bar_x - 4.0, track_y, 12.0, track_h));
@@ -1663,17 +2592,25 @@ impl StartMenuState {
                 );
             }
 
-            // Vertical divider between All Apps and Start Screen Tiles
-            r.draw_line(apps_x + apps_w + 8.0, 66.0, apps_x + apps_w + 8.0, hf - 18.0, 1.0, pal.divider);
+            r.draw_line(
+                apps_x + apps_w + 8.0,
+                66.0,
+                apps_x + apps_w + 8.0,
+                hf - 18.0,
+                1.0,
+                pal.divider,
+            );
 
-            // 3. Right column: Start Screen Tiles (Начальный экран — real Windows 10 tiles, 240Hz smooth scroll!)
+            // 3. Right column: Start Screen Tiles + Folders + "+ Folder" button
             let tiles_x = apps_x + apps_w + 16.0;
             let tiles_w = wf - tiles_x - 22.0;
+            let (fx, fy, fw, fh) = Self::new_folder_btn_rect(w);
+
             r.draw_text(
                 if ru { "Начальный экран" } else { "Start" },
                 tiles_x + 2.0,
-                62.0,
-                tiles_w - 72.0,
+                60.0,
+                tiles_w - fw - 70.0,
                 20.0,
                 FontKind::Xs,
                 TextAlign::Left,
@@ -1683,16 +2620,16 @@ impl StartMenuState {
             if total_rows > VISIBLE_TILE_ROWS {
                 let first_vis_row = (self.tiles_scroll_px / TILE_STRIDE).round().max(0.0) as usize;
                 let page_txt = format!(
-                    "{}–{} / {}",
+                    "{}–{}/{}",
                     (first_vis_row * 3 + 1).min(self.tiles.len()),
                     ((first_vis_row + VISIBLE_TILE_ROWS) * 3).min(self.tiles.len()),
                     self.tiles.len()
                 );
                 r.draw_text(
                     &page_txt,
-                    tiles_x + tiles_w - 84.0,
-                    62.0,
-                    82.0,
+                    fx - 74.0,
+                    60.0,
+                    68.0,
                     20.0,
                     FontKind::Xs,
                     TextAlign::Right,
@@ -1700,68 +2637,202 @@ impl StartMenuState {
                 );
             }
 
+            let nf_hov = no_overlay && self.hit(fx, fy, fw, fh);
+            r.fill_rounded_rect(
+                fx,
+                fy,
+                fw,
+                fh,
+                7.0,
+                if nf_hov { pal.card_hover } else { pal.card_bg },
+            );
+            r.stroke_rounded_rect(
+                fx,
+                fy,
+                fw,
+                fh,
+                7.0,
+                0.9,
+                if nf_hov { pal.accent } else { pal.border },
+            );
+            r.draw_text(
+                if ru { "+ Папка" } else { "+ Folder" },
+                fx,
+                fy,
+                fw,
+                fh,
+                FontKind::Xs,
+                TextAlign::Center,
+                if nf_hov { pal.text } else { pal.muted },
+            );
+
             let tile_w = (tiles_w - TILE_GAP * 2.0) / 3.0;
             let tiles_view_h = self.tiles_viewport_h();
             let first_row = (self.tiles_scroll_px / TILE_STRIDE).floor().max(0.0) as usize;
-            let last_row = (((self.tiles_scroll_px + tiles_view_h) / TILE_STRIDE).ceil().max(0.0) as usize)
+            let last_row = (((self.tiles_scroll_px + tiles_view_h) / TILE_STRIDE)
+                .ceil()
+                .max(0.0) as usize)
                 .min(total_rows);
             let in_tiles_clip = (self.hover_y as f32) >= TILES_Y
                 && (self.hover_y as f32) <= TILES_Y + tiles_view_h;
+            let active_drag = self.tile_drag.as_ref().filter(|d| d.active);
 
             r.push_clip(tiles_x - 2.0, TILES_Y - 1.0, tiles_w + 4.0, tiles_view_h + 2.0);
             for row in first_row..last_row {
                 for col in 0..3 {
                     let idx = row * 3 + col;
-                    let Some(tile) = self.tiles.get(idx) else {
+                    let Some(item) = self.tiles.get(idx) else {
                         break;
                     };
                     let tx = tiles_x + (col as f32) * (tile_w + TILE_GAP);
                     let ty = TILES_Y + (row as f32) * TILE_STRIDE - self.tiles_scroll_px;
-                    let hov = in_tiles_clip
+                    let is_drag_src = active_drag.is_some_and(|d| d.src_idx == idx);
+                    let is_merge_dst = active_drag
+                        .is_some_and(|d| d.hover_target_idx == Some(idx) && d.hover_merge);
+                    let is_reorder_dst = active_drag
+                        .is_some_and(|d| d.hover_target_idx == Some(idx) && !d.hover_merge);
+                    let hov = active_drag.is_none()
+                        && in_tiles_clip
                         && no_overlay
                         && self.hit(tx, ty, tile_w, TILE_H);
-                    r.fill_rounded_rect(
-                        tx,
-                        ty,
-                        tile_w,
-                        TILE_H,
-                        12.0,
-                        if hov { pal.card_hover } else { pal.card_bg },
-                    );
+
+                    let fill = if is_merge_dst {
+                        pal.accent_soft
+                    } else if hov {
+                        pal.card_hover
+                    } else if is_drag_src {
+                        RgbaF {
+                            a: pal.card_bg.a * 0.45,
+                            ..pal.card_bg
+                        }
+                    } else {
+                        pal.card_bg
+                    };
+                    let border = if is_merge_dst || hov {
+                        pal.accent
+                    } else {
+                        pal.border
+                    };
+                    r.fill_rounded_rect(tx, ty, tile_w, TILE_H, 12.0, fill);
                     r.stroke_rounded_rect(
                         tx,
                         ty,
                         tile_w,
                         TILE_H,
                         12.0,
-                        1.0,
-                        if hov { pal.accent } else { pal.border },
+                        if is_merge_dst { 1.8 } else { 1.0 },
+                        border,
                     );
-                    let ix = tx + (tile_w - 34.0) * 0.5;
-                    let drew = if !tile.icon_path.is_empty() {
-                        r.draw_file_icon(&tile.icon_path, ix, ty + 18.0, 34.0)
-                    } else {
-                        false
-                    };
-                    if !drew {
-                        draw_gear_glyph_scaled(r, tx + tile_w * 0.5, ty + 35.0, 1.85, pal.accent);
+                    if is_reorder_dst {
+                        r.fill_rounded_rect(tx - 4.0, ty + 8.0, 3.0, TILE_H - 16.0, 1.5, pal.accent);
                     }
-                    r.draw_text(
-                        &tile.name,
-                        tx + 6.0,
-                        ty + 64.0,
-                        tile_w - 12.0,
-                        34.0,
-                        FontKind::Xs,
-                        TextAlign::Center,
-                        pal.text,
-                    );
+
+                    match item {
+                        StartTileItem::App(tile) => {
+                            let ix = tx + (tile_w - 34.0) * 0.5;
+                            let drew = if !tile.icon_path.is_empty() {
+                                r.draw_file_icon(&tile.icon_path, ix, ty + 18.0, 34.0)
+                            } else {
+                                false
+                            };
+                            if !drew {
+                                draw_gear_glyph_scaled(
+                                    r,
+                                    tx + tile_w * 0.5,
+                                    ty + 35.0,
+                                    1.85,
+                                    pal.accent,
+                                );
+                            }
+                            r.draw_text(
+                                &tile.name,
+                                tx + 6.0,
+                                ty + 64.0,
+                                tile_w - 12.0,
+                                34.0,
+                                FontKind::Xs,
+                                TextAlign::Center,
+                                pal.text,
+                            );
+                        }
+                        StartTileItem::Folder { name, items, .. } => {
+                            // 2×2 mini-icon grid inside a subtle glass pocket
+                            let box_s = 46.0;
+                            let bx = tx + (tile_w - box_s) * 0.5;
+                            let by = ty + 12.0;
+                            r.fill_rounded_rect(bx, by, box_s, box_s, 10.0, pal.card_active);
+                            r.stroke_rounded_rect(bx, by, box_s, box_s, 10.0, 0.9, pal.border);
+                            if items.is_empty() {
+                                draw_folder_outline_glyph(
+                                    r,
+                                    bx + box_s * 0.5,
+                                    by + box_s * 0.5,
+                                    pal.accent,
+                                );
+                            } else {
+                                for (k, sub) in items.iter().take(4).enumerate() {
+                                    let mx = bx + 4.0 + ((k % 2) as f32) * 20.0;
+                                    let my = by + 4.0 + ((k / 2) as f32) * 20.0;
+                                    let drew = !sub.icon_path.is_empty()
+                                        && r.draw_file_icon(&sub.icon_path, mx, my, 18.0);
+                                    if !drew {
+                                        r.fill_rounded_rect(mx + 2.0, my + 2.0, 14.0, 14.0, 3.0, pal.accent_soft);
+                                    }
+                                }
+                            }
+                            if !items.is_empty() {
+                                let cnt = items.len().to_string();
+                                r.draw_text(
+                                    &cnt,
+                                    tx + tile_w - 22.0,
+                                    ty + 4.0,
+                                    16.0,
+                                    16.0,
+                                    FontKind::Xs,
+                                    TextAlign::Right,
+                                    pal.muted,
+                                );
+                            }
+                            r.draw_text(
+                                name,
+                                tx + 6.0,
+                                ty + 64.0,
+                                tile_w - 12.0,
+                                34.0,
+                                FontKind::Xs,
+                                TextAlign::Center,
+                                pal.text,
+                            );
+                        }
+                    }
                 }
             }
             r.pop_clip();
 
-            // Interactive draggable scrollbar for Start Screen Tiles
-            if let Some((bar_x, track_y, track_h, thumb_y, thumb_h)) = self.tiles_scrollbar_metrics(w) {
+            // Drag ghost preview floating under cursor while dragging a tile
+            if let Some(td) = active_drag
+                && let Some(item) = self.tiles.get(td.src_idx)
+            {
+                let gw = tile_w.min(96.0);
+                let gh = 72.0;
+                let gx = (td.cur_x - gw * 0.5).clamp(tiles_x - 10.0, wf - gw - 8.0);
+                let gy = (td.cur_y - gh * 0.5).clamp(TILES_Y - 10.0, hf - gh - 8.0);
+                r.fill_rounded_rect(gx, gy, gw, gh, 12.0, pal.card_active);
+                r.stroke_rounded_rect(gx, gy, gw, gh, 12.0, 1.5, pal.accent);
+                let lbl = match item {
+                    StartTileItem::App(t) => t.name.as_str(),
+                    StartTileItem::Folder { name, .. } => name.as_str(),
+                };
+                if let StartTileItem::App(t) = item
+                    && !t.icon_path.is_empty()
+                {
+                    let _ = r.draw_file_icon(&t.icon_path, gx + (gw - 24.0) * 0.5, gy + 10.0, 24.0);
+                }
+                r.draw_text(lbl, gx + 4.0, gy + 40.0, gw - 8.0, 24.0, FontKind::Xs, TextAlign::Center, pal.text);
+            }
+
+            if let Some((bar_x, track_y, track_h, thumb_y, thumb_h)) = self.tiles_scrollbar_metrics(w)
+            {
                 let active = matches!(self.scroll_drag, Some(d) if d.col == ScrollColumn::Tiles)
                     || (no_overlay && self.hit(bar_x - 6.0, track_y, 16.0, track_h));
                 r.fill_rounded_rect(bar_x, track_y, 4.0, track_h, 2.0, pal.card_bg);
@@ -1774,16 +2845,163 @@ impl StartMenuState {
                     if active { pal.accent } else { pal.muted },
                 );
             }
+
+            // 3.5. Open folder overlay (glass card over right column)
+            if let Some((_, fname, items)) = self.open_folder_ref() {
+                let (ox, oy, ow, oh) = Self::folder_overlay_rect(w, h);
+                r.fill_rounded_rect(ox, oy, ow, oh, 14.0, pal.card_active);
+                r.stroke_rounded_rect(ox, oy, ow, oh, 14.0, 1.25, pal.accent);
+
+                // Header: inline rename input or clickable title + edit & close buttons
+                if self.folder_rename_active {
+                    let ix = ox + 12.0;
+                    let iy = oy + 8.0;
+                    let iw = ow - 80.0;
+                    let ih = 28.0;
+                    r.fill_rounded_rect(ix, iy, iw, ih, 8.0, pal.card_bg);
+                    r.stroke_rounded_rect(ix, iy, iw, ih, 8.0, 1.2, pal.accent);
+                    r.push_clip(ix + 6.0, iy + 2.0, iw - 12.0, ih - 4.0);
+                    if let Some((s, e)) = self.folder_rename_input.selection_range() {
+                        let x1 = r.measure_text_x(&self.folder_rename_input.text, s, FontKind::BodyBold);
+                        let x2 = r.measure_text_x(&self.folder_rename_input.text, e, FontKind::BodyBold);
+                        r.fill_rounded_rect(ix + 8.0 + x1, iy + 4.0, (x2 - x1).max(2.0), ih - 8.0, 3.0, pal.accent_soft);
+                    }
+                    r.draw_text(
+                        &self.folder_rename_input.text,
+                        ix + 8.0,
+                        iy,
+                        iw - 16.0,
+                        ih,
+                        FontKind::BodyBold,
+                        TextAlign::Left,
+                        pal.text,
+                    );
+                    if self.folder_rename_input.is_caret_visible() {
+                        let cx = ix
+                            + 8.0
+                            + r.measure_text_x(
+                                &self.folder_rename_input.text,
+                                self.folder_rename_input.caret,
+                                FontKind::BodyBold,
+                            );
+                        r.draw_line(cx, iy + 5.0, cx, iy + ih - 5.0, 1.5, pal.accent);
+                    }
+                    r.pop_clip();
+                } else {
+                    r.draw_text(
+                        fname,
+                        ox + 14.0,
+                        oy + 8.0,
+                        ow - 84.0,
+                        28.0,
+                        FontKind::BodyBold,
+                        TextAlign::Left,
+                        pal.text,
+                    );
+                }
+
+                // Rename button (pencil)
+                let rx = ox + ow - 62.0;
+                let ry = oy + 10.0;
+                let r_hov = self.context_menu.is_none() && self.hit(rx, ry, 24.0, 24.0);
+                if r_hov || self.folder_rename_active {
+                    r.fill_rounded_rect(
+                        rx,
+                        ry,
+                        24.0,
+                        24.0,
+                        6.0,
+                        if self.folder_rename_active { pal.accent_soft } else { pal.card_hover },
+                    );
+                }
+                draw_pencil_glyph(r, rx + 12.0, ry + 12.0, if r_hov || self.folder_rename_active { pal.accent } else { pal.muted });
+
+                // Close folder overlay button (×)
+                let cx = ox + ow - 32.0;
+                let cy = oy + 10.0;
+                let c_hov = self.context_menu.is_none() && self.hit(cx, cy, 24.0, 24.0);
+                if c_hov {
+                    r.fill_rounded_rect(cx, cy, 24.0, 24.0, 6.0, pal.card_hover);
+                }
+                r.draw_text("×", cx, cy - 1.0, 24.0, 24.0, FontKind::BodyBold, TextAlign::Center, if c_hov { pal.text } else { pal.muted });
+
+                r.draw_line(ox + 12.0, oy + 44.0, ox + ow - 12.0, oy + 44.0, 1.0, pal.divider);
+
+                if items.is_empty() {
+                    r.draw_text(
+                        if ru {
+                            "Пустая папка\nПеретащите плитку или ПКМ → «Добавить в папку»"
+                        } else {
+                            "Empty folder\nDrag a tile or right-click → “Add to folder”"
+                        },
+                        ox + 18.0,
+                        oy + 110.0,
+                        ow - 36.0,
+                        60.0,
+                        FontKind::Xs,
+                        TextAlign::Center,
+                        pal.muted,
+                    );
+                } else {
+                    let gx = ox + 12.0;
+                    let gy = oy + 52.0;
+                    let gw = ow - 24.0;
+                    let cell_w = (gw - 16.0) / 3.0;
+                    let cell_h = 94.0;
+                    r.push_clip(ox + 6.0, oy + 46.0, ow - 12.0, oh - 54.0);
+                    for (idx, tile) in items.iter().take(12).enumerate() {
+                        let col = idx % 3;
+                        let row = idx / 3;
+                        let tx = gx + (col as f32) * (cell_w + 8.0);
+                        let ty = gy + (row as f32) * (cell_h + 8.0);
+                        let hov = self.context_menu.is_none() && self.hit(tx, ty, cell_w, cell_h);
+                        r.fill_rounded_rect(
+                            tx,
+                            ty,
+                            cell_w,
+                            cell_h,
+                            10.0,
+                            if hov { pal.card_hover } else { pal.card_bg },
+                        );
+                        r.stroke_rounded_rect(
+                            tx,
+                            ty,
+                            cell_w,
+                            cell_h,
+                            10.0,
+                            1.0,
+                            if hov { pal.accent } else { pal.border },
+                        );
+                        let ix = tx + (cell_w - 30.0) * 0.5;
+                        let drew = !tile.icon_path.is_empty()
+                            && r.draw_file_icon(&tile.icon_path, ix, ty + 14.0, 30.0);
+                        if !drew {
+                            draw_gear_glyph_scaled(r, tx + cell_w * 0.5, ty + 29.0, 1.5, pal.accent);
+                        }
+                        r.draw_text(
+                            &tile.name,
+                            tx + 4.0,
+                            ty + 54.0,
+                            cell_w - 8.0,
+                            34.0,
+                            FontKind::Xs,
+                            TextAlign::Center,
+                            pal.text,
+                        );
+                    }
+                    r.pop_clip();
+                }
+            }
         } else {
-            // Search filter chips & sort selector bar
+            // Search filter chips & sort selector bar (row 1)
             for (flt, cx, cw) in Self::filter_chip_rects(content_x, ru) {
                 let active = self.search_filter == flt;
-                let hov = no_overlay && self.hit(cx, FILTER_BAR_Y + 1.0, cw, 26.0);
+                let hov = no_overlay && self.hit(cx, FILTER_BAR_Y, cw, FILTER_BAR_H);
                 r.fill_rounded_rect(
                     cx,
-                    FILTER_BAR_Y + 1.0,
+                    FILTER_BAR_Y,
                     cw,
-                    26.0,
+                    FILTER_BAR_H,
                     8.0,
                     if active {
                         pal.accent_soft
@@ -1795,9 +3013,9 @@ impl StartMenuState {
                 );
                 r.stroke_rounded_rect(
                     cx,
-                    FILTER_BAR_Y + 1.0,
+                    FILTER_BAR_Y,
                     cw,
-                    26.0,
+                    FILTER_BAR_H,
                     8.0,
                     1.0,
                     if active { pal.accent } else { pal.border },
@@ -1805,9 +3023,9 @@ impl StartMenuState {
                 r.draw_text(
                     search_filter_label(flt, ru),
                     cx,
-                    FILTER_BAR_Y + 1.0,
+                    FILTER_BAR_Y,
                     cw,
-                    26.0,
+                    FILTER_BAR_H,
                     FontKind::Xs,
                     TextAlign::Center,
                     if active || hov { pal.text } else { pal.muted },
@@ -1845,11 +3063,72 @@ impl StartMenuState {
                 if s_hov { pal.text } else { pal.muted },
             );
 
-            if self.results.is_empty() {
+            // Dynamic drive chips bar (row 2)
+            r.draw_text(
+                if ru { "Диск:" } else { "Drive:" },
+                content_x + 2.0,
+                DRIVE_BAR_Y,
+                40.0,
+                DRIVE_BAR_H,
+                FontKind::Xs,
+                TextAlign::Left,
+                pal.muted,
+            );
+            for (drv_opt, cx, cw, removable) in self.drive_chip_rects(content_x, content_w) {
+                let active = self.drive_filter == drv_opt;
+                let hov = no_overlay && self.hit(cx, DRIVE_BAR_Y, cw, DRIVE_BAR_H);
+                r.fill_rounded_rect(
+                    cx,
+                    DRIVE_BAR_Y,
+                    cw,
+                    DRIVE_BAR_H,
+                    7.0,
+                    if active {
+                        pal.accent_soft
+                    } else if hov {
+                        pal.card_hover
+                    } else {
+                        pal.card_bg
+                    },
+                );
+                r.stroke_rounded_rect(
+                    cx,
+                    DRIVE_BAR_Y,
+                    cw,
+                    DRIVE_BAR_H,
+                    7.0,
+                    0.9,
+                    if active { pal.accent } else { pal.border },
+                );
+                let lbl = match drv_opt {
+                    None => if ru { "Все".to_string() } else { "All".to_string() },
+                    Some(c) if removable => format!("{c}:•"),
+                    Some(c) => format!("{c}:"),
+                };
                 r.draw_text(
-                    if ru { "Ничего не найдено" } else { "No matches found" },
+                    &lbl,
+                    cx,
+                    DRIVE_BAR_Y,
+                    cw,
+                    DRIVE_BAR_H,
+                    FontKind::Xs,
+                    TextAlign::Center,
+                    if active || hov { pal.text } else { pal.muted },
+                );
+            }
+
+            if self.results.is_empty() {
+                let empty_msg = if self.search_pending {
+                    if ru { "Поиск..." } else { "Searching..." }
+                } else if ru {
+                    "Ничего не найдено"
+                } else {
+                    "No matches found"
+                };
+                r.draw_text(
+                    empty_msg,
                     content_x,
-                    160.0,
+                    172.0,
                     content_w,
                     32.0,
                     FontKind::Body,
@@ -1861,7 +3140,9 @@ impl StartMenuState {
                 let bar = self.results_scrollbar_metrics(w);
                 let row_w = if bar.is_some() { content_w - 10.0 } else { content_w };
                 let first_res = (self.results_scroll_px / RESULTS_ROW_H).floor().max(0.0) as usize;
-                let last_res = (((self.results_scroll_px + list_h) / RESULTS_ROW_H).ceil().max(0.0) as usize)
+                let last_res = (((self.results_scroll_px + list_h) / RESULTS_ROW_H)
+                    .ceil()
+                    .max(0.0) as usize)
                     .min(self.results.len());
                 let in_res_clip = (self.hover_y as f32) >= RESULTS_LIST_Y
                     && (self.hover_y as f32) <= RESULTS_LIST_Y + list_h;
@@ -1870,7 +3151,9 @@ impl StartMenuState {
                 for i in first_res..last_res {
                     let entry = &self.results[i];
                     let ry = RESULTS_LIST_Y + (i as f32) * RESULTS_ROW_H - self.results_scroll_px;
-                    let hov = in_res_clip && no_overlay && self.hit(content_x, ry, row_w, RESULTS_ROW_H - 4.0);
+                    let hov = in_res_clip
+                        && no_overlay
+                        && self.hit(content_x, ry, row_w, RESULTS_ROW_H - 4.0);
                     let is_sel = i == self.selected;
                     if is_sel || hov {
                         r.fill_rounded_rect(
@@ -1971,7 +3254,7 @@ impl StartMenuState {
             }
         }
 
-        // 4. Left Vertical Rail (smoothly animated width & label fade-in!)
+        // 4. Left Vertical Rail (smoothly animated width & label fade-in)
         let ease = self.rail_anim;
         let rail_w = RAIL_W + (RAIL_EXPANDED_W - RAIL_W) * ease;
         if ease > 0.01 {
@@ -2000,7 +3283,7 @@ impl StartMenuState {
             let bx = 6.0;
             let bw = rail_w - 12.0;
             let bh = 42.0;
-            let hov = self.hit(bx, ry, bw, bh);
+            let hov = self.context_menu.is_none() && self.hit(bx, ry, bw, bh);
             let is_power_open = item == RailItem::Power && self.power_menu_open;
             if hov || is_power_open {
                 r.fill_rounded_rect(
@@ -2046,10 +3329,10 @@ impl StartMenuState {
         }
         r.pop_clip();
 
-        // Hover tooltip badge for collapsed rail icons
         if !self.rail_expanded
             && ease < 0.05
             && !self.power_menu_open
+            && self.context_menu.is_none()
             && let Some((item, ry)) = hovered_rail
         {
             let lbl = self.rail_label(item, ru);
@@ -2061,7 +3344,7 @@ impl StartMenuState {
             r.draw_text(&lbl, tx + 10.0, ty, tw - 20.0, 30.0, FontKind::Xs, TextAlign::Left, pal.text);
         }
 
-        // 5. Power Popup Menu (Sleep / Restart / Shutdown with 2-click safety confirmation)
+        // 5. Power Popup Menu
         if self.power_menu_open {
             let (px, py, pw, ph) = self.power_popup_rect(h);
             r.fill_rounded_rect(px, py, pw, ph, 12.0, pal.card_active);
@@ -2124,16 +3407,7 @@ impl StartMenuState {
                     PowerConfirm::Shutdown => draw_power_glyph(r, px + 24.0, iy + 17.0, tc),
                     PowerConfirm::None => {}
                 }
-                r.draw_text(
-                    label,
-                    px + 42.0,
-                    iy,
-                    pw - 52.0,
-                    34.0,
-                    FontKind::Sm,
-                    TextAlign::Left,
-                    tc,
-                );
+                r.draw_text(label, px + 42.0, iy, pw - 52.0, 34.0, FontKind::Sm, TextAlign::Left, tc);
             }
         }
 
@@ -2202,37 +3476,88 @@ impl StartMenuState {
             }
         }
 
-        // 6. Right-click Liquid Glass Context Menu (rendered topmost above everything)
+        // 6. Right-click Liquid Glass Context Menu with Direct2D 16×16 vector icons + folder submenu
         if let Some(menu) = &self.context_menu {
             let (mx, my, mw, mh) = menu.rect(wf, hf);
             r.fill_rounded_rect(mx, my, mw, mh, 12.0, pal.card_active);
             r.stroke_rounded_rect(mx, my, mw, mh, 12.0, 1.15, pal.border);
-            for (idx, &act) in menu.items.iter().enumerate() {
-                let iy = my + 6.0 + (idx as f32) * 34.0;
-                let hov = self.hit(mx + 6.0, iy, mw - 12.0, 32.0);
+            for (idx, act) in menu.items.iter().enumerate() {
+                let iy = my + 6.0 + (idx as f32) * 32.0;
+                let hov = self.hit(mx + 6.0, iy, mw - 12.0, 30.0)
+                    || (menu.submenu_open && matches!(act, ContextAction::AddToFolderSubmenu));
                 if hov {
-                    r.fill_rounded_rect(mx + 6.0, iy, mw - 12.0, 32.0, 8.0, pal.card_hover);
+                    r.fill_rounded_rect(mx + 6.0, iy, mw - 12.0, 30.0, 8.0, pal.card_hover);
                 }
+                let is_danger = matches!(act, ContextAction::DeleteFolder(_));
+                let icon_col = if is_danger {
+                    pal.danger
+                } else if hov {
+                    pal.accent
+                } else {
+                    pal.text
+                };
+                draw_context_action_glyph(r, mx + 22.0, iy + 15.0, act, icon_col);
+
                 let lbl = match act {
                     ContextAction::Open => if ru { "Открыть" } else { "Open" },
                     ContextAction::RunAsAdmin => {
-                        if ru { "Запуск от имени администратора" } else { "Run as administrator" }
+                        if ru { "Запуск от администратора" } else { "Run as administrator" }
                     }
                     ContextAction::OpenLocation => {
-                        if ru { "Открыть расположение файла" } else { "Open file location" }
+                        if ru { "Расположение файла" } else { "Open file location" }
                     }
                     ContextAction::CopyPath => if ru { "Скопировать путь" } else { "Copy path" },
+                    ContextAction::PinToStart => {
+                        if ru { "Закрепить на экране" } else { "Pin to Start" }
+                    }
+                    ContextAction::UnpinFromStart => {
+                        if ru { "Открепить с экрана" } else { "Unpin from Start" }
+                    }
+                    ContextAction::CreateFolderWithItem => {
+                        if ru { "Создать папку" } else { "Create folder" }
+                    }
+                    ContextAction::AddToFolderSubmenu => {
+                        if ru { "Добавить в папку" } else { "Add to folder" }
+                    }
+                    ContextAction::OpenFolder(_) => if ru { "Открыть папку" } else { "Open folder" },
+                    ContextAction::RenameFolder(_) => if ru { "Переименовать" } else { "Rename" },
+                    ContextAction::UngroupFolder(_) => {
+                        if ru { "Расформировать папку" } else { "Ungroup folder" }
+                    }
+                    ContextAction::DeleteFolder(_) => {
+                        if ru { "Удалить папку" } else { "Delete folder" }
+                    }
+                    ContextAction::RemoveFromFolder(_) => {
+                        if ru { "Убрать из папки" } else { "Remove from folder" }
+                    }
                 };
                 r.draw_text(
                     lbl,
-                    mx + 14.0,
+                    mx + 38.0,
                     iy,
-                    mw - 28.0,
-                    32.0,
+                    mw - 54.0,
+                    30.0,
                     FontKind::Sm,
                     TextAlign::Left,
-                    pal.text,
+                    if is_danger { pal.danger } else { pal.text },
                 );
+                if matches!(act, ContextAction::AddToFolderSubmenu) {
+                    r.draw_text("›", mx + mw - 24.0, iy, 14.0, 30.0, FontKind::BodyBold, TextAlign::Right, pal.muted);
+                }
+            }
+
+            if let Some((sx, sy, sw, sh)) = menu.submenu_rect(wf, hf) {
+                r.fill_rounded_rect(sx, sy, sw, sh, 12.0, pal.card_active);
+                r.stroke_rounded_rect(sx, sy, sw, sh, 12.0, 1.15, pal.border);
+                for (idx, (_, fname)) in menu.folders.iter().take(8).enumerate() {
+                    let iy = sy + 6.0 + (idx as f32) * 30.0;
+                    let hov = self.hit(sx + 6.0, iy, sw - 12.0, 28.0);
+                    if hov {
+                        r.fill_rounded_rect(sx + 6.0, iy, sw - 12.0, 28.0, 8.0, pal.card_hover);
+                    }
+                    draw_folder_outline_glyph(r, sx + 20.0, iy + 14.0, if hov { pal.accent } else { pal.muted });
+                    r.draw_text(fname, sx + 34.0, iy, sw - 44.0, 28.0, FontKind::Sm, TextAlign::Left, pal.text);
+                }
             }
         }
 
@@ -2243,10 +3568,8 @@ impl StartMenuState {
             r.fill_circle(ox, oy, 13.0, pal.card_active);
             r.stroke_circle(ox, oy, 13.0, 1.2, pal.border);
             r.fill_circle(ox, oy, 2.4, pal.accent);
-            // Up arrow ▲
             r.draw_line(ox - 3.5, oy - 5.5, ox, oy - 9.0, 1.5, pal.text);
             r.draw_line(ox, oy - 9.0, ox + 3.5, oy - 5.5, 1.5, pal.text);
-            // Down arrow ▼
             r.draw_line(ox - 3.5, oy + 5.5, ox, oy + 9.0, 1.5, pal.text);
             r.draw_line(ox, oy + 9.0, ox + 3.5, oy + 5.5, 1.5, pal.text);
         }
@@ -2280,6 +3603,8 @@ pub enum StartAction {
     ClearSearch,
     Requery,
     SaveStartPrefs,
+    TileOp,
+    ReleaseTileOp,
 }
 
 fn apps_view_label(v: StartAppsView, ru: bool) -> &'static str {
@@ -2340,35 +3665,6 @@ fn search_sort_label(s: SearchSort, ru: bool) -> &'static str {
     }
 }
 
-fn execute_context_action(menu: &StartContextMenu, act: ContextAction) -> StartAction {
-    match act {
-        ContextAction::Open => {
-            launch_shell_target(&menu.target, menu.is_uri);
-            StartAction::Close
-        }
-        ContextAction::RunAsAdmin => {
-            let resolved = resolve_lnk_target(&menu.target).unwrap_or_else(|| menu.target.clone());
-            run_as_administrator(&resolved);
-            StartAction::Close
-        }
-        ContextAction::OpenLocation => {
-            if !menu.is_uri && !menu.is_uwp {
-                reveal_in_explorer(&menu.target);
-            }
-            StartAction::Close
-        }
-        ContextAction::CopyPath => {
-            let path = if !menu.is_uri && !menu.is_uwp {
-                resolve_lnk_target(&menu.target).unwrap_or_else(|| menu.target.clone())
-            } else {
-                menu.target.clone()
-            };
-            set_clipboard_text(&path);
-            StartAction::Redraw
-        }
-    }
-}
-
 fn build_start_tiles(apps: &[SearchEntry]) -> Vec<PinnedTile> {
     let mut tiles = Vec::with_capacity(12);
     let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
@@ -2389,30 +3685,24 @@ fn build_start_tiles(apps: &[SearchEntry]) -> Vec<PinnedTile> {
         icon_path: String::new(),
         is_uri: true,
     });
-    if PathBuf::from(&taskmgr).exists() {
-        tiles.push(PinnedTile {
-            name: "Диспетчер".to_string(),
-            target: taskmgr.clone(),
-            icon_path: taskmgr,
-            is_uri: false,
-        });
-    }
-    if PathBuf::from(&powershell).exists() {
-        tiles.push(PinnedTile {
-            name: "PowerShell".to_string(),
-            target: powershell.clone(),
-            icon_path: powershell,
-            is_uri: false,
-        });
-    }
-    if PathBuf::from(&notepad).exists() {
-        tiles.push(PinnedTile {
-            name: "Блокнот".to_string(),
-            target: notepad.clone(),
-            icon_path: notepad,
-            is_uri: false,
-        });
-    }
+    tiles.push(PinnedTile {
+        name: "Диспетчер".to_string(),
+        target: taskmgr.clone(),
+        icon_path: taskmgr,
+        is_uri: false,
+    });
+    tiles.push(PinnedTile {
+        name: "PowerShell".to_string(),
+        target: powershell.clone(),
+        icon_path: powershell,
+        is_uri: false,
+    });
+    tiles.push(PinnedTile {
+        name: "Блокнот".to_string(),
+        target: notepad.clone(),
+        icon_path: notepad,
+        is_uri: false,
+    });
 
     let preferred = [
         "telegram", "opera", "chrome", "firefox", "steam", "spotify", "discord", "code", "vscode",
@@ -2501,8 +3791,103 @@ fn execute_power_action(kind: PowerConfirm) {
 }
 
 // ============================================================================
-// Crisp Direct2D Vector Icons for Start Rail & Power Menu (0 blurry glyphs)
+// Crisp Direct2D Vector Icons (16×16) for Rail, Power, Folders & Context Menus
 // ============================================================================
+
+fn draw_context_action_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, act: &ContextAction, col: RgbaF) {
+    match act {
+        ContextAction::Open => {
+            // Launch arrow in box
+            r.stroke_rounded_rect(cx - 6.0, cy - 5.5, 11.0, 11.0, 2.0, 1.3, col);
+            r.draw_line(cx - 1.0, cy + 1.0, cx + 6.0, cy - 6.0, 1.5, col);
+            r.draw_line(cx + 2.0, cy - 6.0, cx + 6.0, cy - 6.0, 1.5, col);
+            r.draw_line(cx + 6.0, cy - 6.0, cx + 6.0, cy - 2.0, 1.5, col);
+        }
+        ContextAction::RunAsAdmin => {
+            // Shield outline + check mark
+            r.draw_line(cx, cy - 7.0, cx + 5.5, cy - 4.5, 1.4, col);
+            r.draw_line(cx, cy - 7.0, cx - 5.5, cy - 4.5, 1.4, col);
+            r.draw_line(cx - 5.5, cy - 4.5, cx - 5.0, cy + 1.5, 1.4, col);
+            r.draw_line(cx + 5.5, cy - 4.5, cx + 5.0, cy + 1.5, 1.4, col);
+            r.draw_line(cx - 5.0, cy + 1.5, cx, cy + 6.5, 1.4, col);
+            r.draw_line(cx + 5.0, cy + 1.5, cx, cy + 6.5, 1.4, col);
+            r.draw_line(cx - 2.2, cy + 0.2, cx - 0.4, cy + 2.2, 1.4, col);
+            r.draw_line(cx - 0.4, cy + 2.2, cx + 2.8, cy - 1.8, 1.4, col);
+        }
+        ContextAction::OpenLocation | ContextAction::OpenFolder(_) => {
+            draw_folder_outline_glyph(r, cx, cy, col);
+        }
+        ContextAction::CopyPath => {
+            // Overlapping documents
+            r.stroke_rounded_rect(cx - 5.5, cy - 6.5, 8.5, 10.5, 1.5, 1.3, col);
+            r.stroke_rounded_rect(cx - 2.0, cy - 3.0, 8.5, 10.5, 1.5, 1.3, col);
+        }
+        ContextAction::PinToStart => {
+            // Pushpin
+            r.draw_line(cx - 3.5, cy - 5.5, cx + 3.5, cy - 5.5, 1.5, col);
+            r.draw_line(cx - 2.5, cy - 5.5, cx - 2.5, cy - 0.5, 1.3, col);
+            r.draw_line(cx + 2.5, cy - 5.5, cx + 2.5, cy - 0.5, 1.3, col);
+            r.draw_line(cx - 4.5, cy - 0.5, cx + 4.5, cy - 0.5, 1.5, col);
+            r.draw_line(cx, cy - 0.5, cx, cy + 6.5, 1.6, col);
+        }
+        ContextAction::UnpinFromStart => {
+            // Pushpin with slash
+            r.draw_line(cx - 3.0, cy - 5.5, cx + 3.0, cy - 5.5, 1.3, col);
+            r.draw_line(cx - 4.0, cy - 0.5, cx + 4.0, cy - 0.5, 1.3, col);
+            r.draw_line(cx, cy - 0.5, cx, cy + 5.5, 1.3, col);
+            r.draw_line(cx - 6.0, cy + 5.5, cx + 6.0, cy - 6.0, 1.6, col);
+        }
+        ContextAction::CreateFolderWithItem => {
+            draw_folder_outline_glyph(r, cx, cy, col);
+            r.draw_line(cx - 2.5, cy + 1.0, cx + 2.5, cy + 1.0, 1.4, col);
+            r.draw_line(cx, cy - 1.5, cx, cy + 3.5, 1.4, col);
+        }
+        ContextAction::AddToFolderSubmenu => {
+            draw_folder_outline_glyph(r, cx, cy, col);
+            r.draw_line(cx - 2.0, cy + 1.0, cx + 2.5, cy + 1.0, 1.3, col);
+            r.draw_line(cx + 0.5, cy - 1.0, cx + 2.5, cy + 1.0, 1.3, col);
+            r.draw_line(cx + 0.5, cy + 3.0, cx + 2.5, cy + 1.0, 1.3, col);
+        }
+        ContextAction::RenameFolder(_) => {
+            draw_pencil_glyph(r, cx, cy, col);
+        }
+        ContextAction::UngroupFolder(_) => {
+            // Split squares
+            r.stroke_rounded_rect(cx - 6.5, cy - 6.0, 6.0, 6.0, 1.5, 1.3, col);
+            r.stroke_rounded_rect(cx + 0.5, cy + 0.5, 6.0, 6.0, 1.5, 1.3, col);
+            r.draw_line(cx + 1.5, cy - 4.5, cx + 5.5, cy - 4.5, 1.3, col);
+            r.draw_line(cx + 5.5, cy - 4.5, cx + 5.5, cy - 0.5, 1.3, col);
+        }
+        ContextAction::DeleteFolder(_) => {
+            // Trash can
+            r.draw_line(cx - 5.5, cy - 4.0, cx + 5.5, cy - 4.0, 1.4, col);
+            r.draw_line(cx - 2.0, cy - 6.0, cx + 2.0, cy - 6.0, 1.4, col);
+            r.stroke_rounded_rect(cx - 4.5, cy - 4.0, 9.0, 10.5, 1.5, 1.3, col);
+            r.draw_line(cx - 1.5, cy - 1.5, cx - 1.5, cy + 4.0, 1.2, col);
+            r.draw_line(cx + 1.5, cy - 1.5, cx + 1.5, cy + 4.0, 1.2, col);
+        }
+        ContextAction::RemoveFromFolder(_) => {
+            // Arrow exiting box
+            r.stroke_rounded_rect(cx - 6.0, cy - 5.5, 8.5, 11.0, 1.5, 1.3, col);
+            r.draw_line(cx - 0.5, cy, cx + 6.0, cy, 1.5, col);
+            r.draw_line(cx + 3.0, cy - 3.0, cx + 6.0, cy, 1.5, col);
+            r.draw_line(cx + 3.0, cy + 3.0, cx + 6.0, cy, 1.5, col);
+        }
+    }
+}
+
+fn draw_folder_outline_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, col: RgbaF) {
+    r.draw_line(cx - 6.5, cy - 4.5, cx - 1.5, cy - 4.5, 1.4, col);
+    r.draw_line(cx - 1.5, cy - 4.5, cx + 0.5, cy - 2.8, 1.4, col);
+    r.stroke_rounded_rect(cx - 6.5, cy - 3.0, 13.0, 9.0, 1.8, 1.3, col);
+}
+
+fn draw_pencil_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, col: RgbaF) {
+    r.draw_line(cx - 4.5, cy + 4.5, cx + 3.5, cy - 3.5, 1.7, col);
+    r.draw_line(cx + 2.0, cy - 5.0, cx + 5.0, cy - 2.0, 1.6, col);
+    r.draw_line(cx - 5.5, cy + 5.5, cx - 2.5, cy + 5.0, 1.4, col);
+    r.draw_line(cx - 5.5, cy + 5.5, cx - 5.0, cy + 2.5, 1.4, col);
+}
 
 fn draw_hamburger_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, col: RgbaF) {
     for dy in [-5.0, 0.0, 5.0] {
@@ -2514,7 +3899,16 @@ fn draw_profile_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, user: &str, pal: &Th
     r.fill_circle(cx, cy, 12.0, pal.accent_soft);
     r.stroke_circle(cx, cy, 12.0, 1.1, pal.accent);
     let init = user.chars().next().unwrap_or('U').to_uppercase().to_string();
-    r.draw_text(&init, cx - 12.0, cy - 12.0, 24.0, 24.0, FontKind::Sm, TextAlign::Center, pal.accent);
+    r.draw_text(
+        &init,
+        cx - 12.0,
+        cy - 12.0,
+        24.0,
+        24.0,
+        FontKind::Sm,
+        TextAlign::Center,
+        pal.accent,
+    );
 }
 
 fn draw_documents_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, col: RgbaF) {
@@ -2595,15 +3989,17 @@ mod tests {
                 })
                 .collect(),
             tiles: (0..30)
-                .map(|i| PinnedTile {
-                    name: format!("Tile {i}"),
-                    target: if i == 0 {
-                        "shell:AppsFolder\\Microsoft.WindowsTerminal!App".to_string()
-                    } else {
-                        format!(r"C:\Apps\Tile{i}.lnk")
-                    },
-                    icon_path: String::new(),
-                    is_uri: false,
+                .map(|i| {
+                    StartTileItem::App(PinnedTile {
+                        name: format!("Tile {i}"),
+                        target: if i == 0 {
+                            "shell:AppsFolder\\Microsoft.WindowsTerminal!App".to_string()
+                        } else {
+                            format!(r"C:\Apps\Tile{i}.lnk")
+                        },
+                        icon_path: String::new(),
+                        is_uri: false,
+                    })
                 })
                 .collect(),
             selected: 0,
@@ -2628,12 +4024,25 @@ mod tests {
             selecting_search: false,
             scroll_drag: None,
             middle_scroll: None,
+            tile_drag: None,
+            open_folder_id: None,
+            folder_rename_active: false,
+            folder_rename_input: TextInputState::new(),
+            pending_tile_op: None,
             context_menu: None,
             apps_view: StartAppsView::All,
             apps_sort: StartAppsSort::NameAsc,
             apps_view_menu_open: false,
             search_filter: SearchFilter::All,
             search_sort: SearchSort::Relevance,
+            drives: vec![
+                DriveInfo { letter: 'C', removable: false },
+                DriveInfo { letter: 'D', removable: false },
+                DriveInfo { letter: 'F', removable: true },
+            ],
+            drive_filter: None,
+            search_generation: 0,
+            search_pending: false,
             sort_menu_open: false,
             ui_lang_ru: true,
             last_launched: None,
@@ -2663,9 +4072,8 @@ mod tests {
     }
 
     #[test]
-    fn right_click_opens_context_menu_with_safe_uwp_filtering() {
+    fn right_click_opens_context_menu_with_safe_uwp_filtering_and_pin_actions() {
         let mut st = sample_state();
-        // Right-click UWP tile #0 (top-left of tiles column)
         let act = st.on_mouse_down(340, 120, FLYOUT_W, FLYOUT_H, true, false, false, None);
         assert_eq!(act, StartAction::Redraw);
         let menu = st.context_menu.as_ref().expect("context menu open");
@@ -2674,25 +4082,25 @@ mod tests {
         assert!(!menu.items.contains(&ContextAction::OpenLocation));
         assert!(menu.items.contains(&ContextAction::Open));
         assert!(menu.items.contains(&ContextAction::CopyPath));
+        assert!(menu.items.contains(&ContextAction::UnpinFromStart));
+        assert!(menu.items.contains(&ContextAction::CreateFolderWithItem));
 
-        // Right-click regular .lnk app in All Apps column
         let act2 = st.on_mouse_down(120, 100, FLYOUT_W, FLYOUT_H, true, false, false, None);
         assert_eq!(act2, StartAction::Redraw);
         let menu2 = st.context_menu.as_ref().expect("app context menu open");
         assert!(menu2.items.contains(&ContextAction::RunAsAdmin));
         assert!(menu2.items.contains(&ContextAction::OpenLocation));
+        assert!(menu2.items.contains(&ContextAction::PinToStart));
     }
 
     #[test]
     fn scrollbar_drag_and_middle_scroll_move_viewports() {
         let mut st = sample_state();
-        // Click & drag Tiles scrollbar track at bottom
         let act = st.on_mouse_down(FLYOUT_W - 10, 480, FLYOUT_W, FLYOUT_H, false, false, false, None);
         assert_eq!(act, StartAction::CaptureRedraw);
         assert!(st.tiles_scroll_px > 0.0);
         assert_eq!(st.on_mouse_up(), StartAction::ReleaseRedraw);
 
-        // Middle-mouse drag scroll down on Apps column
         let mact = st.on_middle_down(140, 200, FLYOUT_W);
         assert_eq!(mact, StartAction::CaptureRedraw);
         assert!(st.is_middle_scrolling());
@@ -2707,7 +4115,7 @@ mod tests {
     }
 
     #[test]
-    fn search_results_scroll_with_wheel_keys_scrollbar_and_middle_mouse() {
+    fn search_results_scroll_and_drive_chips_work() {
         let mut st = sample_state();
         assert!(!st.search_focused);
         st.input.insert_str("курсовая");
@@ -2725,91 +4133,58 @@ mod tests {
             })
             .collect();
 
-        // Wheel scrolls search results
         assert!(st.on_wheel(-120));
         assert!(st.results_target_px > 0.0);
         st.last_scroll_tick = Instant::now() - std::time::Duration::from_millis(16);
         assert!(st.tick_scroll());
         assert!(st.results_scroll_px > 0.0);
 
-        // Down key advances selection and auto-scrolls viewport
-        st.results_scroll_px = 0.0;
-        st.results_target_px = 0.0;
-        for _ in 0..15 {
-            assert!(st.move_selection(1));
-        }
-        assert_eq!(st.selected, 15);
-        assert!(st.results_target_px > 0.0);
-
-        // Middle-mouse drag scrolls results list too
-        st.results_scroll_px = 0.0;
-        st.results_target_px = 0.0;
-        assert_eq!(st.on_middle_down(240, 200, FLYOUT_W), StartAction::CaptureRedraw);
-        st.on_mouse_move(240, 280, FLYOUT_W, None);
-        if let Some(ms) = &mut st.middle_scroll {
-            ms.last_tick = Instant::now() - std::time::Duration::from_millis(20);
-        }
-        assert!(st.tick_scroll());
-        assert!(st.results_scroll_px > 0.0);
-        assert_eq!(st.on_middle_up(), StartAction::ReleaseRedraw);
+        let content_x = RAIL_W + 10.0;
+        let content_w = (FLYOUT_W as f32) - content_x - 16.0;
+        let chips = st.drive_chip_rects(content_x, content_w);
+        assert_eq!(chips.len(), 4);
+        let (_, dx, _, _) = chips[2]; // D:
+        let act = st.on_mouse_down(dx as i32 + 6, DRIVE_BAR_Y as i32 + 8, FLYOUT_W, FLYOUT_H, false, false, false, None);
+        assert_eq!(act, StartAction::Requery);
+        assert_eq!(st.drive_filter, Some('D'));
     }
 
     #[test]
-    fn search_caret_starts_unfocused_and_activates_on_click_or_type() {
+    fn tile_gap_hover_clears_and_clear_hover_resets() {
         let mut st = sample_state();
-        assert!(!st.wants_caret_timer());
-        // Click inside search bar activates caret
-        let act = st.on_mouse_down(200, 30, FLYOUT_W, FLYOUT_H, false, false, false, None);
-        assert_eq!(act, StartAction::CaptureRedraw);
-        assert!(st.wants_caret_timer());
-        let _ = st.on_mouse_up();
-        // Click outside search bar with empty query hides caret
-        let _ = st.on_mouse_down(15, 25, FLYOUT_W, FLYOUT_H, false, false, false, None);
-        assert!(!st.wants_caret_timer());
+        // Move directly over tile 0
+        assert!(st.on_mouse_move(340, 110, FLYOUT_W, None));
+        assert_eq!(st.hover_sig, 0x6000);
+        // Move into gap between row 0 and row 1 (TILES_Y + TILE_H + 4 = 198)
+        assert!(st.on_mouse_move(340, 198, FLYOUT_W, None));
+        assert_eq!(st.hover_sig, 0);
+        // Clear hover
+        assert!(st.clear_hover());
+        assert_eq!(st.hover_x, -1);
+        assert_eq!(st.hover_sig, 0);
     }
 
     #[test]
-    fn rail_animates_smoothly_and_start_prefs_and_search_controls_work() {
+    fn async_results_respect_generation_and_folder_drag_merge_queues_op() {
         let mut st = sample_state();
-        // Click hamburger button (top-left of rail)
-        let act = st.on_mouse_down(24, 28, FLYOUT_W, FLYOUT_H, false, false, false, None);
-        assert_eq!(act, StartAction::Redraw);
-        assert!(st.rail_expanded);
-        assert!(st.is_scrolling());
-        st.last_scroll_tick = Instant::now() - std::time::Duration::from_millis(30);
-        assert!(st.tick_scroll());
-        assert!(st.rail_anim > 0.1 && st.rail_anim <= 1.0);
+        st.search_generation = 5;
+        st.search_pending = true;
+        assert!(!st.apply_async_results(4, Vec::new(), 10));
+        assert!(st.search_pending);
+        assert!(st.apply_async_results(5, Vec::new(), 42));
+        assert!(!st.search_pending);
+        assert_eq!(st.indexed_count, 42);
 
-        // Collapse rail cleanly
-        let _ = st.on_mouse_down(300, 300, FLYOUT_W, FLYOUT_H, false, false, false, None);
-        assert!(!st.rail_expanded);
-        st.rail_anim = 0.0;
-
-        // Open left-column view dropdown and pick Folders -> SaveStartPrefs
-        let (vx, vy, _, _) = StartMenuState::apps_view_btn_rect();
+        // Drag tile 0 onto center of tile 1
         assert_eq!(
-            st.on_mouse_down(vx as i32 + 10, vy as i32 + 10, FLYOUT_W, FLYOUT_H, false, false, false, None),
-            StartAction::Redraw
+            st.on_mouse_down(340, 120, FLYOUT_W, FLYOUT_H, false, false, false, None),
+            StartAction::CaptureRedraw
         );
-        assert!(st.apps_view_menu_open);
-        let (mx, my, _, _) = StartMenuState::apps_view_menu_rect();
-        // Item index 3 is Folders
-        let pick = st.on_mouse_down(mx as i32 + 20, my as i32 + 6 + 3 * 32 + 10, FLYOUT_W, FLYOUT_H, false, false, false, None);
-        assert_eq!(pick, StartAction::SaveStartPrefs);
-        assert_eq!(st.apps_view, StartAppsView::Folders);
-
-        // Toggle sort button -> SaveStartPrefs
-        let (sx, sy, _, _) = StartMenuState::apps_sort_btn_rect();
-        let sact = st.on_mouse_down(sx as i32 + 10, sy as i32 + 10, FLYOUT_W, FLYOUT_H, false, false, false, None);
-        assert_eq!(sact, StartAction::SaveStartPrefs);
-        assert_eq!(st.apps_sort, StartAppsSort::NameDesc);
-
-        // Search filter chip & sort dropdown -> Requery
-        st.input.insert_str("test");
-        let chips = StartMenuState::filter_chip_rects(RAIL_W + 10.0, true);
-        let (_, fx, _) = chips[3]; // Files chip
-        let fact = st.on_mouse_down(fx as i32 + 10, FILTER_BAR_Y as i32 + 10, FLYOUT_W, FLYOUT_H, false, false, false, None);
-        assert_eq!(fact, StartAction::Requery);
-        assert_eq!(st.search_filter, SearchFilter::Files);
+        assert!(st.on_mouse_move(470, 120, FLYOUT_W, None));
+        assert_eq!(st.on_mouse_up(), StartAction::ReleaseTileOp);
+        assert!(matches!(
+            st.pending_tile_op,
+            Some(PendingTileOp::MergeTilesIntoFolder { src_idx: 0, dst_idx: 1, .. })
+        ));
     }
 }

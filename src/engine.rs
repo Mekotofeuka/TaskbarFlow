@@ -16,6 +16,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::UI::Accessibility::IAccessible;
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum EngineCommand {
     ApplyConfig(Config),
     TriggerRecalc,

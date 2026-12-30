@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
     ID2D1Factory, ID2D1SolidColorBrush,
 };
@@ -234,10 +234,10 @@ impl ThemePalette {
             Self {
                 text: RgbaF::rgb(14, 18, 28, 0.96),
                 muted: RgbaF::rgb(52, 62, 78, 0.88),
-                card_bg: RgbaF::rgb(255, 255, 255, 0.46),
-                card_hover: RgbaF::rgb(255, 255, 255, 0.72),
-                card_active: RgbaF::rgb(255, 255, 255, 0.86),
-                border: RgbaF::rgb(18, 28, 46, 0.14),
+                card_bg: RgbaF::rgb(255, 255, 255, 0.48),
+                card_hover: RgbaF::rgb(20, 44, 86, 0.13),
+                card_active: RgbaF::rgb(255, 255, 255, 0.88),
+                border: RgbaF::rgb(18, 28, 46, 0.16),
                 divider: RgbaF::rgb(18, 26, 40, 0.14),
                 accent,
                 accent_soft,
@@ -250,8 +250,8 @@ impl ThemePalette {
                 text: RgbaF::rgb(248, 250, 255, 0.99),
                 muted: RgbaF::rgb(212, 222, 240, 0.90),
                 card_bg: RgbaF::rgb(14, 18, 28, 0.34),
-                card_hover: RgbaF::rgb(24, 32, 48, 0.52),
-                card_active: RgbaF::rgb(30, 40, 58, 0.64),
+                card_hover: RgbaF::rgb(255, 255, 255, 0.16),
+                card_active: RgbaF::rgb(30, 40, 58, 0.68),
                 border: RgbaF::rgb(255, 255, 255, 0.28),
                 divider: RgbaF::rgb(255, 255, 255, 0.16),
                 accent,
@@ -282,6 +282,11 @@ pub enum TextAlign {
     Right,
 }
 
+/// `(requested_px, Some((bitmap, width, height)))`; `None` caches a failed load.
+type SizedIcon = (u32, Option<(ID2D1Bitmap, f32, f32)>);
+
+const ICON_CACHE_MAX_KEYS: usize = 128;
+
 pub struct FlyoutRenderer {
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -302,13 +307,14 @@ pub struct FlyoutRenderer {
     bits: *mut u8,
     dims: (i32, i32),
     backdrop_luma: f32,
-    icon_cache: HashMap<String, Vec<(u32, Option<(ID2D1Bitmap, f32, f32)>)>>,
+    icon_cache: HashMap<String, (u64, Vec<SizedIcon>)>,
+    icon_lru_tick: u64,
     icon_loader: IconLoader,
 }
 
 impl FlyoutRenderer {
     pub fn new() -> anyhow::Result<Self> {
-        // SAFETY: Initializes single-threaded Direct2D, DirectWrite, and WIC factories on the flyout STA thread.
+        // SAFETY: Initializes single-threaded Direct2D (software DC target to avoid loading D3D/GPU driver DLLs), DirectWrite, and WIC factories.
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -316,7 +322,7 @@ impl FlyoutRenderer {
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
 
             let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -359,6 +365,7 @@ impl FlyoutRenderer {
                 dims: (0, 0),
                 backdrop_luma: 40.0,
                 icon_cache: HashMap::new(),
+                icon_lru_tick: 0,
                 icon_loader: IconLoader::spawn(),
             })
         }
@@ -371,7 +378,28 @@ impl FlyoutRenderer {
     fn icon_cache_has(&self, path: &str, target_px: u32) -> bool {
         self.icon_cache
             .get(path)
-            .is_some_and(|v| v.iter().any(|(px, _)| *px == target_px))
+            .is_some_and(|(_, v)| v.iter().any(|(px, _)| *px == target_px))
+    }
+
+    fn evict_lru_icons_if_needed(&mut self) {
+        if self.icon_cache.len() <= ICON_CACHE_MAX_KEYS {
+            return;
+        }
+        let target = ICON_CACHE_MAX_KEYS.saturating_sub(24);
+        let mut order: Vec<(u64, String)> = self
+            .icon_cache
+            .iter()
+            .map(|(k, (tick, _))| (*tick, k.clone()))
+            .collect();
+        order.sort_unstable_by_key(|(tick, _)| *tick);
+        let drop_n = self.icon_cache.len().saturating_sub(target);
+        for (_, k) in order.into_iter().take(drop_n) {
+            self.icon_cache.remove(&k);
+        }
+    }
+
+    pub fn release_idle_surface(&mut self) {
+        self.free_surface();
     }
 
     pub fn prewarm_icons(&mut self, items: impl IntoIterator<Item = (String, u32)>) {
@@ -390,20 +418,21 @@ impl FlyoutRenderer {
         let mut uploaded = false;
         while let Ok((key, decoded)) = self.icon_loader.res_rx.try_recv() {
             self.icon_loader.pending.remove(&key);
-            if self.icon_cache.len() > 512 {
-                self.icon_cache.clear();
-            }
             let entry = decoded.and_then(|d| self.upload_decoded_icon(&d));
             if entry.is_some() {
                 uploaded = true;
             }
+            self.icon_lru_tick = self.icon_lru_tick.wrapping_add(1);
+            let tick = self.icon_lru_tick;
             let (path, target_px) = key;
-            let slots = self.icon_cache.entry(path).or_default();
-            if let Some(slot) = slots.iter_mut().find(|(px, _)| *px == target_px) {
+            let slot_entry = self.icon_cache.entry(path).or_insert_with(|| (tick, Vec::new()));
+            slot_entry.0 = tick;
+            if let Some(slot) = slot_entry.1.iter_mut().find(|(px, _)| *px == target_px) {
                 slot.1 = entry;
             } else {
-                slots.push((target_px, entry));
+                slot_entry.1.push((target_px, entry));
             }
+            self.evict_lru_icons_if_needed();
         }
         uploaded
     }
@@ -634,6 +663,7 @@ impl FlyoutRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke_rounded_rect(
         &self,
         x: f32,
@@ -887,30 +917,32 @@ impl FlyoutRenderer {
             return false;
         }
         let target_px = size.round().clamp(16.0, 64.0) as u32;
-        if let Some(slots) = self.icon_cache.get(path)
-            && let Some((_, entry)) = slots.iter().find(|(px, _)| *px == target_px)
-        {
-            if let Some((bmp, dw, dh)) = entry {
-                let ox = (x + (size - *dw) * 0.5).floor();
-                let oy = (y + (size - *dh) * 0.5).floor();
-                let dst = D2D_RECT_F {
-                    left: ox,
-                    top: oy,
-                    right: ox + *dw,
-                    bottom: oy + *dh,
-                };
-                unsafe {
-                    self.rt.DrawBitmap(
-                        bmp,
-                        Some(&dst),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
+        if let Some((tick, slots)) = self.icon_cache.get_mut(path) {
+            self.icon_lru_tick = self.icon_lru_tick.wrapping_add(1);
+            *tick = self.icon_lru_tick;
+            if let Some((_, entry)) = slots.iter().find(|(px, _)| *px == target_px) {
+                if let Some((bmp, dw, dh)) = entry {
+                    let ox = (x + (size - *dw) * 0.5).floor();
+                    let oy = (y + (size - *dh) * 0.5).floor();
+                    let dst = D2D_RECT_F {
+                        left: ox,
+                        top: oy,
+                        right: ox + *dw,
+                        bottom: oy + *dh,
+                    };
+                    unsafe {
+                        self.rt.DrawBitmap(
+                            bmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    return true;
                 }
-                return true;
+                return false;
             }
-            return false;
         }
         // Never block UI rendering on shell/disk COM calls; queue async decode on STA worker.
         self.icon_loader.request((path.to_string(), target_px));
@@ -1407,8 +1439,10 @@ mod tests {
 
     #[test]
     fn adaptive_liquid_glass_palette_flips_ink_for_bright_vs_dark_backdrop() {
-        let mut cfg = Config::default();
-        cfg.taskbar_style = TaskbarStyleMode::LiquidGlass;
+        let cfg = Config {
+            taskbar_style: TaskbarStyleMode::LiquidGlass,
+            ..Config::default()
+        };
         let bright = ThemePalette::for_backdrop(&cfg, 220.0);
         let dark = ThemePalette::for_backdrop(&cfg, 35.0);
         assert!(bright.text.r < 0.2 && bright.text.g < 0.2, "bright glass needs dark ink");

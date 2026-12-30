@@ -109,6 +109,9 @@ impl VolumeState {
             10.0,
             if hdr_hover { pal.card_hover } else { pal.card_bg },
         );
+        if hdr_hover {
+            r.stroke_rounded_rect(14.0, 12.0, wf - 28.0, 34.0, 10.0, 1.0, pal.border);
+        }
         r.draw_text(
             active_name,
             26.0,
@@ -137,8 +140,17 @@ impl VolumeState {
                     pal.card_bg
                 };
                 r.fill_rounded_rect(18.0, ry, wf - 36.0, 30.0, 8.0, bg);
+                if hov {
+                    let brd = RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.72);
+                    r.stroke_rounded_rect(18.0, ry, wf - 36.0, 30.0, 8.0, 1.15, brd);
+                } else if dev.is_default {
+                    let brd = RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.45);
+                    r.stroke_rounded_rect(18.0, ry, wf - 36.0, 30.0, 8.0, 1.0, brd);
+                }
                 if dev.is_default {
                     r.fill_circle(30.0, ry + 15.0, 3.5, pal.accent);
+                } else if hov {
+                    r.fill_circle(30.0, ry + 15.0, 2.5, pal.muted);
                 }
                 r.draw_text(
                     &dev.name,
@@ -146,7 +158,7 @@ impl VolumeState {
                     ry,
                     wf - 66.0,
                     30.0,
-                    FontKind::Sm,
+                    if dev.is_default || hov { FontKind::BodyBold } else { FontKind::Sm },
                     TextAlign::Left,
                     pal.text,
                 );
@@ -170,6 +182,17 @@ impl VolumeState {
                 pal.card_bg
             },
         );
+        if mute_hov {
+            r.stroke_rounded_rect(
+                14.0,
+                y + 4.0,
+                36.0,
+                36.0,
+                10.0,
+                1.1,
+                RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.65),
+            );
+        }
         draw_speaker_glyph(r, 32.0, y + 22.0, self.master_muted, self.master_vol, pal.text, pal.danger);
 
         let track_x = 60.0;
@@ -221,6 +244,17 @@ impl VolumeState {
                         6.0,
                         if sess.muted { pal.accent_soft } else { pal.card_hover },
                     );
+                    if smute_hov {
+                        r.stroke_rounded_rect(
+                            16.0,
+                            sy + 18.0,
+                            24.0,
+                            24.0,
+                            6.0,
+                            1.0,
+                            RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.65),
+                        );
+                    }
                 }
                 draw_speaker_glyph(
                     r,
@@ -249,6 +283,7 @@ impl VolumeState {
         let foot_hov = self.hit_rect(14.0, fy, wf - 28.0, 28.0);
         if foot_hov {
             r.fill_rounded_rect(14.0, fy, wf - 28.0, 28.0, 8.0, pal.card_hover);
+            r.stroke_rounded_rect(14.0, fy, wf - 28.0, 28.0, 8.0, 1.0, pal.border);
         }
         r.draw_text(
             if ru { "Параметры звука" } else { "Sound settings" },
@@ -258,7 +293,7 @@ impl VolumeState {
             28.0,
             FontKind::Sm,
             TextAlign::Left,
-            pal.muted,
+            if foot_hov { pal.text } else { pal.muted },
         );
     }
 
@@ -268,7 +303,7 @@ impl VolumeState {
         let yf = y as f32;
 
         // Device header toggle
-        if yf >= 12.0 && yf <= 46.0 && xf >= 14.0 && xf <= wf - 14.0 {
+        if (12.0..=46.0).contains(&yf) && xf >= 14.0 && xf <= wf - 14.0 {
             self.devices_expanded = !self.devices_expanded;
             return VolumeAction::ResizeRedraw;
         }
@@ -289,7 +324,7 @@ impl VolumeState {
         }
 
         // Master mute button
-        if yf >= cy + 2.0 && yf <= cy + 42.0 && xf >= 14.0 && xf <= 52.0 {
+        if yf >= cy + 2.0 && yf <= cy + 42.0 && (14.0..=52.0).contains(&xf) {
             // Keep 0% muted (matches Windows: unmuting at scalar 0.0 would leak min_db audio).
             if !(self.master_muted && (self.master_vol * 100.0).round() == 0.0) {
                 self.master_muted = !self.master_muted;
@@ -313,7 +348,7 @@ impl VolumeState {
             for i in 0..self.sessions.len().min(4) {
                 let sy = cy + (i as f32) * 46.0;
                 if yf >= sy + 16.0 && yf <= sy + 44.0 {
-                    if xf >= 14.0 && xf <= 42.0 {
+                    if (14.0..=42.0).contains(&xf) {
                         if !(self.sessions[i].muted && (self.sessions[i].volume * 100.0).round() == 0.0) {
                             self.sessions[i].muted = !self.sessions[i].muted;
                             let pid = self.sessions[i].pid;
@@ -712,6 +747,18 @@ struct IPolicyConfigVtbl {
     set_default_endpoint: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT,
 }
 
+struct PolicyConfigGuard(*mut c_void);
+impl Drop for PolicyConfigGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let vtbl = &*(*(self.0 as *const *const IPolicyConfigVtbl));
+                let _ = (vtbl.release)(self.0);
+            }
+        }
+    }
+}
+
 fn set_default_audio_device(dev_id: &str) -> bool {
     let wide: Vec<u16> = dev_id.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: Standard COM activation of PolicyConfigClient + SetDefaultEndpoint for Console/Multimedia roles.
@@ -723,16 +770,15 @@ fn set_default_audio_device(dev_id: &str) -> bool {
             CLSCTX_ALL,
         )
         .map(|u: windows::core::IUnknown| {
-            let hr = (u.vtable().QueryInterface)(u.as_raw(), &IID_IPOLICY_CONFIG, &mut raw);
-            hr
+            (u.vtable().QueryInterface)(u.as_raw(), &IID_IPOLICY_CONFIG, &mut raw)
         });
         if hr.is_err() || raw.is_null() {
             return false;
         }
-        let vtbl = &*(*(raw as *const *const IPolicyConfigVtbl));
-        let h1 = (vtbl.set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), eConsole.0);
-        let h2 = (vtbl.set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), eMultimedia.0);
-        let _ = (vtbl.release)(raw);
+        let guard = PolicyConfigGuard(raw);
+        let vtbl = &*(*(guard.0 as *const *const IPolicyConfigVtbl));
+        let h1 = (vtbl.set_default_endpoint)(guard.0, PCWSTR(wide.as_ptr()), eConsole.0);
+        let h2 = (vtbl.set_default_endpoint)(guard.0, PCWSTR(wide.as_ptr()), eMultimedia.0);
         h1.is_ok() || h2.is_ok()
     }
 }

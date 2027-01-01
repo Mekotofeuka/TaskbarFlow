@@ -411,6 +411,17 @@ fn run_engine(
             if pos_changed {
                 modules.notify_rects_dirty();
             }
+            if force_style {
+                publish_telemetry(
+                    &taskbars,
+                    &cfg,
+                    cached_autostart,
+                    cached_legacy_running,
+                    &modules,
+                    &telemetry_shared,
+                );
+                last_telemetry_push = Instant::now();
+            }
             last_full_sync = Instant::now();
         } else if live_glass_only {
             refresh_live_glass_only(&taskbars, &mut modules.glass, &cfg, on_battery);
@@ -559,6 +570,7 @@ fn handle_cmd(
             modules.reconcile(cfg, engine_tx);
             revert_positions_and_styles(taskbars);
             win32_api::trim_working_set();
+            *force_style = true;
             CmdAction::Continue
         }
         EngineCommand::Shutdown => CmdAction::Exit,

@@ -35,6 +35,7 @@ enum HoverItem {
     LinkAll,
     Refresh,
     NightToggle,
+    TopoInfo,
     Topo(usize),
     Awake(usize),
 }
@@ -74,7 +75,9 @@ impl DisplaysState {
     pub fn open_fresh(cfg: &Config, notify_hwnd: HWND, ready_msg: u32) -> Self {
         let monitors = brightness::enumerate_monitors_fast();
         let snap = display_mgr::query_displays();
-        let total_display_count = snap.displays.len().max(monitors.len());
+        let total_display_count = display_mgr::count_connected_displays()
+            .max(snap.displays.len())
+            .max(monitors.len());
         let had_cache = !brightness::cached_monitor_list().is_empty();
         let probe_done = Some(brightness::spawn_probe_async(notify_hwnd, ready_msg));
         brightness::set_night_light_params(cfg.night_light_enabled, cfg.night_light_warmth);
@@ -118,7 +121,9 @@ impl DisplaysState {
         ));
         let snap = display_mgr::query_displays();
         self.topology = snap.topology;
-        self.total_display_count = snap.displays.len().max(self.monitors.len());
+        self.total_display_count = display_mgr::count_connected_displays()
+            .max(snap.displays.len())
+            .max(self.monitors.len());
     }
 
     pub fn sync_live_tick(&mut self) -> bool {
@@ -139,7 +144,12 @@ impl DisplaysState {
     }
 
     fn show_topology_section(&self) -> bool {
-        self.total_display_count >= 2 || self.topology == "internal" || self.topology == "external"
+        self.total_display_count >= 2
+    }
+
+    fn topo_info_rect(&self, topo_y: f32, is_ru: bool) -> (f32, f32, f32, f32) {
+        let label_w = if is_ru { 154.0 } else { 136.0 };
+        (PAD_X + label_w, topo_y + 2.0, 18.0, 18.0)
     }
 
     pub fn desired_size(&self, _cfg: &Config) -> (i32, i32) {
@@ -336,11 +346,7 @@ impl DisplaysState {
 
                 let badge = m.backend.badge_label(is_ru);
                 let name_max_w = wf - PAD_X * 2.0 - 88.0 - if badge.is_some() { 76.0 } else { 0.0 };
-                let label = if m.is_primary && self.monitors.len() > 1 {
-                    format!("{} • 1", m.friendly_name)
-                } else {
-                    m.friendly_name.clone()
-                };
+                let label = format_monitor_label(&m.friendly_name, idx, self.monitors.len());
                 r.draw_text(
                     &label,
                     PAD_X + 24.0,
@@ -463,29 +469,76 @@ impl DisplaysState {
             );
         }
 
-        // --- Section 3: Multi-monitor topology (if >= 2 monitors) ---
+        // --- Section 3: Multi-monitor mode (strictly shown only when >= 2 connected displays) ---
         if let Some(ty) = topo_y {
             draw_divider(r, wf, ty - DIVIDER_GAP * 0.5, pal);
             r.draw_text(
-                if is_ru { "Несколько экранов" } else { "Project / Monitors" },
+                if is_ru { "Режим экранов (Win+P)" } else { "Screen mode (Win+P)" },
                 PAD_X,
                 ty + 2.0,
-                220.0,
+                152.0,
                 18.0,
                 FontKind::Sm,
                 TextAlign::Left,
                 pal.muted,
             );
+            let info_rc = self.topo_info_rect(ty, is_ru);
+            let info_hov = self.hover == Some(HoverItem::TopoInfo);
+            let icx = info_rc.0 + info_rc.2 * 0.5;
+            let icy = info_rc.1 + info_rc.3 * 0.5;
+            if info_hov {
+                r.fill_circle(icx, icy, 8.0, pal.card_hover);
+            }
+            r.stroke_circle(icx, icy, 6.8, 1.1, if info_hov { pal.text } else { pal.muted });
+            r.draw_text(
+                "i",
+                info_rc.0,
+                info_rc.1,
+                info_rc.2,
+                info_rc.3,
+                FontKind::Xs,
+                TextAlign::Center,
+                if info_hov { pal.text } else { pal.muted },
+            );
+            if info_hov {
+                tooltip = Some((
+                    icx,
+                    ty - 26.0,
+                    if is_ru {
+                        "Как работают 2 экрана: один, общий стол или копия".to_string()
+                    } else {
+                        "How two screens work: single, extended, or mirrored".to_string()
+                    },
+                ));
+            }
             let labels = if is_ru {
                 ["Только 1-й", "Расширить", "Дубль", "Только 2-й"]
             } else {
                 ["1st only", "Extend", "Duplicate", "2nd only"]
+            };
+            let hints = if is_ru {
+                [
+                    "Картинка только на 1-м экране, 2-й выключен",
+                    "Общий рабочий стол сразу на два экрана",
+                    "Одинаковая картинка на обоих экранах",
+                    "Картинка только на 2-м экране, 1-й выключен",
+                ]
+            } else {
+                [
+                    "Show desktop on display 1 only (turns 2 off)",
+                    "Extend desktop across both monitors",
+                    "Mirror the same picture on both screens",
+                    "Show desktop on display 2 only (turns 1 off)",
+                ]
             };
             let rects = self.topo_btn_rects(wf, ty);
             for (i, &rc) in rects.iter().enumerate() {
                 let active = self.topology == TOPO_MODES[i];
                 let hovered = self.hover == Some(HoverItem::Topo(i));
                 draw_pill_button(r, rc, labels[i], active, hovered, pal.accent, pal);
+                if hovered {
+                    tooltip = Some((rc.0 + rc.2 * 0.5, rc.1 - 28.0, hints[i].to_string()));
+                }
             }
         }
 
@@ -720,6 +773,11 @@ impl DisplaysState {
         } else if hit(x, y, self.night_toggle_rect(wf, night_y)) {
             next_hover = Some(HoverItem::NightToggle);
         } else if let Some(ty) = topo_y
+            && (hit(x, y, self.topo_info_rect(ty, true))
+                || hit(x, y, self.topo_info_rect(ty, false)))
+        {
+            next_hover = Some(HoverItem::TopoInfo);
+        } else if let Some(ty) = topo_y
             && let Some(i) = self
                 .topo_btn_rects(wf, ty)
                 .into_iter()
@@ -926,4 +984,52 @@ fn draw_awake_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, color: RgbaF) {
     r.stroke_rounded_rect(cx + 3.8, cy - 0.8, 3.2, 4.2, 1.6, 1.2, color);
     r.draw_line(cx - 2.4, cy - 5.4, cx - 2.4, cy - 3.4, 1.2, color);
     r.draw_line(cx + 1.2, cy - 5.4, cx + 1.2, cy - 3.4, 1.2, color);
+}
+
+fn format_monitor_label(friendly_name: &str, idx: usize, total: usize) -> String {
+    if total > 1 {
+        format!("{friendly_name} • {}", idx + 1)
+    } else {
+        friendly_name.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_labels_number_all_when_multi_and_omit_when_single() {
+        assert_eq!(format_monitor_label("Mi Monitor", 0, 1), "Mi Monitor");
+        assert_eq!(format_monitor_label("Mi Monitor", 0, 2), "Mi Monitor • 1");
+        assert_eq!(format_monitor_label("LG FULL HD", 1, 2), "LG FULL HD • 2");
+    }
+
+    #[test]
+    fn topology_section_hides_on_single_connected_display() {
+        let make = |count: usize, topo: &str| DisplaysState {
+            monitors: Vec::new(),
+            probing: false,
+            probe_done: None,
+            link_all: false,
+            night_enabled: false,
+            night_warmth: 45,
+            topology: topo.to_string(),
+            total_display_count: count,
+            awake: KeepAwakeStatus {
+                mode: KeepAwakeMode::Off,
+                remaining_secs: 0,
+                total_secs: 0,
+            },
+            drag: None,
+            hover: None,
+            hover_pt: (0.0, 0.0),
+            notify_hwnd: HWND::default(),
+            ready_msg: 0,
+        };
+        assert!(!make(1, "internal").show_topology_section());
+        assert!(!make(1, "external").show_topology_section());
+        assert!(make(2, "extend").show_topology_section());
+        assert!(make(2, "internal").show_topology_section());
+    }
 }

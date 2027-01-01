@@ -16,7 +16,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
     DISPLAYCONFIG_TOPOLOGY_CLONE, DISPLAYCONFIG_TOPOLOGY_EXTEND, DISPLAYCONFIG_TOPOLOGY_EXTERNAL,
     DISPLAYCONFIG_TOPOLOGY_ID, DISPLAYCONFIG_TOPOLOGY_INTERNAL, DisplayConfigGetDeviceInfo,
-    DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_DATABASE_CURRENT,
+    DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_DATABASE_CURRENT,
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
     SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL, SetDisplayConfig,
 };
@@ -731,6 +731,46 @@ fn apply_topology_raw(mode: &str) -> Result<(), String> {
 /// Immediately switches display topology like Win+P (used by the Displays quick flyout).
 pub fn apply_topology_direct(mode: &str) -> Result<(), String> {
     apply_topology_raw(mode)
+}
+
+/// Counts physically connected display targets (including monitors temporarily disabled by
+/// "1st only" / "2nd only" mode, while returning 1 on single-monitor PCs).
+pub fn count_connected_displays() -> usize {
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+    // SAFETY: Standard CCD query for all display paths to count physically available targets.
+    unsafe {
+        if GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count).is_err()
+            || path_count == 0
+        {
+            return query_displays().displays.len();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ALL_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .is_err()
+        {
+            return query_displays().displays.len();
+        }
+        let mut unique = std::collections::HashSet::new();
+        for p in &paths[..path_count as usize] {
+            if p.targetInfo.targetAvailable.as_bool() {
+                unique.insert((
+                    p.targetInfo.adapterId.LowPart,
+                    p.targetInfo.adapterId.HighPart,
+                    p.targetInfo.id,
+                ));
+            }
+        }
+        unique.len()
+    }
 }
 
 fn spawn_failsafe_watchdog(expected_gen: u64) {

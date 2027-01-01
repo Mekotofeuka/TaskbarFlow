@@ -82,6 +82,23 @@ pub fn list_available_drives() -> Vec<DriveInfo> {
     out
 }
 
+pub fn clean_tile_display_name(name: &str) -> String {
+    let mut s = name.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if lower.ends_with(".lnk") || lower.ends_with(".url") {
+            s = s[..s.len() - 4].trim_end();
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
+        name.trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PinnedTile {
     pub name: String,
@@ -104,6 +121,9 @@ pub enum StartTileItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     App,
+    Settings,
+    ControlPanel,
+    Registry,
     Folder,
     File,
 }
@@ -112,6 +132,9 @@ pub enum EntryKind {
 pub enum SearchFilter {
     All,
     Apps,
+    Settings,
+    ControlPanel,
+    Registry,
     Folders,
     Files,
 }
@@ -930,7 +953,10 @@ impl SearchIndex {
     }
 
     pub fn all_apps(&self) -> Vec<SearchEntry> {
-        self.apps.read().map(|g| g.clone()).unwrap_or_default()
+        self.apps
+            .read()
+            .map(|g| g.iter().filter(|e| e.kind == EntryKind::App).cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn tile_items(&self) -> Vec<StartTileItem> {
@@ -974,11 +1000,12 @@ impl SearchIndex {
         })
     }
 
-    pub fn pin_app(&self, tile: PinnedTile) -> bool {
+    pub fn pin_app(&self, mut tile: PinnedTile) -> bool {
         let needle = normalize_path_key(&tile.target);
         if needle.is_empty() {
             return false;
         }
+        tile.name = clean_tile_display_name(&tile.name);
         let snapshot = if let Ok(mut g) = self.tile_items.write() {
             let exists = g.iter().any(|item| match item {
                 StartTileItem::App(t) => normalize_path_key(&t.target) == needle,
@@ -1040,7 +1067,7 @@ impl SearchIndex {
         }
     }
 
-    pub fn create_folder(&self, name: String, initial_items: Vec<PinnedTile>) -> String {
+    pub fn create_folder(&self, name: String, mut initial_items: Vec<PinnedTile>) -> String {
         let seq = NEXT_FOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
         let id = format!("folder_{}_{}", now_unix_secs(), seq);
         let clean_name = if name.trim().is_empty() {
@@ -1048,6 +1075,9 @@ impl SearchIndex {
         } else {
             name.trim().to_string()
         };
+        for item in &mut initial_items {
+            item.name = clean_tile_display_name(&item.name);
+        }
         let snapshot = if let Ok(mut g) = self.tile_items.write() {
             g.push(StartTileItem::Folder {
                 id: id.clone(),
@@ -1064,11 +1094,12 @@ impl SearchIndex {
         id
     }
 
-    pub fn add_to_folder(&self, folder_id: &str, tile: PinnedTile) -> bool {
+    pub fn add_to_folder(&self, folder_id: &str, mut tile: PinnedTile) -> bool {
         let needle = normalize_path_key(&tile.target);
         if needle.is_empty() {
             return false;
         }
+        tile.name = clean_tile_display_name(&tile.name);
         let snapshot = if let Ok(mut g) = self.tile_items.write() {
             g.retain(|item| match item {
                 StartTileItem::App(t) => normalize_path_key(&t.target) != needle,
@@ -1430,16 +1461,21 @@ impl SearchIndex {
         }
     }
 
-    /// Instant (<0.5ms) in-memory app-only search for zero-lag typing while the async worker runs.
+    /// Instant (<0.5ms) in-memory app/settings/control-panel search for zero-lag typing while the async worker runs.
     pub fn query_apps_fast(
         &self,
         raw_query: &str,
+        filter: SearchFilter,
         drive_filter: Option<char>,
         limit: usize,
     ) -> Vec<SearchEntry> {
         let trimmed = raw_query.trim();
         let (effective_drive, effective_query) = extract_drive_prefix(trimmed, drive_filter);
-        if effective_query.is_empty() || limit == 0 {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let allow_empty = matches!(filter, SearchFilter::Settings | SearchFilter::ControlPanel);
+        if effective_query.is_empty() && !allow_empty {
             return Vec::new();
         }
         let q = normalize_search_text(effective_query);
@@ -1451,22 +1487,42 @@ impl SearchIndex {
         let mut hits: Vec<(i32, SearchEntry)> = Vec::new();
         if let Ok(apps) = self.apps.read() {
             for e in apps.iter() {
+                if !matches_kind_filter(e.kind, filter) {
+                    continue;
+                }
                 if let Some(drv) = effective_drive
+                    && e.kind == EntryKind::App
                     && !path_matches_drive(&e.path_norm, drv)
                 {
                     continue;
                 }
-                if let Some(s) = score_search_entry(e, &q, alt_opt, false) {
+                if q.is_empty() {
+                    hits.push((500, e.clone()));
+                } else if let Some(s) = score_search_entry(e, &q, alt_opt, false) {
                     let bonus = frec_guard
                         .as_ref()
                         .and_then(|f| f.get(&e.path_norm))
                         .map(|r| compute_frecency_bonus(r, now_ts))
                         .unwrap_or(0);
-                    hits.push((s + 400 + bonus, e.clone()));
+                    let kind_boost = if matches!(e.kind, EntryKind::Settings | EntryKind::ControlPanel)
+                        && s >= 600
+                    {
+                        560
+                    } else {
+                        400
+                    };
+                    hits.push((s + kind_boost + bonus, e.clone()));
                 }
             }
         }
-        sort_candidates(&mut hits, SearchSort::Relevance);
+        sort_candidates(
+            &mut hits,
+            if q.is_empty() {
+                SearchSort::Name
+            } else {
+                SearchSort::Relevance
+            },
+        );
         hits.truncate(limit);
         hits.into_iter().map(|(_, e)| e).collect()
     }
@@ -1484,7 +1540,11 @@ impl SearchIndex {
     ) -> Vec<SearchEntry> {
         let trimmed = raw_query.trim();
         let (effective_drive, _) = extract_drive_prefix(trimmed, drive_filter);
-        if (trimmed.is_empty() && effective_drive.is_none()) || limit == 0 {
+        let allow_empty = matches!(
+            filter,
+            SearchFilter::Settings | SearchFilter::ControlPanel | SearchFilter::Registry
+        );
+        if (trimmed.is_empty() && effective_drive.is_none() && !allow_empty) || limit == 0 {
             return Vec::new();
         }
 
@@ -1555,27 +1615,58 @@ impl SearchIndex {
         let mut candidates: Vec<(i32, SearchEntry)> = Vec::with_capacity(limit.min(256) + 32);
         let mut seen_paths: HashSet<String> = HashSet::with_capacity(limit.min(256) + 32);
 
-        // 1. Always score Apps (when filter permits and query is non-empty).
-        if !q.is_empty()
-            && matches!(filter, SearchFilter::All | SearchFilter::Apps)
+        // 1. Always score Apps, Settings & Control Panel items (when filter permits).
+        let allow_empty_sys = matches!(filter, SearchFilter::Settings | SearchFilter::ControlPanel);
+        if (!q.is_empty() || allow_empty_sys)
+            && matches!(
+                filter,
+                SearchFilter::All
+                    | SearchFilter::Apps
+                    | SearchFilter::Settings
+                    | SearchFilter::ControlPanel
+            )
             && let Ok(apps) = self.apps.read()
         {
-            let app_boost = if is_ext_or_wildcard || effective_query.contains(['\\', '/']) {
-                0
-            } else {
-                400
-            };
+            let suppress_boost = is_ext_or_wildcard || effective_query.contains(['\\', '/']);
             for e in apps.iter() {
+                if !matches_kind_filter(e.kind, filter) {
+                    continue;
+                }
                 if let Some(drv) = effective_drive
+                    && e.kind == EntryKind::App
                     && !path_matches_drive(&e.path_norm, drv)
                 {
                     continue;
                 }
-                if let Some(s) = score_search_entry(e, &q, alt_opt, false)
+                if q.is_empty() {
+                    if seen_paths.insert(e.path_norm.clone()) {
+                        candidates.push((500 + bonus_for(&e.path_norm), e.clone()));
+                    }
+                } else if let Some(s) = score_search_entry(e, &q, alt_opt, false)
                     && seen_paths.insert(e.path_norm.clone())
                 {
-                    let total = s + app_boost + bonus_for(&e.path_norm);
+                    let kind_boost = if suppress_boost {
+                        0
+                    } else if matches!(e.kind, EntryKind::Settings | EntryKind::ControlPanel)
+                        && s >= 600
+                    {
+                        560
+                    } else {
+                        400
+                    };
+                    let total = s + kind_boost + bonus_for(&e.path_norm);
                     candidates.push((total, e.clone()));
+                }
+            }
+        }
+
+        // 1.5. Live Windows Registry search (in Registry filter, or when query starts with HKLM\/HKCU\/HKEY_).
+        if filter == SearchFilter::Registry
+            || (filter == SearchFilter::All && is_registry_query(effective_query))
+        {
+            for (score, entry) in query_registry_live(effective_query, &q, limit) {
+                if seen_paths.insert(entry.path_norm.clone()) {
+                    candidates.push((score + bonus_for(&entry.path_norm), entry));
                 }
             }
         }
@@ -1911,6 +2002,9 @@ fn matches_kind_filter(kind: EntryKind, filter: SearchFilter) -> bool {
     match filter {
         SearchFilter::All => true,
         SearchFilter::Apps => kind == EntryKind::App,
+        SearchFilter::Settings => kind == EntryKind::Settings,
+        SearchFilter::ControlPanel => kind == EntryKind::ControlPanel,
+        SearchFilter::Registry => kind == EntryKind::Registry,
         SearchFilter::Folders => kind == EntryKind::Folder,
         SearchFilter::Files => kind == EntryKind::File,
     }
@@ -2511,72 +2605,796 @@ fn collect_shortcuts(dir: &Path, depth: u32, out: &mut Vec<(u8, SearchEntry)>) {
 
 fn collect_builtin_system_apps(out: &mut Vec<(u8, SearchEntry)>) {
     let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let builtins: &[(&str, String, &str)] = &[
+    let builtins: &[(&str, String, &str, EntryKind, u8)] = &[
+        // --- Windows Settings (`ms-settings:`) ---
         (
             "Параметры",
             "ms-settings:".to_string(),
-            "settings|настройки|параметры|options|control|система",
+            "settings|настройки|параметры|options|система|ms-settings",
+            EntryKind::Settings,
+            0,
         ),
+        (
+            "Питание и спящий режим",
+            "ms-settings:powersleep".to_string(),
+            "питание|электропитание|спящий режим|сон|отключение экрана|батарея|power|sleep|battery|powercfg",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Дисплей",
+            "ms-settings:display".to_string(),
+            "дисплей|экран|монитор|разрешение|масштаб|герцовка|частота|яркость|hdr|display|screen|monitor|resolution",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Звук (Параметры)",
+            "ms-settings:sound".to_string(),
+            "звук|аудио|микрофон|динамики|наушники|громкость|sound|audio|volume|microphone",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Уведомления и действия",
+            "ms-settings:notifications".to_string(),
+            "уведомления|фокусировка|notifications|focus assist",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Сеть и Интернет",
+            "ms-settings:network-status".to_string(),
+            "сеть|интернет|ethernet|network|internet|подключение",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Wi-Fi",
+            "ms-settings:network-wifi".to_string(),
+            "wifi|wi-fi|вайфай|беспроводная сеть",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "VPN",
+            "ms-settings:network-vpn".to_string(),
+            "vpn|впн|туннель",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Прокси-сервер",
+            "ms-settings:network-proxy".to_string(),
+            "прокси|proxy",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Bluetooth и устройства",
+            "ms-settings:bluetooth".to_string(),
+            "bluetooth|блютуз|устройства|принтеры|devices",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Параметры мыши",
+            "ms-settings:mousetouchpad".to_string(),
+            "мышь|курсор|колесико|сенсорная панель|mouse|touchpad",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Персонализация",
+            "ms-settings:personalization".to_string(),
+            "персонализация|обои|фон|тема|personalization|wallpaper|theme",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Цвета и тема",
+            "ms-settings:colors".to_string(),
+            "цвета|темная тема|светлая тема|акцент|colors|dark mode",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Панель задач (Параметры)",
+            "ms-settings:taskbar".to_string(),
+            "панель задач|трей|taskbar",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Приложения и возможности",
+            "ms-settings:appsfeatures".to_string(),
+            "приложения|удаление программ|установка программ|apps|uninstall",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Автозагрузка",
+            "ms-settings:startupapps".to_string(),
+            "автозагрузка|автозапуск|startup",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Приложения по умолчанию",
+            "ms-settings:defaultapps".to_string(),
+            "приложения по умолчанию|ассоциации|default apps",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Учётные записи",
+            "ms-settings:yourinfo".to_string(),
+            "учетные записи|аккаунт|пользователь|пароль|вход|accounts|user",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Время и язык",
+            "ms-settings:dateandtime".to_string(),
+            "время|дата|часовой пояс|язык|раскладка|date|time|language",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Игровой режим",
+            "ms-settings:gaming-gamemode".to_string(),
+            "игры|игровой режим|game mode|gaming",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Память устройства",
+            "ms-settings:storagesense".to_string(),
+            "память|хранилище|диск|очистка|storage",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Конфиденциальность",
+            "ms-settings:privacy".to_string(),
+            "конфиденциальность|приватность|камера|микрофон|privacy",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Центр обновления Windows",
+            "ms-settings:windowsupdate".to_string(),
+            "обновление|центр обновления|апдейт|windows update",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Восстановление",
+            "ms-settings:recovery".to_string(),
+            "восстановление|сброс|recovery|reset|uefi|winre",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "Безопасность Windows",
+            "ms-settings:windowsdefender".to_string(),
+            "защитник|антивирус|безопасность|defender|security",
+            EntryKind::Settings,
+            0,
+        ),
+        (
+            "О системе",
+            "ms-settings:about".to_string(),
+            "о системе|характеристики|процессор|озу|about|system info",
+            EntryKind::Settings,
+            0,
+        ),
+        // --- Control Panel & System MMC Snap-ins ---
+        (
+            "Панель управления",
+            format!(r"{win_dir}\System32\control.exe"),
+            "control|control panel|панель управления",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Изменение схемы управления питанием",
+            "control.exe /name Microsoft.PowerOptions /page pagePlanSettings".to_string(),
+            "питание|электропитание|схема управления питанием|схема питания|энергосбережение|быстрый запуск|power|power plan|powercfg|battery",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Электропитание",
+            "control.exe powercfg.cpl".to_string(),
+            "питание|электропитание|энергопитание|быстрый запуск|кнопка питания|power|powercfg|power options",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Программы и компоненты",
+            "control.exe appwiz.cpl".to_string(),
+            "программы и компоненты|удалить программу|установка и удаление|appwiz|uninstall",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Звук (Панель управления)",
+            "control.exe mmsys.cpl".to_string(),
+            "звук|устройства воспроизведения|микрофон|запись|mmsys|sound",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Сетевые подключения",
+            "control.exe ncpa.cpl".to_string(),
+            "сетевые подключения|адаптеры|ethernet|dns|ip|ncpa|network connections",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Центр управления сетями",
+            "control.exe /name Microsoft.NetworkAndSharingCenter".to_string(),
+            "сеть|центр управления сетями|общий доступ|network sharing",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Брандмауэр Защитника Windows",
+            "control.exe firewall.cpl".to_string(),
+            "брандмауэр|фаервол|порты|firewall",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Свойства системы",
+            "control.exe sysdm.cpl".to_string(),
+            "свойства системы|переменные среды|быстродействие|файл подкачки|sysdm|environment",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Диспетчер устройств",
+            "devmgmt.msc".to_string(),
+            "диспетчер устройств|драйверы|оборудование|devmgmt|device manager",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Управление дисками",
+            "diskmgmt.msc".to_string(),
+            "управление дисками|разделы|тома|диски|diskmgmt|disk management",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Службы",
+            "services.msc".to_string(),
+            "службы|сервисы|services",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Планировщик заданий",
+            "taskschd.msc".to_string(),
+            "планировщик заданий|задачи|taskschd|task scheduler",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Просмотр событий",
+            "eventvwr.msc".to_string(),
+            "просмотр событий|журнал событий|логи|eventvwr|event viewer",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Редактор локальной групповой политики",
+            "gpedit.msc".to_string(),
+            "групповая политика|политики|gpedit|group policy",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Учётные записи пользователей",
+            "control.exe nusrmgr.cpl".to_string(),
+            "учетные записи|пользователи|nusrmgr|user accounts",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Диспетчер учётных данных",
+            "control.exe /name Microsoft.CredentialManager".to_string(),
+            "учетные данные|пароли|credential manager",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Свойства мыши",
+            "control.exe main.cpl".to_string(),
+            "мышь|курсор|указатель|main.cpl|mouse",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Дата и время",
+            "control.exe timedate.cpl".to_string(),
+            "дата и время|часы|timedate",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Региональные стандарты",
+            "control.exe intl.cpl".to_string(),
+            "регион|формат|язык|intl",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Свойства браузера",
+            "control.exe inetcpl.cpl".to_string(),
+            "свойства браузера|свойства обозревателя|прокси|inetcpl",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Устройства и принтеры",
+            "control.exe printers".to_string(),
+            "устройства и принтеры|принтеры|printers",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Шрифты",
+            "control.exe fonts".to_string(),
+            "шрифты|fonts",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Очистка диска",
+            "cleanmgr.exe".to_string(),
+            "очистка диска|cleanmgr|disk cleanup",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Сведения о системе",
+            "msinfo32.exe".to_string(),
+            "сведения о системе|msinfo32|system information",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Монитор ресурсов",
+            "resmon.exe".to_string(),
+            "монитор ресурсов|resmon|resource monitor",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        (
+            "Конфигурация системы",
+            "msconfig.exe".to_string(),
+            "конфигурация системы|msconfig|загрузка",
+            EntryKind::ControlPanel,
+            0,
+        ),
+        // --- Core Windows Apps ---
         (
             "Диспетчер задач",
             format!(r"{win_dir}\System32\Taskmgr.exe"),
             "taskmgr|task manager|диспетчер задач|процессы",
+            EntryKind::App,
+            3,
         ),
         (
             "Блокнот",
             format!(r"{win_dir}\System32\notepad.exe"),
             "notepad|блокнот|текстовый редактор",
+            EntryKind::App,
+            3,
         ),
         (
             "Калькулятор",
             format!(r"{win_dir}\System32\calc.exe"),
             "calc|calculator|калькулятор",
+            EntryKind::App,
+            3,
         ),
         (
             "Paint",
             format!(r"{win_dir}\System32\mspaint.exe"),
             "mspaint|paint|пейнт|рисование",
+            EntryKind::App,
+            3,
         ),
         (
             "Ножницы",
             format!(r"{win_dir}\System32\SnippingTool.exe"),
             "snipping|snippingtool|ножницы|скриншот|снимок экрана",
+            EntryKind::App,
+            3,
         ),
         (
             "Командная строка",
             format!(r"{win_dir}\System32\cmd.exe"),
             "cmd|command prompt|командная строка|консоль|терминал",
+            EntryKind::App,
+            3,
         ),
         (
             "Windows PowerShell",
             format!(r"{win_dir}\System32\WindowsPowerShell\v1.0\powershell.exe"),
             "powershell|ps|павершелл|терминал",
+            EntryKind::App,
+            3,
         ),
         (
             "Проводник",
             format!(r"{win_dir}\explorer.exe"),
             "explorer|file explorer|проводник|файлы",
-        ),
-        (
-            "Панель управления",
-            format!(r"{win_dir}\System32\control.exe"),
-            "control|control panel|панель управления",
+            EntryKind::App,
+            3,
         ),
         (
             "Редактор реестра",
             format!(r"{win_dir}\regedit.exe"),
             "regedit|registry|реестр|редактор реестра",
+            EntryKind::App,
+            3,
         ),
     ];
 
-    for (name, path, kw) in builtins {
-        if path.starts_with("ms-settings:") || Path::new(path).exists() {
+    for (name, path, kw, kind, prio) in builtins {
+        let valid = *kind != EntryKind::App
+            || path.starts_with("ms-settings:")
+            || Path::new(path).exists();
+        if valid {
             out.push((
-                3,
-                SearchEntry::new((*name).to_string(), path.clone(), kw, EntryKind::App, 0, 0),
+                *prio,
+                SearchEntry::new((*name).to_string(), path.clone(), kw, *kind, 0, 0),
             ));
         }
     }
+}
+
+// ============================================================================
+// Bounded Live Windows Registry Search + Direct Jump in regedit.exe
+// ============================================================================
+
+struct RegKeyGuard(windows::Win32::System::Registry::HKEY);
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::System::Registry::RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn is_registry_query(raw: &str) -> bool {
+    let up = raw.trim().to_ascii_uppercase();
+    up.starts_with("HKLM\\")
+        || up.starts_with("HKCU\\")
+        || up.starts_with("HKCR\\")
+        || up.starts_with("HKU\\")
+        || up.starts_with("HKCC\\")
+        || up.starts_with("HKEY_")
+        || matches!(up.as_str(), "HKLM" | "HKCU" | "HKCR" | "HKU" | "HKCC")
+}
+
+fn parse_registry_path(raw: &str) -> Option<(windows::Win32::System::Registry::HKEY, &'static str, &'static str, String)> {
+    use windows::Win32::System::Registry::{
+        HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
+    };
+    let s = raw.trim().trim_start_matches("reg:").trim().replace('/', "\\");
+    let stripped = s
+        .strip_prefix("Компьютер\\")
+        .or_else(|| s.strip_prefix("Computer\\"))
+        .unwrap_or(&s);
+    let (head, rest) = match stripped.split_once('\\') {
+        Some((h, r)) => (h, r.trim_matches('\\').to_string()),
+        None => (stripped, String::new()),
+    };
+    let (root, short_name, full_name) = match head.to_ascii_uppercase().as_str() {
+        "HKLM" | "HKEY_LOCAL_MACHINE" => (HKEY_LOCAL_MACHINE, "HKLM", "HKEY_LOCAL_MACHINE"),
+        "HKCU" | "HKEY_CURRENT_USER" => (HKEY_CURRENT_USER, "HKCU", "HKEY_CURRENT_USER"),
+        "HKCR" | "HKEY_CLASSES_ROOT" => (HKEY_CLASSES_ROOT, "HKCR", "HKEY_CLASSES_ROOT"),
+        "HKU" | "HKEY_USERS" => (HKEY_USERS, "HKU", "HKEY_USERS"),
+        "HKCC" | "HKEY_CURRENT_CONFIG" => (HKEY_CURRENT_CONFIG, "HKCC", "HKEY_CURRENT_CONFIG"),
+        _ => return None,
+    };
+    Some((root, short_name, full_name, rest))
+}
+
+fn reg_open_read(
+    root: windows::Win32::System::Registry::HKEY,
+    subpath: &str,
+) -> Option<RegKeyGuard> {
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, RegOpenKeyExW};
+    let wide: Vec<u16> = subpath.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = HKEY::default();
+    let res = unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), Some(0), KEY_READ, &mut hkey) };
+    res.is_ok().then_some(RegKeyGuard(hkey))
+}
+
+fn reg_enum_subkeys(key: &RegKeyGuard, max_count: usize) -> Vec<String> {
+    use windows::Win32::System::Registry::RegEnumKeyExW;
+    use windows::core::PWSTR;
+    let mut out = Vec::new();
+    let mut buf = [0u16; 260];
+    for idx in 0..max_count as u32 {
+        let mut len = buf.len() as u32;
+        let res = unsafe {
+            RegEnumKeyExW(
+                key.0,
+                idx,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if res.is_err() {
+            break;
+        }
+        out.push(String::from_utf16_lossy(&buf[..len as usize]));
+    }
+    out
+}
+
+fn query_registry_live(raw_query: &str, q_norm: &str, limit: usize) -> Vec<(i32, SearchEntry)> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let mut out: Vec<(i32, SearchEntry)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(120);
+
+    // Quick popular branches when query is empty in Registry filter.
+    const QUICK_BRANCHES: &[(&str, &str, &str)] = &[
+        (
+            "Автозагрузка (Текущий пользователь)",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "run|автозагрузка|startup|hkcu",
+        ),
+        (
+            "Автозагрузка (Система)",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            "run|автозагрузка|startup|hklm",
+        ),
+        (
+            "Проводник (Explorer)",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
+            "explorer|проводник|панель задач|taskbar",
+        ),
+        (
+            "Электропитание (Power / Fast Startup)",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+            "power|питание|hiberboot|быстрый запуск",
+        ),
+        (
+            "Службы Windows (Services)",
+            r"HKLM\SYSTEM\CurrentControlSet\Services",
+            "services|службы|драйверы",
+        ),
+        (
+            "Установленные программы (Uninstall)",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            "uninstall|программы|удаление",
+        ),
+        (
+            "Групповые политики (Policies)",
+            r"HKLM\SOFTWARE\Policies",
+            "policies|политики|gpedit",
+        ),
+        (
+            "Темы и персонализация",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "themes|personalize|тема|dark mode",
+        ),
+        (
+            "Прокси и сеть (Internet Settings)",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "proxy|прокси|internet|сеть",
+        ),
+        (
+            "Окружение системы (Environment)",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            "environment|path|переменные среды",
+        ),
+    ];
+
+    if q_norm.is_empty() {
+        for (i, (label, path, kw)) in QUICK_BRANCHES.iter().enumerate() {
+            out.push((
+                900 - (i as i32) * 10,
+                SearchEntry::new((*label).to_string(), (*path).to_string(), kw, EntryKind::Registry, 0, 0),
+            ));
+        }
+        return out;
+    }
+
+    // 1. Direct registry path browsing (`HKLM\SYSTEM\...` / `HKCU\Software\...`)
+    if let Some((root, short_root, _, sub)) = parse_registry_path(raw_query) {
+        if let Some(key) = reg_open_read(root, &sub) {
+            let full = if sub.is_empty() {
+                short_root.to_string()
+            } else {
+                format!(r"{short_root}\{sub}")
+            };
+            let title = sub.rsplit('\\').next().filter(|s| !s.is_empty()).unwrap_or(short_root);
+            out.push((
+                1500,
+                SearchEntry::new(title.to_string(), full.clone(), "", EntryKind::Registry, 0, 0),
+            ));
+            for child in reg_enum_subkeys(&key, limit.min(60)) {
+                let child_path = format!(r"{full}\{child}");
+                out.push((
+                    1350,
+                    SearchEntry::new(child, child_path, "", EntryKind::Registry, 0, 0),
+                ));
+            }
+            return out;
+        }
+        // Partial last segment: open parent key and filter subkeys by prefix/substring.
+        let (parent_sub, tail) = match sub.rsplit_once('\\') {
+            Some((p, t)) => (p, t),
+            None => ("", sub.as_str()),
+        };
+        if let Some(parent_key) = reg_open_read(root, parent_sub) {
+            let tail_norm = normalize_search_text(tail);
+            for child in reg_enum_subkeys(&parent_key, 250) {
+                if out.len() >= limit || Instant::now() >= deadline {
+                    break;
+                }
+                let child_norm = normalize_search_text(&child);
+                if let Some(s) = score_single(&child_norm, &tail_norm, false) {
+                    let child_path = if parent_sub.is_empty() {
+                        format!(r"{short_root}\{child}")
+                    } else {
+                        format!(r"{short_root}\{parent_sub}\{child}")
+                    };
+                    out.push((
+                        s + 500,
+                        SearchEntry::new(child, child_path, "", EntryKind::Registry, 0, 0),
+                    ));
+                }
+            }
+        }
+        return out;
+    }
+
+    // 2. Keyword search in Registry filter: quick branches + bounded BFS over high-value hives.
+    let mut seen: HashSet<String> = HashSet::new();
+    for (label, path, kw) in QUICK_BRANCHES {
+        let entry = SearchEntry::new((*label).to_string(), (*path).to_string(), kw, EntryKind::Registry, 0, 0);
+        if let Some(s) = score_search_entry(&entry, q_norm, None, false)
+            && seen.insert(entry.path_norm.clone())
+        {
+            out.push((s + 450, entry));
+        }
+    }
+
+    let roots: &[(windows::Win32::System::Registry::HKEY, &str, &str, u8)] = &[
+        (HKEY_CURRENT_USER, "HKCU", r"Software\Microsoft\Windows\CurrentVersion", 2),
+        (HKEY_LOCAL_MACHINE, "HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion", 2),
+        (HKEY_LOCAL_MACHINE, "HKLM", r"SYSTEM\CurrentControlSet\Control", 2),
+        (HKEY_LOCAL_MACHINE, "HKLM", r"SYSTEM\CurrentControlSet\Services", 1),
+        (HKEY_CURRENT_USER, "HKCU", "Software", 2),
+        (HKEY_LOCAL_MACHINE, "HKLM", r"SOFTWARE\Policies", 2),
+    ];
+
+    let mut queue: VecDeque<(windows::Win32::System::Registry::HKEY, &'static str, String, u8)> =
+        VecDeque::new();
+    for &(rk, short_root, base, depth) in roots {
+        queue.push_back((rk, short_root, base.to_string(), depth));
+    }
+
+    while let Some((rk, short_root, sub, depth)) = queue.pop_front() {
+        if Instant::now() >= deadline || out.len() >= limit.min(80) {
+            break;
+        }
+        let Some(guard) = reg_open_read(rk, &sub) else {
+            continue;
+        };
+        for child in reg_enum_subkeys(&guard, 220) {
+            if Instant::now() >= deadline || out.len() >= limit.min(80) {
+                break;
+            }
+            let child_sub = if sub.is_empty() {
+                child.clone()
+            } else {
+                format!(r"{sub}\{child}")
+            };
+            let child_norm = normalize_search_text(&child);
+            if let Some(s) = score_single(&child_norm, q_norm, false) {
+                let full_path = format!(r"{short_root}\{child_sub}");
+                let entry = SearchEntry::new(child, full_path, "", EntryKind::Registry, 0, 0);
+                if seen.insert(entry.path_norm.clone()) {
+                    out.push((s + 300, entry));
+                }
+            }
+            if depth > 1 {
+                queue.push_back((rk, short_root, child_sub, depth - 1));
+            }
+        }
+    }
+    out
+}
+
+fn open_registry_key_in_regedit(raw_key: &str) {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
+        RegCreateKeyExW, RegQueryValueExW, RegSetValueExW,
+    };
+    let Some((_, _, full_root, sub)) = parse_registry_path(raw_key) else {
+        shell_execute_detached("regedit.exe", None, None, None);
+        return;
+    };
+    let regedit_key: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Regedit\0"
+            .encode_utf16()
+            .collect();
+    let val_name: Vec<u16> = "LastKey\0".encode_utf16().collect();
+
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(regedit_key.as_ptr()),
+            Some(0),
+            None,
+            windows::Win32::System::Registry::REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if opened.is_ok() {
+        let _guard = RegKeyGuard(hkey);
+        // Preserve existing root label ("Компьютер" on RU Windows, "Computer" on EN Windows).
+        let mut buf = [0u16; 260];
+        let mut bytes = (buf.len() * 2) as u32;
+        let mut rtype = REG_VALUE_TYPE(0);
+        let prefix = if unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut rtype),
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut bytes),
+            )
+            .is_ok()
+        } {
+            let cur = String::from_utf16_lossy(&buf[..(bytes as usize / 2)]);
+            cur.split('\\')
+                .next()
+                .filter(|p| !p.is_empty() && !p.starts_with("HKEY_"))
+                .unwrap_or("Computer")
+                .to_string()
+        } else {
+            "Computer".to_string()
+        };
+        let last_key = if sub.is_empty() {
+            format!(r"{prefix}\{full_root}")
+        } else {
+            format!(r"{prefix}\{full_root}\{sub}")
+        };
+        let wide: Vec<u16> = last_key.encode_utf16().chain(std::iter::once(0)).collect();
+        let data = unsafe {
+            std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2)
+        };
+        let _ = unsafe {
+            RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(data))
+        };
+    }
+    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let regedit = format!(r"{win_dir}\regedit.exe");
+    shell_execute_detached(&regedit, Some("-m"), None, None);
 }
 
 /// Builds pipe-separated normalized keywords (AUMID tokens, exe stems, and curated RU↔EN synonyms).
@@ -2739,13 +3557,13 @@ fn parse_start_layout_xml(xml: &str) -> Vec<PinnedTile> {
         {
             let expanded = expand_env_path(&decode_xml_entities(&raw_path));
             let p = Path::new(&expanded);
-            let name = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("App")
-                .trim_end_matches(" — ярлык")
-                .trim_end_matches(" - Shortcut")
-                .to_string();
+            let name = clean_tile_display_name(
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App")
+                    .trim_end_matches(" — ярлык")
+                    .trim_end_matches(" - Shortcut"),
+            );
             ordered.push((
                 group_idx,
                 row,
@@ -3290,7 +4108,32 @@ fn default_start_layout_path() -> PathBuf {
 
 fn load_start_layout_file(path: &Path) -> Option<Vec<StartTileItem>> {
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let mut items: Vec<StartTileItem> = serde_json::from_str(&raw).ok()?;
+    let mut cleaned = false;
+    for item in &mut items {
+        match item {
+            StartTileItem::App(tile) => {
+                let next = clean_tile_display_name(&tile.name);
+                if next != tile.name {
+                    tile.name = next;
+                    cleaned = true;
+                }
+            }
+            StartTileItem::Folder { items: sub, .. } => {
+                for tile in sub.iter_mut() {
+                    let next = clean_tile_display_name(&tile.name);
+                    if next != tile.name {
+                        tile.name = next;
+                        cleaned = true;
+                    }
+                }
+            }
+        }
+    }
+    if cleaned {
+        save_start_layout_file(path, &items);
+    }
+    Some(items)
 }
 
 fn save_start_layout_file(path: &Path, items: &[StartTileItem]) {
@@ -3426,6 +4269,34 @@ fn launch_shell_target_sync(
     verb: Option<&str>,
 ) {
     let lower = trimmed.to_ascii_lowercase();
+
+    // 0. Registry key jump (`HKLM\...`, `HKCU\...`, `HKEY_...`)
+    if args.is_none() && parse_registry_path(trimmed).is_some() {
+        open_registry_key_in_regedit(trimmed);
+        return;
+    }
+
+    // 0.5. Control Panel / System32 commands with inline args (`control.exe powercfg.cpl`, `devmgmt.msc`, etc.)
+    if args.is_none() {
+        let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+        if let Some(rest) = trimmed
+            .strip_prefix("control.exe ")
+            .or_else(|| trimmed.strip_prefix("CONTROL.EXE "))
+        {
+            let control = format!(r"{win_dir}\System32\control.exe");
+            shell_execute_detached(&control, Some(rest.trim()), None, verb);
+            return;
+        }
+        if !trimmed.contains(['\\', '/'])
+            && (lower.ends_with(".msc") || lower.ends_with(".cpl") || lower.ends_with(".exe"))
+        {
+            let sys_path = format!(r"{win_dir}\System32\{trimmed}");
+            if Path::new(&sys_path).exists() {
+                shell_execute_detached(&sys_path, None, None, verb);
+                return;
+            }
+        }
+    }
 
     // 1. UWP / AppsFolder entries: activate via IApplicationActivationManager (runs under RuntimeBroker, not TaskbarFlow).
     if lower.starts_with("shell:appsfolder\\") && verb.is_none() && args.is_none() {
@@ -4084,5 +4955,57 @@ mod tests {
         assert_eq!(mat.modified_ts, 1_767_225_600);
         drop(mapped);
         let _ = std::fs::remove_file(&tmp_bin);
+    }
+
+    #[test]
+    fn settings_control_panel_and_registry_search_rank_power_options_first() {
+        let mut raw = Vec::new();
+        collect_builtin_system_apps(&mut raw);
+        let mut apps: Vec<SearchEntry> = raw.into_iter().map(|(_, e)| e).collect();
+        apps.push(SearchEntry::new(
+            "Локальная политика безопасности".to_string(),
+            r"C:\Windows\System32\secpol.msc".to_string(),
+            "secpol|security policy",
+            EntryKind::App,
+            0,
+            0,
+        ));
+        let idx = test_index(
+            apps,
+            vec![SearchEntry::new(
+                "Питание_план.txt".to_string(),
+                r"D:\Docs\Питание_план.txt".to_string(),
+                "",
+                EntryKind::File,
+                0,
+                128,
+            )],
+        );
+
+        let res = idx.query_filtered_on_drive("питание", SearchFilter::All, SearchSort::Relevance, None, 10);
+        assert!(res.len() >= 3);
+        // Top results must be Windows Settings / Control Panel power items, never secpol or random files.
+        assert!(
+            matches!(res[0].kind, EntryKind::Settings | EntryKind::ControlPanel),
+            "expected power setting/control panel first, got {:?}",
+            res[0]
+        );
+        assert!(res.iter().take(3).all(|e| matches!(e.kind, EntryKind::Settings | EntryKind::ControlPanel)));
+
+        // Category filters isolate their respective kinds even on empty query.
+        let settings = idx.query_filtered_on_drive("", SearchFilter::Settings, SearchSort::Name, None, 50);
+        assert!(!settings.is_empty() && settings.iter().all(|e| e.kind == EntryKind::Settings));
+        let cpanel = idx.query_filtered_on_drive("", SearchFilter::ControlPanel, SearchSort::Name, None, 50);
+        assert!(!cpanel.is_empty() && cpanel.iter().all(|e| e.kind == EntryKind::ControlPanel));
+
+        // Registry path parsing + live query
+        let parsed = parse_registry_path(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power");
+        assert!(parsed.is_some());
+        let (_, short_root, full_root, sub) = parsed.unwrap();
+        assert_eq!(short_root, "HKLM");
+        assert_eq!(full_root, "HKEY_LOCAL_MACHINE");
+        assert_eq!(sub, r"SYSTEM\CurrentControlSet\Control\Session Manager\Power");
+        let reg_res = idx.query_filtered_on_drive("", SearchFilter::Registry, SearchSort::Relevance, None, 20);
+        assert!(!reg_res.is_empty() && reg_res.iter().all(|e| e.kind == EntryKind::Registry));
     }
 }

@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
@@ -44,6 +45,7 @@ pub struct VolumeState {
     pub drag_target: Option<DragTarget>,
     pub hover_y: i32,
     pub hover_x: i32,
+    pending_chime_at: Option<(Instant, i32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +65,7 @@ impl VolumeState {
             drag_target: None,
             hover_x: -1,
             hover_y: -1,
+            pending_chime_at: None,
         };
         st.refresh();
         st
@@ -337,10 +340,8 @@ impl VolumeState {
         let track_x = 60.0;
         let track_w = wf - 118.0;
         if yf >= cy && yf <= cy + 44.0 && xf >= track_x - 8.0 && xf <= track_x + track_w + 8.0 {
+            self.pending_chime_at = None;
             self.apply_master_slider((xf - track_x) / track_w);
-            if !self.master_muted {
-                play_volume_feedback((self.master_vol * 100.0).round() as i32, true);
-            }
             self.drag_target = Some(DragTarget::Master);
             return VolumeAction::Redraw;
         }
@@ -391,9 +392,6 @@ impl VolumeState {
                 let track_x = 60.0;
                 let track_w = wf - 118.0;
                 self.apply_master_slider((xf - track_x) / track_w);
-                if !self.master_muted {
-                    play_volume_feedback((self.master_vol * 100.0).round() as i32, false);
-                }
                 true
             }
             Some(DragTarget::Session(i)) if i < self.sessions.len() => {
@@ -409,6 +407,7 @@ impl VolumeState {
     pub fn on_mouse_up(&mut self) {
         let was_master = matches!(self.drag_target, Some(DragTarget::Master));
         self.drag_target = None;
+        self.pending_chime_at = None;
         if was_master && !self.master_muted {
             play_volume_feedback((self.master_vol * 100.0).round() as i32, true);
         }
@@ -419,9 +418,25 @@ impl VolumeState {
         let prev_pct = (self.master_vol * 100.0).round() as i32;
         self.apply_master_slider(self.master_vol + step);
         let new_pct = (self.master_vol * 100.0).round() as i32;
-        if !self.master_muted && new_pct != prev_pct {
-            play_volume_feedback(new_pct, true);
+        if self.master_muted || new_pct <= 0 {
+            self.pending_chime_at = None;
+        } else if new_pct != prev_pct {
+            self.pending_chime_at = Some((Instant::now() + Duration::from_millis(240), new_pct));
         }
+    }
+
+    /// Plays the debounced wheel feedback chime once scrolling stops, preventing rapid "sawtooth" audio bursts.
+    pub fn poll_pending_chime(&mut self) -> bool {
+        if let Some((deadline, pct)) = self.pending_chime_at
+            && Instant::now() >= deadline
+        {
+            self.pending_chime_at = None;
+            if !self.master_muted && pct > 0 {
+                play_volume_feedback(pct, true);
+            }
+            return true;
+        }
+        false
     }
 
     fn apply_master_slider(&mut self, raw: f32) {
@@ -858,5 +873,27 @@ mod tests {
         assert_eq!(snap_volume_and_mute(0.01), (0.01, false));
         assert_eq!(snap_volume_and_mute(0.426), (0.43, false));
         assert_eq!(snap_volume_and_mute(1.2), (1.0, false));
+    }
+
+    #[test]
+    fn wheel_debounces_volume_chime_until_idle() {
+        let mut st = VolumeState {
+            master_vol: 0.40,
+            master_muted: false,
+            devices: Vec::new(),
+            devices_expanded: false,
+            sessions: Vec::new(),
+            drag_target: None,
+            hover_x: -1,
+            hover_y: -1,
+            pending_chime_at: None,
+        };
+        st.on_wheel(120);
+        assert!(st.pending_chime_at.is_some());
+        assert!(!st.poll_pending_chime());
+        // Simulate debounce deadline reached
+        st.pending_chime_at = Some((Instant::now() - Duration::from_millis(10), 42));
+        assert!(st.poll_pending_chime());
+        assert!(st.pending_chime_at.is_none());
     }
 }

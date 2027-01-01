@@ -2,8 +2,8 @@ use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette, resolve_lnk_target};
 use crate::flyouts::search_index::{
     DriveInfo, EntryKind, PinnedTile, SearchEntry, SearchFilter, SearchIndex, SearchSort,
-    StartAppsSort, StartAppsView, StartTileItem, format_file_size, format_unix_date,
-    launch_shell_target, list_available_drives, reveal_in_explorer,
+    StartAppsSort, StartAppsView, StartTileItem, clean_tile_display_name, format_file_size,
+    format_unix_date, launch_shell_target, list_available_drives, reveal_in_explorer,
 };
 use crate::flyouts::text_input::{
     TextInputState, get_clipboard_text, run_as_administrator, set_clipboard_text,
@@ -33,6 +33,7 @@ pub enum PowerConfirm {
     Sleep,
     Restart,
     Shutdown,
+    FullShutdown,
     WinRe,
     Uefi,
 }
@@ -94,6 +95,7 @@ struct TileDragState {
     active: bool,
     hover_target_idx: Option<usize>,
     hover_merge: bool,
+    last_tick: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -561,12 +563,10 @@ impl StartMenuState {
         r.prewarm_icons(batch);
     }
 
-    pub fn query(&self) -> &str {
-        &self.input.text
-    }
-
     pub fn is_search_mode(&self) -> bool {
-        !self.input.text.trim().is_empty() || self.drive_filter.is_some()
+        !self.input.text.trim().is_empty()
+            || self.drive_filter.is_some()
+            || self.search_filter != SearchFilter::All
     }
 
     /// Returns active middle-mouse autoscroll direction: `Some(-1)` up, `Some(0)` neutral, `Some(1)` down.
@@ -735,6 +735,24 @@ impl StartMenuState {
         if self.rail_expanded { 1.0 } else { 0.0 }
     }
 
+    fn tile_drag_autoscroll_speed(&self, cur_y: f32) -> f32 {
+        let max_px = self.max_tiles_scroll_px();
+        if max_px <= 0.5 {
+            return 0.0;
+        }
+        let zone = 44.0;
+        let tiles_bot = TILES_Y + self.tiles_viewport_h();
+        if cur_y < TILES_Y + zone && self.tiles_scroll_px > 0.0 {
+            let t = ((TILES_Y + zone - cur_y) / (zone + 26.0)).clamp(0.0, 1.0);
+            return -(120.0 + 360.0 * t * t);
+        }
+        if cur_y > tiles_bot - zone && self.tiles_scroll_px < max_px {
+            let t = ((cur_y - (tiles_bot - zone)) / (zone + 26.0)).clamp(0.0, 1.0);
+            return 120.0 + 360.0 * t * t;
+        }
+        0.0
+    }
+
     pub fn is_scrolling(&self) -> bool {
         (self.apps_scroll_px - self.apps_target_px).abs() > 0.35
             || (self.tiles_scroll_px - self.tiles_target_px).abs() > 0.35
@@ -742,6 +760,9 @@ impl StartMenuState {
             || (self.rail_anim - self.rail_target()).abs() > 0.004
             || self.middle_scroll.is_some()
             || self.scroll_drag.is_some()
+            || self.tile_drag.as_ref().is_some_and(|td| {
+                td.active && self.tile_drag_autoscroll_speed(td.cur_y) != 0.0
+            })
     }
 
     /// Frame-rate independent exponential smoothing + gentle middle-mouse velocity scrolling at 240Hz.
@@ -792,6 +813,44 @@ impl StartMenuState {
                 }
             }
             return changed;
+        }
+
+        if let Some(mut td) = self.tile_drag.take() {
+            let dt = now
+                .saturating_duration_since(td.last_tick)
+                .as_secs_f32()
+                .clamp(0.001, 0.04);
+            td.last_tick = now;
+            if td.active {
+                let speed = self.tile_drag_autoscroll_speed(td.cur_y);
+                if speed != 0.0 {
+                    let max_px = self.max_tiles_scroll_px();
+                    let prev = self.tiles_scroll_px;
+                    let next = (prev + speed * dt).clamp(0.0, max_px);
+                    if (next - prev).abs() > 1e-4 {
+                        self.tiles_scroll_px = next;
+                        self.tiles_target_px = next;
+                        let src_is_app =
+                            matches!(self.tiles.get(td.src_idx), Some(StartTileItem::App(_)));
+                        if let Some((dst_idx, in_merge)) =
+                            self.hit_tile_grid(td.cur_x, td.cur_y, FLYOUT_W as f32)
+                            && dst_idx != td.src_idx
+                        {
+                            let dst_is_folder = matches!(
+                                self.tiles.get(dst_idx),
+                                Some(StartTileItem::Folder { .. })
+                            );
+                            td.hover_target_idx = Some(dst_idx);
+                            td.hover_merge = src_is_app && (in_merge || dst_is_folder);
+                        } else {
+                            td.hover_target_idx = None;
+                            td.hover_merge = false;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            self.tile_drag = Some(td);
         }
 
         let dt = now
@@ -851,12 +910,22 @@ impl StartMenuState {
             self.reset_after_query_change(index);
             return self.search_generation;
         }
-        if matches!(self.search_filter, SearchFilter::All | SearchFilter::Apps)
-            && self.search_sort == SearchSort::Relevance
-            && !self.input.text.trim().is_empty()
+        if matches!(
+            self.search_filter,
+            SearchFilter::All
+                | SearchFilter::Apps
+                | SearchFilter::Settings
+                | SearchFilter::ControlPanel
+        ) && self.search_sort == SearchSort::Relevance
+            && (!self.input.text.trim().is_empty()
+                || matches!(
+                    self.search_filter,
+                    SearchFilter::Settings | SearchFilter::ControlPanel
+                ))
         {
             self.results = index.query_apps_fast(
                 &self.input.text,
+                self.search_filter,
                 self.drive_filter,
                 SEARCH_RESULTS_LIMIT,
             );
@@ -1265,27 +1334,33 @@ impl StartMenuState {
         (RAIL_W + 10.0, 84.0, 188.0, h)
     }
 
-    fn filter_chip_rects(content_x: f32, ru: bool) -> [(SearchFilter, f32, f32); 4] {
-        let specs: [(SearchFilter, f32); 4] = if ru {
+    fn filter_chip_rects(content_x: f32, ru: bool) -> [(SearchFilter, f32, f32); 7] {
+        let specs: [(SearchFilter, f32); 7] = if ru {
             [
-                (SearchFilter::All, 46.0),
-                (SearchFilter::Apps, 98.0),
-                (SearchFilter::Folders, 62.0),
-                (SearchFilter::Files, 62.0),
+                (SearchFilter::All, 36.0),
+                (SearchFilter::Apps, 78.0),
+                (SearchFilter::Settings, 74.0),
+                (SearchFilter::ControlPanel, 56.0),
+                (SearchFilter::Registry, 54.0),
+                (SearchFilter::Folders, 48.0),
+                (SearchFilter::Files, 50.0),
             ]
         } else {
             [
-                (SearchFilter::All, 40.0),
-                (SearchFilter::Apps, 56.0),
-                (SearchFilter::Folders, 68.0),
-                (SearchFilter::Files, 52.0),
+                (SearchFilter::All, 32.0),
+                (SearchFilter::Apps, 44.0),
+                (SearchFilter::Settings, 60.0),
+                (SearchFilter::ControlPanel, 46.0),
+                (SearchFilter::Registry, 60.0),
+                (SearchFilter::Folders, 56.0),
+                (SearchFilter::Files, 42.0),
             ]
         };
         let mut x = content_x;
-        let mut out = [(SearchFilter::All, 0.0, 0.0); 4];
+        let mut out = [(SearchFilter::All, 0.0, 0.0); 7];
         for (i, (f, w)) in specs.into_iter().enumerate() {
             out[i] = (f, x, w);
-            x += w + 6.0;
+            x += w + 4.0;
         }
         out
     }
@@ -1825,7 +1900,7 @@ impl StartMenuState {
 
     fn power_popup_rect(&self, h: i32) -> (f32, f32, f32, f32) {
         let pw = if self.power_adv_open { 264.0 } else { 206.0 };
-        let ph = if self.power_adv_open { 240.0 } else { 166.0 };
+        let ph = if self.power_adv_open { 276.0 } else { 166.0 };
         let px = 8.0;
         let py = (h as f32) - 14.0 - 46.0 - ph - 8.0;
         (px, py, pw, ph)
@@ -1850,7 +1925,7 @@ impl StartMenuState {
         }
         if self.power_adv_open {
             let sub = adv_rel - 36.0;
-            if (0.0..72.0).contains(&sub) {
+            if (0.0..108.0).contains(&sub) {
                 return Some(4 + (sub / 36.0) as usize);
             }
         }
@@ -1911,7 +1986,7 @@ impl StartMenuState {
                     self.pending_tile_op = Some(PendingTileOp::AddToFolder {
                         folder_id: fid.clone(),
                         tile: PinnedTile {
-                            name: menu.name,
+                            name: clean_tile_display_name(&menu.name),
                             target: menu.target,
                             icon_path: menu.icon_path,
                             is_uri: menu.is_uri,
@@ -1999,7 +2074,18 @@ impl StartMenuState {
                         }
                         return self.handle_power_click(PowerConfirm::Restart);
                     }
-                    Some(2) => return self.handle_power_click(PowerConfirm::Shutdown),
+                    Some(2) => {
+                        if shift {
+                            // Native Windows behavior: Shift + Shutdown bypasses Fast Startup.
+                            self.power_menu_open = false;
+                            self.power_adv_open = false;
+                            self.power_confirm = PowerConfirm::None;
+                            self.power_confirm_at = None;
+                            execute_power_action(PowerConfirm::FullShutdown);
+                            return StartAction::Close;
+                        }
+                        return self.handle_power_click(PowerConfirm::Shutdown);
+                    }
                     Some(3) => {
                         self.power_adv_open = !self.power_adv_open;
                         self.power_confirm = PowerConfirm::None;
@@ -2007,9 +2093,12 @@ impl StartMenuState {
                         return StartAction::Redraw;
                     }
                     Some(4) if self.power_adv_open => {
-                        return self.handle_power_click(PowerConfirm::WinRe);
+                        return self.handle_power_click(PowerConfirm::FullShutdown);
                     }
                     Some(5) if self.power_adv_open => {
+                        return self.handle_power_click(PowerConfirm::WinRe);
+                    }
+                    Some(6) if self.power_adv_open => {
                         return self.handle_power_click(PowerConfirm::Uefi);
                     }
                     _ => return StartAction::None,
@@ -2413,6 +2502,7 @@ impl StartMenuState {
                     active: false,
                     hover_target_idx: None,
                     hover_merge: false,
+                    last_tick: Instant::now(),
                 });
                 return StartAction::CaptureRedraw;
             } else if right {
@@ -2557,7 +2647,7 @@ impl StartMenuState {
             }
             ContextAction::PinToStart => {
                 self.pending_tile_op = Some(PendingTileOp::PinApp(PinnedTile {
-                    name: menu.name.clone(),
+                    name: clean_tile_display_name(&menu.name),
                     target: menu.target.clone(),
                     icon_path: menu.icon_path.clone(),
                     is_uri: menu.is_uri,
@@ -2582,7 +2672,7 @@ impl StartMenuState {
                 self.pending_tile_op = Some(PendingTileOp::CreateFolder {
                     name: def_name.to_string(),
                     initial: vec![PinnedTile {
-                        name: menu.name.clone(),
+                        name: clean_tile_display_name(&menu.name),
                         target: menu.target.clone(),
                         icon_path: menu.icon_path.clone(),
                         is_uri: menu.is_uri,
@@ -3527,7 +3617,30 @@ impl StartMenuState {
                             if is_sel { pal.accent_soft } else { pal.card_hover },
                         );
                     }
-                    let _ = r.draw_file_icon(&entry.path, content_x + 10.0, ry + 10.0, 24.0);
+                    let icon_drawn = match entry.kind {
+                        EntryKind::Settings => {
+                            let ok = r.draw_file_icon(&entry.path, content_x + 10.0, ry + 10.0, 24.0);
+                            if !ok {
+                                draw_gear_glyph(r, content_x + 22.0, ry + 22.0, pal.accent);
+                            }
+                            true
+                        }
+                        EntryKind::ControlPanel => {
+                            let icon_src = if entry.path.to_ascii_lowercase().starts_with("control.exe ") {
+                                r"C:\Windows\System32\control.exe"
+                            } else {
+                                entry.path.as_str()
+                            };
+                            r.draw_file_icon(icon_src, content_x + 10.0, ry + 10.0, 24.0)
+                        }
+                        EntryKind::Registry => {
+                            r.draw_file_icon(r"C:\Windows\regedit.exe", content_x + 10.0, ry + 10.0, 24.0)
+                        }
+                        _ => r.draw_file_icon(&entry.path, content_x + 10.0, ry + 10.0, 24.0),
+                    };
+                    if !icon_drawn {
+                        draw_gear_glyph(r, content_x + 22.0, ry + 22.0, pal.muted);
+                    }
                     let meta_w = 112.0;
                     let text_w = (row_w - 52.0 - meta_w).max(80.0);
                     r.draw_text(
@@ -3552,6 +3665,11 @@ impl StartMenuState {
                     );
                     let top_meta = match entry.kind {
                         EntryKind::App => (if ru { "Приложение" } else { "App" }).to_string(),
+                        EntryKind::Settings => (if ru { "Параметры" } else { "Settings" }).to_string(),
+                        EntryKind::ControlPanel => {
+                            (if ru { "Панель упр." } else { "Control Panel" }).to_string()
+                        }
+                        EntryKind::Registry => (if ru { "Реестр" } else { "Registry" }).to_string(),
                         EntryKind::Folder => (if ru { "Папка" } else { "Folder" }).to_string(),
                         EntryKind::File => {
                             let sz = format_file_size(entry.size_bytes, ru);
@@ -3808,6 +3926,16 @@ impl StartMenuState {
             if self.power_adv_open {
                 let adv_items = [
                     (
+                        PowerConfirm::FullShutdown,
+                        if self.power_confirm == PowerConfirm::FullShutdown {
+                            if ru { "Подтвердить: Полное выкл." } else { "Confirm: Full shutdown" }
+                        } else if ru {
+                            "Полное выключение"
+                        } else {
+                            "Full shutdown"
+                        },
+                    ),
+                    (
                         PowerConfirm::WinRe,
                         if self.power_confirm == PowerConfirm::WinRe {
                             if ru { "Подтвердить: WinRE" } else { "Confirm: WinRE" }
@@ -3847,12 +3975,18 @@ impl StartMenuState {
                     } else {
                         pal.text
                     };
-                    if *kind == PowerConfirm::WinRe {
-                        draw_restart_glyph(r, px + 24.0, iy + 17.0, tc);
-                    } else {
-                        // Chip/firmware icon for UEFI/BIOS
-                        r.stroke_rounded_rect(px + 18.0, iy + 11.0, 12.0, 12.0, 2.0, 1.3, tc);
-                        r.fill_rounded_rect(px + 21.5, iy + 14.5, 5.0, 5.0, 1.0, tc);
+                    match *kind {
+                        PowerConfirm::FullShutdown => {
+                            draw_power_glyph(r, px + 24.0, iy + 17.0, tc);
+                        }
+                        PowerConfirm::WinRe => {
+                            draw_restart_glyph(r, px + 24.0, iy + 17.0, tc);
+                        }
+                        _ => {
+                            // Chip/firmware icon for UEFI/BIOS
+                            r.stroke_rounded_rect(px + 18.0, iy + 11.0, 12.0, 12.0, 2.0, 1.3, tc);
+                            r.fill_rounded_rect(px + 21.5, iy + 14.5, 5.0, 5.0, 1.0, tc);
+                        }
                     }
                     r.draw_text(label, px + 42.0, iy, pw - 50.0, 34.0, FontKind::Sm, TextAlign::Left, tc);
                 }
@@ -4095,6 +4229,12 @@ fn search_filter_label(f: SearchFilter, ru: bool) -> &'static str {
         (SearchFilter::All, false) => "All",
         (SearchFilter::Apps, true) => "Приложения",
         (SearchFilter::Apps, false) => "Apps",
+        (SearchFilter::Settings, true) => "Параметры",
+        (SearchFilter::Settings, false) => "Settings",
+        (SearchFilter::ControlPanel, true) => "Панель",
+        (SearchFilter::ControlPanel, false) => "Panel",
+        (SearchFilter::Registry, true) => "Реестр",
+        (SearchFilter::Registry, false) => "Registry",
         (SearchFilter::Folders, true) => "Папки",
         (SearchFilter::Folders, false) => "Folders",
         (SearchFilter::Files, true) => "Файлы",
@@ -4213,10 +4353,63 @@ fn launch_tile(tile: &PinnedTile, reveal_folder: bool) {
 }
 
 fn launch_entry(entry: &SearchEntry, reveal_folder: bool) {
-    if reveal_folder && !entry.path.to_ascii_lowercase().starts_with("shell:") {
+    let non_fs = matches!(
+        entry.kind,
+        EntryKind::Settings | EntryKind::ControlPanel | EntryKind::Registry
+    );
+    if reveal_folder && !non_fs && !entry.path.to_ascii_lowercase().starts_with("shell:") {
         reveal_in_explorer(&entry.path);
     } else {
-        launch_shell_target(&entry.path, false);
+        launch_shell_target(&entry.path, entry.kind == EntryKind::Settings);
+    }
+}
+
+fn is_fast_startup_enabled() -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "HiberbootEnabled\0".encode_utf16().collect();
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return false;
+    }
+    let mut reg_type = REG_VALUE_TYPE(0);
+    let mut data: u32 = 0;
+    let mut data_len = std::mem::size_of::<u32>() as u32;
+    let queried = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some((&mut data as *mut u32).cast::<u8>()),
+            Some(&mut data_len),
+        )
+    };
+    let _ = unsafe { RegCloseKey(hkey) };
+    queried.is_ok() && reg_type == REG_DWORD && data == 1
+}
+
+fn shutdown_args(full: bool, fast_startup: bool) -> &'static [&'static str] {
+    if !full && fast_startup {
+        &["/s", "/hybrid", "/t", "0"]
+    } else {
+        &["/s", "/t", "0"]
     }
 }
 
@@ -4236,7 +4429,13 @@ fn execute_power_action(kind: PowerConfirm) {
         }
         PowerConfirm::Shutdown => {
             let _ = Command::new("shutdown.exe")
-                .args(["/s", "/t", "0"])
+                .args(shutdown_args(false, is_fast_startup_enabled()))
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        PowerConfirm::FullShutdown => {
+            let _ = Command::new("shutdown.exe")
+                .args(shutdown_args(true, false))
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
@@ -4659,5 +4858,50 @@ mod tests {
             st.pending_tile_op,
             Some(PendingTileOp::MergeTilesIntoFolder { src_idx: 0, dst_idx: 1, .. })
         ));
+    }
+
+    #[test]
+    fn clean_tile_name_strips_shortcut_extensions() {
+        assert_eq!(clean_tile_display_name("ИИ.lnk"), "ИИ");
+        assert_eq!(clean_tile_display_name("ИГРЫ.LNK"), "ИГРЫ");
+        assert_eq!(clean_tile_display_name("Steam.url"), "Steam");
+        assert_eq!(clean_tile_display_name("VS Code"), "VS Code");
+        assert_eq!(clean_tile_display_name(".lnk"), ".lnk");
+    }
+
+    #[test]
+    fn tile_drag_autoscrolls_near_viewport_edges_and_updates_drop_target() {
+        let mut st = sample_state();
+        assert!(st.max_tiles_scroll_px() > 0.0);
+        // Start dragging tile 0 near the bottom hot zone of tiles viewport
+        let tiles_bot = TILES_Y + st.tiles_viewport_h();
+        assert_eq!(
+            st.on_mouse_down(340, 120, FLYOUT_W, FLYOUT_H, false, false, false, None),
+            StartAction::CaptureRedraw
+        );
+        assert!(st.on_mouse_move(340, (tiles_bot - 10.0) as i32, FLYOUT_W, None));
+        assert!(st.is_scrolling());
+        if let Some(td) = &mut st.tile_drag {
+            td.last_tick = Instant::now() - std::time::Duration::from_millis(30);
+        }
+        assert!(st.tick_scroll());
+        assert!(st.tiles_scroll_px > 0.0);
+        assert_eq!(st.tiles_scroll_px, st.tiles_target_px);
+    }
+
+    #[test]
+    fn power_popup_hits_full_shutdown_and_selects_hybrid_vs_full_args() {
+        let mut st = sample_state();
+        st.power_menu_open = true;
+        st.power_adv_open = true;
+        let (_, py, _, ph) = st.power_popup_rect(FLYOUT_H);
+        assert_eq!(ph, 276.0);
+        // Advanced sub-items start at py + 8 + 116 + 36 = py + 160
+        assert_eq!(st.power_popup_hit_index(py, py + 160.0 + 10.0), Some(4));
+        assert_eq!(st.power_popup_hit_index(py, py + 160.0 + 46.0), Some(5));
+        assert_eq!(st.power_popup_hit_index(py, py + 160.0 + 82.0), Some(6));
+        assert_eq!(shutdown_args(false, true), &["/s", "/hybrid", "/t", "0"]);
+        assert_eq!(shutdown_args(false, false), &["/s", "/t", "0"]);
+        assert_eq!(shutdown_args(true, true), &["/s", "/t", "0"]);
     }
 }

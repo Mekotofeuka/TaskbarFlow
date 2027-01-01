@@ -85,6 +85,7 @@ struct TaskbarState {
     last_effective_style: TaskbarStyleMode,
     last_target_opacity: u8,
     last_applied_style: Option<(TaskbarStyleMode, crate::config::RgbaColor)>,
+    last_style_reassert: Instant,
     composition_synced: bool,
     last_opacity: Option<u8>,
     last_region_sig: Option<RegionSig>,
@@ -612,6 +613,7 @@ fn discover_taskbars(taskbars: &mut HashMap<u64, TaskbarState>) {
                 last_effective_style: TaskbarStyleMode::Default,
                 last_target_opacity: 100,
                 last_applied_style: None,
+                last_style_reassert: Instant::now() - Duration::from_secs(10),
                 composition_synced: false,
                 last_opacity: None,
                 last_region_sig: None,
@@ -745,7 +747,10 @@ fn sync_all(
         let effective_style = tb.last_effective_style;
 
         let style_pair = (effective_style, cfg.style_color);
-        if force_style || tb.last_applied_style != Some(style_pair) {
+        let periodic_glass_heal = effective_style == TaskbarStyleMode::LiquidGlass
+            && !tb.fullscreen_covered
+            && tb.last_style_reassert.elapsed() >= Duration::from_secs(6);
+        if force_style || tb.last_applied_style != Some(style_pair) || periodic_glass_heal {
             if effective_style == TaskbarStyleMode::Default {
                 if tb.last_applied_style.is_some_and(|(m, _)| m != TaskbarStyleMode::Default) {
                     win32_api::reset_taskbar_composition(tb.tray_hwnd);
@@ -753,13 +758,16 @@ fn sync_all(
                 tb.composition_synced = false;
             } else if effective_style == TaskbarStyleMode::LiquidGlass {
                 // Keep Shell_TrayWnd transparent so icons float cleanly over our optical glass lens.
+                // Periodic re-assertion heals silent Explorer DWM resets (UAC, display wake, Win+Tab).
                 win32_api::apply_accent_style(
                     tb.tray_hwnd,
                     TaskbarStyleMode::Transparent,
                     crate::config::RgbaColor::default(),
                 );
+                tb.last_style_reassert = Instant::now();
             } else {
                 win32_api::apply_accent_style(tb.tray_hwnd, effective_style, cfg.style_color);
+                tb.last_style_reassert = Instant::now();
             }
             tb.last_applied_style = Some(style_pair);
         }

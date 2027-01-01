@@ -41,8 +41,10 @@ use windows::core::{BOOL, HRESULT, HSTRING, PCSTR, PCWSTR, PWSTR};
 
 const CARD_W: i32 = 228;
 const CARD_H: i32 = 166;
-const CARD_GAP: i32 = 10;
-const PAD: i32 = 12;
+const SINGLE_CARD_W: i32 = 252;
+const SINGLE_CARD_H: i32 = 178;
+const CARD_GAP: i32 = 8;
+const PAD: i32 = 8;
 const HEADER_H: i32 = 30;
 const TOOLTIP_H: i32 = 34;
 const PEEK_HOVER_DELAY: Duration = Duration::from_millis(120);
@@ -376,8 +378,9 @@ impl PreviewState {
 
         // Register zero-CPU live DWM thumbnails HIDDEN first so `DwmQueryThumbnailSourceSize` works
         // for exact aspect fitting while preventing any 1-frame flash before UpdateLayeredWindow resizes host_hwnd.
+        let single = self.items.len() == 1;
         for (i, item) in self.items.iter_mut().enumerate() {
-            let dst = card_thumb_rect(i);
+            let dst = card_thumb_rect(i, single);
             unsafe {
                 if let Ok(ht) = DwmRegisterThumbnail(host_hwnd, item.hwnd) {
                     item.thumb_handle = ht;
@@ -403,8 +406,11 @@ impl PreviewState {
 
     fn compute_window_rect(&mut self, work_area: RECT) {
         let n = self.items.len() as i32;
-        let total_w = PAD * 2 + n * CARD_W + (n - 1).max(0) * CARD_GAP;
-        let total_h = PAD * 2 + CARD_H;
+        let (total_w, total_h) = if n == 1 {
+            (SINGLE_CARD_W, SINGLE_CARD_H)
+        } else {
+            (PAD * 2 + n * CARD_W + (n - 1).max(0) * CARD_GAP, PAD * 2 + CARD_H)
+        };
 
         let cx = (self.anchor_rect.left + self.anchor_rect.right) / 2;
         let x = (cx - total_w / 2).clamp(
@@ -438,8 +444,9 @@ impl PreviewState {
             return None;
         }
         self.compute_window_rect(work_area);
+        let single = self.items.len() == 1;
         for (i, item) in self.items.iter_mut().enumerate() {
-            let dst = card_thumb_rect(i);
+            let dst = card_thumb_rect(i, single);
             if item.thumb_handle != 0 {
                 let fit_dst = fit_thumbnail_aspect(item.thumb_handle, dst);
                 item.fit_rect = fit_dst;
@@ -465,10 +472,10 @@ impl PreviewState {
     }
 
     pub fn hit_card_index(&self, lx: i32, ly: i32) -> Option<usize> {
+        let single = self.items.len() == 1;
         for i in 0..self.items.len() {
-            let cx = PAD + (i as i32) * (CARD_W + CARD_GAP);
-            let cy = PAD;
-            if lx >= cx && lx <= cx + CARD_W && ly >= cy && ly <= cy + CARD_H {
+            let (cx, cy, cw, ch) = card_bounds(i, single);
+            if lx >= cx && lx <= cx + cw && ly >= cy && ly <= cy + ch {
                 return Some(i);
             }
         }
@@ -482,7 +489,6 @@ impl PreviewState {
         {
             let w = (self.window_rect.right - self.window_rect.left) as f32;
             let h = (self.window_rect.bottom - self.window_rect.top) as f32;
-            r.stroke_rounded_rect(0.5, 0.5, w - 1.0, h - 1.0, 11.0, 1.0, pal.border);
             let lines: Vec<&str> = tip.lines().take(4).collect();
             if lines.len() <= 1 {
                 r.draw_text(tip, 12.0, 0.0, w - 24.0, h, FontKind::Sm, TextAlign::Center, pal.text);
@@ -505,39 +511,52 @@ impl PreviewState {
             }
             return;
         }
+        let single = self.items.len() == 1;
         for (i, item) in self.items.iter().enumerate() {
-            let cx = (PAD + (i as i32) * (CARD_W + CARD_GAP)) as f32;
-            let cy = PAD as f32;
-            let cw = CARD_W as f32;
-            let ch = CARD_H as f32;
+            let (ix, iy, iw, ih) = card_bounds(i, single);
+            let cx = ix as f32;
+            let cy = iy as f32;
+            let cw = iw as f32;
+            let ch = ih as f32;
             let is_hov = self.hover_idx == Some(i);
-            r.fill_rounded_rect(
-                cx,
-                cy,
-                cw,
-                ch,
-                12.0,
-                if is_hov { pal.card_hover } else { pal.card_bg },
-            );
-            if is_hov {
-                r.stroke_rounded_rect(cx, cy, cw, ch, 12.0, 1.2, pal.accent);
+            if single {
+                // Single-window preview uses the Liquid Glass outer shell directly (no redundant nested box).
+                if is_hov {
+                    let rad = cfg.flyout_rounding as f32;
+                    r.fill_rounded_rect(0.0, 0.0, cw, ch, rad, pal.card_hover);
+                    r.stroke_rounded_rect(0.75, 0.75, cw - 1.5, ch - 1.5, rad, 1.3, pal.accent);
+                }
+            } else {
+                r.fill_rounded_rect(
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    12.0,
+                    if is_hov { pal.card_hover } else { pal.card_bg },
+                );
+                if is_hov {
+                    r.stroke_rounded_rect(cx, cy, cw, ch, 12.0, 1.2, pal.accent);
+                }
             }
+            let hpad = if single { 10.0 } else { 8.0 };
+            let vpad = if single { 7.0 } else { 5.0 };
             if !item.exe_path.is_empty() {
-                let _ = r.draw_file_icon(&item.exe_path, cx + 8.0, cy + 7.0, 16.0);
+                let _ = r.draw_file_icon(&item.exe_path, cx + hpad, cy + vpad + 2.0, 16.0);
             }
             r.draw_text(
                 &item.title,
-                cx + 28.0,
-                cy + 2.0,
-                cw - 56.0,
+                cx + hpad + 20.0,
+                cy + vpad - 2.0,
+                cw - hpad * 2.0 - 44.0,
                 HEADER_H as f32 - 2.0,
                 FontKind::Xs,
                 TextAlign::Left,
                 pal.text,
             );
             // Close button `×`
-            let bx = cx + cw - 26.0;
-            let by = cy + 5.0;
+            let bx = cx + cw - hpad - 20.0;
+            let by = cy + vpad;
             let close_hov = self.hover_close == Some(i);
             if close_hov {
                 r.fill_rounded_rect(bx, by, 20.0, 20.0, 6.0, pal.danger);
@@ -560,7 +579,7 @@ impl PreviewState {
             let tr = if item.fit_rect.right > item.fit_rect.left {
                 item.fit_rect
             } else {
-                card_thumb_rect(i)
+                card_thumb_rect(i, single)
             };
             r.stroke_rounded_rect(
                 tr.left as f32 - 0.5,
@@ -577,13 +596,15 @@ impl PreviewState {
     pub fn on_mouse_move(&mut self, lx: i32, ly: i32) -> bool {
         let mut new_hov = None;
         let mut new_close = None;
+        let single = self.items.len() == 1;
+        let hpad = if single { 10 } else { 8 };
+        let vpad = if single { 7 } else { 5 };
         for i in 0..self.items.len() {
-            let cx = PAD + (i as i32) * (CARD_W + CARD_GAP);
-            let cy = PAD;
-            if lx >= cx && lx <= cx + CARD_W && ly >= cy && ly <= cy + CARD_H {
+            let (cx, cy, cw, ch) = card_bounds(i, single);
+            if lx >= cx && lx <= cx + cw && ly >= cy && ly <= cy + ch {
                 new_hov = Some(i);
-                let bx = cx + CARD_W - 26;
-                let by = cy + 5;
+                let bx = cx + cw - hpad - 20;
+                let by = cy + vpad;
                 if lx >= bx && lx <= bx + 20 && ly >= by && ly <= by + 20 {
                     new_close = Some(i);
                 }
@@ -756,13 +777,24 @@ pub fn dismiss_native_thumbnail_if_visible() {
     }
 }
 
-fn card_thumb_rect(idx: usize) -> RECT {
-    let cx = PAD + (idx as i32) * (CARD_W + CARD_GAP);
+fn card_bounds(idx: usize, single: bool) -> (i32, i32, i32, i32) {
+    if single {
+        (0, 0, SINGLE_CARD_W, SINGLE_CARD_H)
+    } else {
+        (PAD + (idx as i32) * (CARD_W + CARD_GAP), PAD, CARD_W, CARD_H)
+    }
+}
+
+fn card_thumb_rect(idx: usize, single: bool) -> RECT {
+    let (cx, cy, cw, ch) = card_bounds(idx, single);
+    let pad_x = if single { 10 } else { 6 };
+    let pad_b = if single { 10 } else { 6 };
+    let top_off = if single { HEADER_H + 5 } else { HEADER_H + 2 };
     RECT {
-        left: cx + 6,
-        top: PAD + HEADER_H + 2,
-        right: cx + CARD_W - 6,
-        bottom: PAD + CARD_H - 6,
+        left: cx + pad_x,
+        top: cy + top_off,
+        right: cx + cw - pad_x,
+        bottom: cy + ch - pad_b,
     }
 }
 

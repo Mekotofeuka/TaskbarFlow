@@ -224,6 +224,7 @@ struct ReminderEditor {
     time_input: TextInputState,
     editing_time: bool,
     input: TextInputState,
+    past_time_error: bool,
 }
 
 impl ReminderEditor {
@@ -248,6 +249,8 @@ pub struct ClockState {
     pub hover_x: i32,
     pub hover_y: i32,
     pub month_picker: bool,
+    year_input_active: bool,
+    year_input: TextInputState,
     pub range_start: Option<CalDate>,
     pub range_end: Option<CalDate>,
     dragging_range: bool,
@@ -265,6 +268,8 @@ impl ClockState {
             hover_x: -1,
             hover_y: -1,
             month_picker: false,
+            year_input_active: false,
+            year_input: TextInputState::new(),
             range_start: None,
             range_end: None,
             dragging_range: false,
@@ -275,11 +280,31 @@ impl ClockState {
     }
 
     pub fn is_editing_reminder(&self) -> bool {
-        self.editor.is_some()
+        self.editor.is_some() || self.year_input_active
+    }
+
+    fn begin_year_input(&mut self) {
+        self.year_input = TextInputState::new();
+        self.year_input.insert_str(&self.view_year.to_string());
+        self.year_input.select_all();
+        self.year_input_active = true;
+    }
+
+    fn commit_year_input(&mut self) {
+        if self.year_input_active {
+            if let Ok(y) = self.year_input.text.trim().parse::<i32>() {
+                self.view_year = y.clamp(1970, 2199);
+            }
+            self.year_input_active = false;
+        }
     }
 
     pub fn close_overlays(&mut self) -> bool {
         if self.editor.take().is_some() {
+            return true;
+        }
+        if self.year_input_active {
+            self.year_input_active = false;
             return true;
         }
         if self.month_picker {
@@ -348,17 +373,86 @@ impl ClockState {
 
         r.draw_line(18.0, 86.0, wf - 18.0, 86.0, 1.0, pal.divider);
 
-        // Month/Year navigation row (clickable title toggles quick month/year picker!)
-        let hdr_title = if self.month_picker {
-            format!("{} ▴", self.view_year)
+        // Month/Year navigation row (clickable title toggles month picker; in month picker, year is editable!)
+        if self.month_picker {
+            let yx = 16.0;
+            let yy = 94.0;
+            let yw = 88.0;
+            let yr_hov = self.hit(yx, yy, yw, 28.0);
+            r.fill_rounded_rect(
+                yx,
+                yy,
+                yw,
+                28.0,
+                8.0,
+                if self.year_input_active {
+                    pal.card_active
+                } else if yr_hov {
+                    pal.card_hover
+                } else {
+                    pal.card_bg
+                },
+            );
+            if self.year_input_active {
+                r.stroke_rounded_rect(yx, yy, yw, 28.0, 8.0, 1.2, pal.accent);
+                r.push_clip(yx + 4.0, yy + 2.0, yw - 8.0, 24.0);
+                if let Some((s, e)) = self.year_input.selection_range() {
+                    let x1 = r.measure_text_x(&self.year_input.text, s, FontKind::BodyBold);
+                    let x2 = r.measure_text_x(&self.year_input.text, e, FontKind::BodyBold);
+                    r.fill_rounded_rect(
+                        yx + 10.0 + x1,
+                        yy + 5.0,
+                        (x2 - x1).max(2.0),
+                        18.0,
+                        3.0,
+                        pal.accent_soft,
+                    );
+                }
+                r.draw_text(
+                    &self.year_input.text,
+                    yx + 10.0,
+                    yy,
+                    yw - 16.0,
+                    28.0,
+                    FontKind::BodyBold,
+                    TextAlign::Left,
+                    pal.text,
+                );
+                if self.year_input.is_caret_visible() {
+                    let cx = yx
+                        + 10.0
+                        + r.measure_text_x(&self.year_input.text, self.year_input.caret, FontKind::BodyBold)
+                            .min(yw - 18.0);
+                    r.draw_line(cx, yy + 6.0, cx, yy + 22.0, 1.5, pal.accent);
+                }
+                r.pop_clip();
+            } else {
+                if yr_hov {
+                    r.stroke_rounded_rect(yx, yy, yw, 28.0, 8.0, 1.0, pal.border);
+                }
+                let yr_lbl = format!("{} ✎", self.view_year);
+                r.draw_text(&yr_lbl, yx, yy, yw, 28.0, FontKind::BodyBold, TextAlign::Center, pal.text);
+            }
+
+            let close_x = 108.0;
+            let close_hov = self.hit(close_x, yy, 32.0, 28.0);
+            r.fill_rounded_rect(
+                close_x,
+                yy,
+                32.0,
+                28.0,
+                8.0,
+                if close_hov { pal.card_hover } else { pal.card_bg },
+            );
+            r.draw_text("▴", close_x, yy, 32.0, 28.0, FontKind::BodyBold, TextAlign::Center, pal.muted);
         } else {
-            format!("{} {} ▾", month_name(self.view_month, ru), self.view_year)
-        };
-        let hdr_hov = self.hit(16.0, 94.0, wf - 178.0, 28.0);
-        if hdr_hov {
-            r.fill_rounded_rect(16.0, 94.0, wf - 178.0, 28.0, 8.0, pal.card_hover);
+            let hdr_title = format!("{} {} ▾", month_name(self.view_month, ru), self.view_year);
+            let hdr_hov = self.hit(16.0, 94.0, wf - 178.0, 28.0);
+            if hdr_hov {
+                r.fill_rounded_rect(16.0, 94.0, wf - 178.0, 28.0, 8.0, pal.card_hover);
+            }
+            r.draw_text(&hdr_title, 22.0, 94.0, wf - 186.0, 28.0, FontKind::BodyBold, TextAlign::Left, pal.text);
         }
-        r.draw_text(&hdr_title, 22.0, 94.0, wf - 186.0, 28.0, FontKind::BodyBold, TextAlign::Left, pal.text);
 
         let is_current_month = self.view_year == today.year && self.view_month == today.month && !self.month_picker;
         if !is_current_month {
@@ -552,12 +646,21 @@ impl ClockState {
         let panel_y = 358.0f32;
         if let Some(ed) = &self.editor {
             r.draw_line(18.0, panel_y, wf - 18.0, panel_y, 1.0, pal.divider);
-            let title = if ru {
-                format!("Напоминание · {}", ed.date.format_short())
+            let (title, title_col) = if ed.past_time_error {
+                (
+                    if ru {
+                        "Время уже прошло!".to_string()
+                    } else {
+                        "Time has already passed!".to_string()
+                    },
+                    pal.danger,
+                )
+            } else if ru {
+                (format!("Напоминание · {}", ed.date.format_short()), pal.accent)
             } else {
-                format!("Reminder · {}", ed.date.format_short())
+                (format!("Reminder · {}", ed.date.format_short()), pal.accent)
             };
-            r.draw_text(&title, 18.0, panel_y + 6.0, wf - 150.0, 22.0, FontKind::Xs, TextAlign::Left, pal.accent);
+            r.draw_text(&title, 18.0, panel_y + 6.0, wf - 150.0, 22.0, FontKind::Xs, TextAlign::Left, title_col);
 
             // Time selector [- HH:MM +]
             let tx = wf - 134.0;
@@ -584,7 +687,15 @@ impl ClockState {
                 },
             );
             if ed.editing_time {
-                r.stroke_rounded_rect(time_x, ty, time_w, 24.0, 6.0, 1.15, pal.accent);
+                r.stroke_rounded_rect(
+                    time_x,
+                    ty,
+                    time_w,
+                    24.0,
+                    6.0,
+                    1.15,
+                    if ed.past_time_error { pal.danger } else { pal.accent },
+                );
                 r.push_clip(time_x + 4.0, ty + 2.0, time_w - 8.0, 20.0);
                 if let Some((s, e)) = ed.time_input.selection_range() {
                     let x1 = r.measure_text_x(&ed.time_input.text, s, FontKind::BodyBold);
@@ -617,6 +728,9 @@ impl ClockState {
                 }
                 r.pop_clip();
             } else {
+                if ed.past_time_error {
+                    r.stroke_rounded_rect(time_x, ty, time_w, 24.0, 6.0, 1.15, pal.danger);
+                }
                 let time_lbl = format!("{:02}:{:02}", ed.hour, ed.minute);
                 r.draw_text(&time_lbl, time_x, ty, time_w, 24.0, FontKind::BodyBold, TextAlign::Center, pal.text);
             }
@@ -738,21 +852,34 @@ impl ClockState {
             let rel_lbl = format_relative_day(d, delta, ru);
             r.draw_text(&rel_lbl, 18.0, panel_y + 8.0, wf - 134.0, 24.0, FontKind::Xs, TextAlign::Left, pal.text);
 
-            // "+ Напоминание" button
+            // "+ Напоминание" button (disabled/hidden for past dates)
             let bx = wf - 116.0;
             let by = panel_y + 7.0;
-            let b_hov = self.hit(bx, by, 100.0, 26.0);
-            r.fill_rounded_rect(bx, by, 100.0, 26.0, 7.0, if b_hov { pal.accent } else { pal.accent_soft });
-            r.draw_text(
-                if ru { "+ Напомнить" } else { "+ Remind" },
-                bx,
-                by,
-                100.0,
-                26.0,
-                FontKind::Xs,
-                TextAlign::Center,
-                if b_hov { RgbaF::rgb(255, 255, 255, 1.0) } else { pal.text },
-            );
+            if !is_date_in_past(d, today) {
+                let b_hov = self.hit(bx, by, 100.0, 26.0);
+                r.fill_rounded_rect(bx, by, 100.0, 26.0, 7.0, if b_hov { pal.accent } else { pal.accent_soft });
+                r.draw_text(
+                    if ru { "+ Напомнить" } else { "+ Remind" },
+                    bx,
+                    by,
+                    100.0,
+                    26.0,
+                    FontKind::Xs,
+                    TextAlign::Center,
+                    if b_hov { RgbaF::rgb(255, 255, 255, 1.0) } else { pal.text },
+                );
+            } else {
+                r.draw_text(
+                    if ru { "Прошедшая дата" } else { "Past date" },
+                    bx - 6.0,
+                    by,
+                    106.0,
+                    26.0,
+                    FontKind::Xs,
+                    TextAlign::Right,
+                    pal.muted,
+                );
+            }
 
             let rems = self.reminders_for_date(d);
             for (i, rem) in rems.iter().take(3).enumerate() {
@@ -816,16 +943,19 @@ impl ClockState {
     }
 
     pub fn wants_caret_timer(&self) -> bool {
-        self.editor.is_some()
+        self.editor.is_some() || self.year_input_active
     }
 
     pub fn is_over_text_input_at(&self, x: i32, y: i32, w: i32) -> bool {
-        if self.editor.is_none() {
-            return false;
-        }
         let wf = w as f32;
         let xf = x as f32;
         let yf = y as f32;
+        if self.month_picker && self.year_input_active && (94.0..=122.0).contains(&yf) && (16.0..=104.0).contains(&xf) {
+            return true;
+        }
+        if self.editor.is_none() {
+            return false;
+        }
         let panel_y = 358.0f32;
         let tx = wf - 134.0;
         let over_time = xf >= tx + 28.0 && xf <= tx + 88.0 && yf >= panel_y + 5.0 && yf <= panel_y + 29.0;
@@ -841,11 +971,27 @@ impl ClockState {
 
         // Navigation row
         if !right && (94.0..=122.0).contains(&yf) {
-            if xf >= 16.0 && xf <= wf - 162.0 {
-                self.month_picker = !self.month_picker;
+            if self.month_picker {
+                if (16.0..=104.0).contains(&xf) {
+                    if !self.year_input_active {
+                        self.begin_year_input();
+                    } else if dbl {
+                        self.year_input.select_all();
+                    }
+                    return ClockAction::FocusResizeRedraw;
+                }
+                if (108.0..=140.0).contains(&xf) {
+                    self.commit_year_input();
+                    self.month_picker = false;
+                    return ClockAction::Redraw;
+                }
+            } else if xf >= 16.0 && xf <= wf - 162.0 {
+                self.month_picker = true;
+                self.year_input_active = false;
                 return ClockAction::Redraw;
             }
             if xf >= wf - 84.0 && xf <= wf - 54.0 {
+                self.commit_year_input();
                 if self.month_picker {
                     self.view_year = (self.view_year - 1).clamp(1970, 2199);
                 } else {
@@ -854,6 +1000,7 @@ impl ClockState {
                 return ClockAction::Redraw;
             }
             if xf >= wf - 48.0 && xf <= wf - 18.0 {
+                self.commit_year_input();
                 if self.month_picker {
                     self.view_year = (self.view_year + 1).clamp(1970, 2199);
                 } else {
@@ -865,6 +1012,7 @@ impl ClockState {
                 let today = CalDate::today();
                 self.view_year = today.year;
                 self.view_month = today.month;
+                self.year_input_active = false;
                 self.month_picker = false;
                 return ClockAction::Redraw;
             }
@@ -872,6 +1020,7 @@ impl ClockState {
 
         // Month picker grid clicks
         if self.month_picker && !right {
+            self.commit_year_input();
             let gx = 18.0;
             let gy = 136.0;
             let cw = (wf - 36.0 - 16.0) / 3.0;
@@ -887,16 +1036,21 @@ impl ClockState {
                     return ClockAction::Redraw;
                 }
             }
-            return ClockAction::None;
+            return ClockAction::Redraw;
         }
 
         // Calendar grid clicks:
         // - Left click: select single date (or extend range only when Shift is held or dragging across days)
-        // - Right click or double-click: open reminder editor for that date
+        // - Right click or double-click: open reminder editor for that date (non-past dates only)
         if let Some(clicked_date) = self.hit_calendar_cell(xf, yf, wf, ru) {
             if right || dbl {
-                self.open_editor_for(clicked_date);
-                return ClockAction::FocusResizeRedraw;
+                if self.open_editor_for(clicked_date) {
+                    return ClockAction::FocusResizeRedraw;
+                }
+                self.editor = None;
+                self.range_start = Some(clicked_date);
+                self.range_end = None;
+                return ClockAction::ResizeRedraw;
             }
             self.editor = None;
             if shift
@@ -924,6 +1078,7 @@ impl ClockState {
                         ed.apply_time_input();
                     }
                     step_time(&mut ed.hour, &mut ed.minute, -step_min);
+                    ed.past_time_error = false;
                     ed.sync_time_input();
                     return ClockAction::Redraw;
                 }
@@ -935,6 +1090,7 @@ impl ClockState {
                     } else if dbl {
                         ed.time_input.select_all();
                     }
+                    ed.past_time_error = false;
                     return ClockAction::FocusResizeRedraw;
                 }
                 if xf >= tx + 92.0 && xf <= tx + 116.0 {
@@ -942,6 +1098,7 @@ impl ClockState {
                         ed.apply_time_input();
                     }
                     step_time(&mut ed.hour, &mut ed.minute, step_min);
+                    ed.past_time_error = false;
                     ed.sync_time_input();
                     return ClockAction::Redraw;
                 }
@@ -961,8 +1118,10 @@ impl ClockState {
             if !right && yf >= by && yf <= by + 28.0 {
                 let save_w = (wf - 44.0) * 0.55;
                 if xf >= 18.0 && xf <= 18.0 + save_w {
-                    self.commit_editor();
-                    return ClockAction::ResizeRedraw;
+                    if self.commit_editor() {
+                        return ClockAction::ResizeRedraw;
+                    }
+                    return ClockAction::Redraw;
                 }
                 if xf >= 26.0 + save_w && xf <= wf - 18.0 {
                     self.editor = None;
@@ -1001,8 +1160,10 @@ impl ClockState {
             let bx = wf - 116.0;
             let by = panel_y + 7.0;
             if !right && xf >= bx && xf <= bx + 100.0 && yf >= by && yf <= by + 26.0 {
-                self.open_editor_for(d);
-                return ClockAction::FocusResizeRedraw;
+                if self.open_editor_for(d) {
+                    return ClockAction::FocusResizeRedraw;
+                }
+                return ClockAction::Redraw;
             }
             let rems: Vec<u64> = self.reminders_for_date(d).iter().take(3).map(|r| r.id).collect();
             for (i, id) in rems.into_iter().enumerate() {
@@ -1045,6 +1206,7 @@ impl ClockState {
             }
         }
         if self.month_picker {
+            self.commit_year_input();
             self.view_year = (self.view_year + if delta > 0 { -1 } else { 1 }).clamp(1970, 2199);
         } else {
             self.shift_month(if delta > 0 { -1 } else { 1 });
@@ -1071,6 +1233,23 @@ impl ClockState {
         if ch.is_control() || ch == '\x7f' {
             return false;
         }
+        if self.year_input_active {
+            if !ch.is_ascii_digit() {
+                return false;
+            }
+            if self.year_input.selection_range().is_none() && self.year_input.char_len() >= 4 {
+                return false;
+            }
+            let mut buf = [0u8; 4];
+            let changed = self.year_input.insert_str(ch.encode_utf8(&mut buf));
+            if self.year_input.text.len() == 4
+                && let Ok(y) = self.year_input.text.parse::<i32>()
+                && (1970..=2199).contains(&y)
+            {
+                self.view_year = y;
+            }
+            return changed;
+        }
         let Some(ed) = &mut self.editor else {
             return false;
         };
@@ -1086,6 +1265,7 @@ impl ClockState {
             if let Some((h, m)) = parse_time_str(&ed.time_input.text) {
                 ed.hour = h;
                 ed.minute = m;
+                ed.past_time_error = false;
             }
             return changed;
         }
@@ -1109,6 +1289,69 @@ impl ClockState {
         const VK_V: u16 = 0x56;
         const VK_X: u16 = 0x58;
 
+        if self.year_input_active {
+            if vk == VK_RETURN {
+                self.commit_year_input();
+                return ClockAction::Redraw;
+            }
+            if vk == VK_UP || vk == VK_DOWN {
+                if let Ok(y) = self.year_input.text.trim().parse::<i32>() {
+                    self.view_year = y.clamp(1970, 2199);
+                }
+                self.view_year = (self.view_year + if vk == VK_UP { 1 } else { -1 }).clamp(1970, 2199);
+                self.year_input = TextInputState::new();
+                self.year_input.insert_str(&self.view_year.to_string());
+                return ClockAction::Redraw;
+            }
+            let changed = match vk {
+                VK_BACK => self.year_input.backspace(ctrl),
+                VK_DELETE => self.year_input.delete(ctrl),
+                VK_LEFT => self.year_input.move_left(shift, ctrl),
+                VK_RIGHT => self.year_input.move_right(shift, ctrl),
+                VK_HOME => self.year_input.move_home(shift),
+                VK_END => self.year_input.move_end(shift),
+                VK_A if ctrl => self.year_input.select_all(),
+                VK_C if ctrl => {
+                    let sel = self.year_input.selected_text();
+                    if !sel.is_empty() {
+                        set_clipboard_text(sel);
+                    }
+                    false
+                }
+                VK_X if ctrl => {
+                    let sel = self.year_input.selected_text().to_string();
+                    if !sel.is_empty() {
+                        set_clipboard_text(&sel);
+                        self.year_input.delete_selection()
+                    } else {
+                        false
+                    }
+                }
+                VK_V if ctrl => {
+                    if let Some(clip) = get_clipboard_text() {
+                        let filtered: String = clip.chars().filter(|c| c.is_ascii_digit()).take(4).collect();
+                        if !filtered.is_empty() {
+                            self.year_input = TextInputState::new();
+                            self.year_input.insert_str(&filtered)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if changed
+                && self.year_input.text.len() == 4
+                && let Ok(y) = self.year_input.text.parse::<i32>()
+                && (1970..=2199).contains(&y)
+            {
+                self.view_year = y;
+            }
+            return if changed { ClockAction::Redraw } else { ClockAction::None };
+        }
+
         let Some(ed) = &mut self.editor else {
             return ClockAction::None;
         };
@@ -1129,13 +1372,16 @@ impl ClockState {
                 ed.editing_time = false;
                 return ClockAction::Redraw;
             }
-            self.commit_editor();
-            return ClockAction::ResizeRedraw;
+            if self.commit_editor() {
+                return ClockAction::ResizeRedraw;
+            }
+            return ClockAction::Redraw;
         }
         if ed.editing_time && (vk == VK_UP || vk == VK_DOWN) {
             ed.apply_time_input();
             let step = if shift { 15 } else { 1 };
             step_time(&mut ed.hour, &mut ed.minute, if vk == VK_UP { step } else { -step });
+            ed.past_time_error = false;
             ed.sync_time_input();
             return ClockAction::Redraw;
         }
@@ -1195,10 +1441,23 @@ impl ClockState {
         if changed { ClockAction::Redraw } else { ClockAction::None }
     }
 
-    fn open_editor_for(&mut self, date: CalDate) {
+    fn open_editor_for(&mut self, date: CalDate) -> bool {
         let st = local_time();
+        let today = CalDate {
+            year: i32::from(st.wYear),
+            month: u32::from(st.wMonth),
+            day: u32::from(st.wDay),
+        };
+        if is_date_in_past(date, today) {
+            return false;
+        }
         let next_min = ((st.wMinute / 15) + 1) * 15;
-        let (hour, minute) = if next_min >= 60 {
+        let (hour, minute) = if date == today && st.wHour == 23 && next_min >= 60 {
+            if st.wMinute >= 59 {
+                return false;
+            }
+            (23u8, 59u8)
+        } else if next_min >= 60 {
             (((st.wHour + 1) % 24) as u8, 0u8)
         } else {
             (st.wHour as u8, next_min as u8)
@@ -1214,17 +1473,28 @@ impl ClockState {
             time_input,
             editing_time: false,
             input: TextInputState::new(),
+            past_time_error: false,
         });
+        true
     }
 
-    fn commit_editor(&mut self) {
-        if let Some(mut ed) = self.editor.take() {
+    fn commit_editor(&mut self) -> bool {
+        let now = local_time();
+        if let Some(ed) = &mut self.editor {
             if ed.editing_time {
                 ed.apply_time_input();
             }
+            if is_datetime_in_past(ed.date, ed.hour, ed.minute, now) {
+                ed.past_time_error = true;
+                return false;
+            }
+        }
+        if let Some(ed) = self.editor.take() {
             add_reminder_to_store(ed.date, ed.hour, ed.minute, ed.input.text);
             self.reminders = get_reminders_snapshot();
+            return true;
         }
+        false
     }
 
     fn shift_month(&mut self, delta: i32) {
@@ -1238,6 +1508,27 @@ impl ClockState {
         let hy = self.hover_y as f32;
         hx >= x && hx <= x + w && hy >= y && hy <= y + h
     }
+}
+
+fn is_date_in_past(d: CalDate, today: CalDate) -> bool {
+    d < today
+}
+
+fn is_datetime_in_past(d: CalDate, hour: u8, minute: u8, now: SYSTEMTIME) -> bool {
+    let today = CalDate {
+        year: i32::from(now.wYear),
+        month: u32::from(now.wMonth),
+        day: u32::from(now.wDay),
+    };
+    if d < today {
+        return true;
+    }
+    if d > today {
+        return false;
+    }
+    let target_min = u16::from(hour) * 60 + u16::from(minute);
+    let now_min = now.wHour * 60 + now.wMinute;
+    target_min <= now_min
 }
 
 fn parse_time_str(raw: &str) -> Option<(u8, u8)> {
@@ -1575,5 +1866,49 @@ mod tests {
         assert_eq!(st.range_end, None);
         click_day(&mut st, 6, 2, true); // Shift+click Dec 20 creates range 19..20
         assert_eq!(st.range_end, Some(CalDate { year: 2026, month: 12, day: 20 }));
+    }
+
+    #[test]
+    fn past_dates_and_times_cannot_create_reminders_and_year_input_jumps_directly() {
+        let now = SYSTEMTIME {
+            wYear: 2027,
+            wMonth: 1,
+            wDay: 15,
+            wHour: 14,
+            wMinute: 30,
+            ..Default::default()
+        };
+        let yesterday = CalDate { year: 2027, month: 1, day: 14 };
+        let today = CalDate { year: 2027, month: 1, day: 15 };
+        let tomorrow = CalDate { year: 2027, month: 1, day: 16 };
+        assert!(is_date_in_past(yesterday, today));
+        assert!(!is_date_in_past(today, today));
+        assert!(is_datetime_in_past(yesterday, 23, 59, now));
+        assert!(is_datetime_in_past(today, 14, 30, now));
+        assert!(is_datetime_in_past(today, 10, 0, now));
+        assert!(!is_datetime_in_past(today, 14, 31, now));
+        assert!(!is_datetime_in_past(tomorrow, 0, 0, now));
+
+        let mut st = ClockState::new();
+        // Past date must reject editor opening
+        assert!(!st.open_editor_for(CalDate { year: 2000, month: 1, day: 1 }));
+        assert!(st.editor.is_none());
+
+        // Direct year input in month_picker
+        st.month_picker = true;
+        assert_eq!(
+            st.on_mouse_down(50, 108, FLYOUT_W, false, false, false, true),
+            ClockAction::FocusResizeRedraw
+        );
+        assert!(st.year_input_active);
+        assert!(st.is_editing_reminder());
+        assert!(st.wants_caret_timer());
+        for ch in "2035".chars() {
+            assert!(st.on_char(ch));
+        }
+        assert_eq!(st.view_year, 2035);
+        assert_eq!(st.on_key_down(0x0D, false, false), ClockAction::Redraw);
+        assert!(!st.year_input_active);
+        assert_eq!(st.view_year, 2035);
     }
 }

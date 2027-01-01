@@ -155,6 +155,19 @@ pub struct TrayMirrorHandle {
 
 static LIVE_MIRROR_TARGETS: std::sync::OnceLock<Mutex<Vec<MirrorTarget>>> =
     std::sync::OnceLock::new();
+static LIVE_MIRROR_CMD_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Requests a non-blocking visibility & Z-order re-check on the mirror thread
+/// (e.g. after a Liquid Flyout or Preview window opens above the taskbar).
+pub fn notify_zorder_check() {
+    let raw = LIVE_MIRROR_CMD_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: Valid hidden command window owned by our mirror thread.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CHECK_VISIBILITY, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 /// Returns all currently active (non-occluded) secondary tray mirror rectangles on screen.
 pub fn current_mirror_rects() -> Vec<RECT> {
@@ -586,6 +599,7 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
         return;
     }
     shared.cmd_hwnd.store(cmd_hwnd.0 as isize, Ordering::Release);
+    LIVE_MIRROR_CMD_HWND.store(cmd_hwnd.0 as isize, Ordering::Release);
 
     let mut windows: HashMap<u64, MirrorWindow> = HashMap::new();
     let mut timer_ms: u32 = 0;
@@ -641,6 +655,7 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
                                     ensure_zorder(&windows);
                                     last_redraw = Instant::now();
                                 } else {
+                                    ensure_zorder(&windows);
                                     let desired = visible_cadence_ms(Instant::now(), fast_until);
                                     set_timer_cadence(cmd_hwnd, &mut timer_ms, desired);
                                 }
@@ -724,6 +739,7 @@ fn mirror_thread(shared: Arc<SharedMirrorState>) {
         }
     }
     disarm_popup_watch();
+    LIVE_MIRROR_CMD_HWND.store(0, Ordering::Release);
     shared.cmd_hwnd.store(0, Ordering::Release);
     windows.clear();
 }
@@ -897,11 +913,32 @@ fn ensure_zorder(windows: &HashMap<u64, MirrorWindow>) {
         if !win32_api::is_valid_window(win.hwnd) || !win32_api::is_valid_window(sec_tray) {
             continue;
         }
-        if !unsafe { IsWindowVisible(sec_tray) }.as_bool() || !win32_api::is_window_topmost(sec_tray) {
+        if !unsafe { IsWindowVisible(sec_tray) }.as_bool() {
             continue;
         }
-        if !win32_api::is_above_in_zorder(win.hwnd, sec_tray) {
-            // SAFETY: Safe only because `sec_tray` is already visible, topmost, and unoccluded.
+        let sec_topmost = win32_api::is_window_topmost(sec_tray);
+        let mirror_topmost = win32_api::is_window_topmost(win.hwnd);
+        if !sec_topmost {
+            // Never yank a demoted taskbar above fullscreen; demote mirror if it was still topmost.
+            if mirror_topmost {
+                unsafe {
+                    let _ = SetWindowPos(
+                        win.hwnd,
+                        Some(windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            continue;
+        }
+        let mirror_visible = unsafe { IsWindowVisible(win.hwnd) }.as_bool();
+        if !mirror_visible || !mirror_topmost || !win32_api::is_above_in_zorder(win.hwnd, sec_tray) {
+            // SAFETY: Safe because `sec_tray` is visible, topmost, and unoccluded; keeps mirror
+            // above both `Shell_SecondaryTrayWnd` and `TaskbarFlow_LiquidGlass`.
             unsafe {
                 let _ = SetWindowPos(
                     win.hwnd,

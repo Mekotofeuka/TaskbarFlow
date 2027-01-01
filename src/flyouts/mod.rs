@@ -636,11 +636,17 @@ fn emergency_recovery_now(shared: &SharedFlyoutState, reason: &str) {
     log_watchdog_event(reason);
 }
 
-/// Hides Explorer's square `tooltips_class32` popups while a Liquid Flyout is open.
+/// Hides native Windows `tooltips_class32` popups owned by Explorer (or near the taskbar/cursor
+/// from shell helpers like `ctfmon.exe`/`ShellExperienceHost.exe`) so they never clash with Liquid Glass.
 fn hide_explorer_tooltips(explorer_pid: u32) {
-    if explorer_pid == 0 {
-        return;
-    }
+    const TTM_POP: u32 = 0x041C;
+    let mut pt = POINT::default();
+    let have_pt = unsafe { GetCursorPos(&mut pt) }.is_ok();
+    let near_bar = have_pt
+        && SHARED
+            .get()
+            .and_then(|s| s.hook_rects.try_read())
+            .is_some_and(|snap| snap.taskbar.contains(pt) || snap.mirror.contains(pt));
     unsafe {
         let cls = windows::core::w!("tooltips_class32");
         let mut prev = HWND::default();
@@ -658,7 +664,17 @@ fn hide_explorer_tooltips(explorer_pid: u32) {
             if IsWindowVisible(next).as_bool() {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(next, Some(&mut pid));
-                if pid == explorer_pid {
+                let is_explorer = explorer_pid != 0 && pid == explorer_pid;
+                let is_shell_near_bar = !is_explorer
+                    && near_bar
+                    && win32_api::get_window_rect(next).is_some_and(|r| {
+                        pt.x >= r.left - 160
+                            && pt.x <= r.right + 160
+                            && pt.y >= r.top - 160
+                            && pt.y <= r.bottom + 160
+                    });
+                if is_explorer || is_shell_near_bar {
+                    let _ = PostMessageW(Some(next), TTM_POP, WPARAM(0), LPARAM(0));
                     let _ = ShowWindowAsync(next, SW_HIDE);
                 }
             }
@@ -1465,6 +1481,7 @@ impl DeferredWinOps {
                     rc.bottom - rc.top,
                     flags,
                 );
+                crate::tray_mirror::notify_zorder_check();
             }
             if let Some((h, rc, slide_y)) = self.show_preview {
                 let _ = SetWindowPos(
@@ -1476,6 +1493,7 @@ impl DeferredWinOps {
                     rc.bottom - rc.top,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+                crate::tray_mirror::notify_zorder_check();
             }
             if let Some(h) = self.focus_hwnd {
                 force_foreground(h);
@@ -1798,25 +1816,34 @@ unsafe extern "system" fn thumb_winevent_proc(
     }
     let cls = win32_api::get_class_name(hwnd);
     if cls == "tooltips_class32" {
-        let suppress_tooltip = flyout_open
-            || preview_open
-            || (previews_on && {
-                let mut pt = POINT::default();
-                unsafe { GetCursorPos(&mut pt) }.is_ok()
-                    && shared
-                        .hook_rects
-                        .try_read()
-                        .is_some_and(|snap| snap.taskbar.contains(pt) || snap.mirror.contains(pt))
-            });
+        const TTM_POP: u32 = 0x041C;
+        let mut pt = POINT::default();
+        let have_pt = unsafe { GetCursorPos(&mut pt) }.is_ok();
+        let on_bar = have_pt
+            && shared
+                .hook_rects
+                .try_read()
+                .is_some_and(|snap| snap.taskbar.contains(pt) || snap.mirror.contains(pt));
+        let suppress_tooltip = flyout_open || preview_open || (previews_on && on_bar);
         if suppress_tooltip {
             let exp_pid = shared.explorer_pid.load(Ordering::Acquire);
-            if exp_pid != 0 {
-                let mut pid = 0u32;
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            let is_explorer = exp_pid != 0 && pid == exp_pid;
+            let is_shell_near_bar = !is_explorer
+                && on_bar
+                && win32_api::get_window_rect(hwnd).is_some_and(|r| {
+                    pt.x >= r.left - 160
+                        && pt.x <= r.right + 160
+                        && pt.y >= r.top - 160
+                        && pt.y <= r.bottom + 160
+                });
+            if is_explorer || is_shell_near_bar {
                 unsafe {
-                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                    if pid == exp_pid {
-                        let _ = ShowWindowAsync(hwnd, SW_HIDE);
-                    }
+                    let _ = PostMessageW(Some(hwnd), TTM_POP, WPARAM(0), LPARAM(0));
+                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
                 }
             }
         }
@@ -2046,6 +2073,20 @@ impl UiThreadState {
                         let menu = context_menu::build_network_menu(ru, &self.renderer);
                         return self.open_context_menu_state(menu, sx, sy);
                     }
+                    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+                    if !shift {
+                        let mut ops = self.close_flyout();
+                        ops.hide_preview = self.close_preview().hide_preview;
+                        ops.context_action = Some(ContextMenuAction::NativeTrayMenu {
+                            owner_hwnd: info.owner_hwnd.0 as isize,
+                            uid: info.uid,
+                            callback_msg: info.callback_msg,
+                            version: info.version,
+                            sx,
+                            sy,
+                        });
+                        return ops;
+                    }
                     let title = if !info.tooltip.is_empty() {
                         info.tooltip.lines().next().unwrap_or("").trim().to_string()
                     } else {
@@ -2084,6 +2125,20 @@ impl UiThreadState {
                 sx,
                 sy,
             } => {
+                let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+                if !shift {
+                    let mut ops = self.close_flyout();
+                    ops.hide_preview = self.close_preview().hide_preview;
+                    ops.context_action = Some(ContextMenuAction::NativeTrayMenu {
+                        owner_hwnd,
+                        uid,
+                        callback_msg,
+                        version,
+                        sx,
+                        sy,
+                    });
+                    return ops;
+                }
                 let clean_title = title.lines().next().unwrap_or("").trim();
                 let menu = context_menu::build_tray_icon_menu(
                     clean_title,
@@ -2327,6 +2382,9 @@ impl UiThreadState {
             }
             return ops;
         }
+        if let ActiveFlyout::Volume(v) = &mut self.active {
+            v.poll_pending_chime();
+        }
 
         if self.last_live_bg.elapsed() < LIVE_BG_INTERVAL {
             return ops;
@@ -2335,7 +2393,8 @@ impl UiThreadState {
 
         if !matches!(self.active, ActiveFlyout::None) {
             self.request_backdrop(SLOT_FLYOUT, false);
-        } else if self.shared.preview_visible.load(Ordering::Acquire) && self.preview.has_content() {
+        }
+        if self.shared.preview_visible.load(Ordering::Acquire) && self.preview.has_content() {
             self.request_backdrop(SLOT_PREVIEW, false);
         }
         ops
@@ -2428,12 +2487,30 @@ impl UiThreadState {
         self.active_bg_cfg_sig = sig;
     }
 
+    fn preview_radius(&self, cfg: &Config) -> i32 {
+        if self.preview.is_tooltip_only() {
+            cfg.flyout_rounding.min(12)
+        } else {
+            cfg.flyout_rounding
+        }
+    }
+
     fn request_backdrop(&self, slot: usize, force: bool) {
         let cfg = self.cfg();
-        let (generation, rect, exclude_hwnd) = if slot == SLOT_FLYOUT {
-            (self.active_bg_gen, self.active_rect, self.flyout_hwnd.0 as isize)
+        let (generation, rect, exclude_hwnd, radius) = if slot == SLOT_FLYOUT {
+            (
+                self.active_bg_gen,
+                self.active_rect,
+                self.flyout_hwnd.0 as isize,
+                cfg.flyout_rounding,
+            )
         } else {
-            (self.preview_bg_gen, self.preview.window_rect, self.preview_hwnd.0 as isize)
+            (
+                self.preview_bg_gen,
+                self.preview.window_rect,
+                self.preview_hwnd.0 as isize,
+                self.preview_radius(&cfg),
+            )
         };
         if rect.right <= rect.left || rect.bottom <= rect.top {
             return;
@@ -2444,7 +2521,7 @@ impl UiThreadState {
                 generation,
                 rect,
                 exclude_hwnd,
-                radius: cfg.flyout_rounding,
+                radius,
                 cfg,
                 force,
             },
@@ -2584,7 +2661,8 @@ impl UiThreadState {
         self.idle_trimmed = false;
         self.preview_tracking_mouse = false;
         let cfg = self.cfg();
-        let sig = liquid_glass::flyout_cfg_sig(&cfg, cfg.flyout_rounding);
+        let radius = self.preview_radius(&cfg);
+        let sig = liquid_glass::flyout_cfg_sig(&cfg, radius);
         let expected_len = ((rect.right - rect.left).max(1) as usize)
             * ((rect.bottom - rect.top).max(1) as usize)
             * 4;
@@ -2604,7 +2682,7 @@ impl UiThreadState {
             self.preview_bg_luma = liquid_glass::render_instant_flyout_fallback(
                 rect,
                 &cfg,
-                cfg.flyout_rounding,
+                radius,
                 &mut self.preview_bg,
             );
             self.preview_bg_rect = rect;
@@ -3145,6 +3223,10 @@ impl UiThreadState {
 
             // Check tray & secondary mirror Liquid Glass tooltips (350ms dwell).
             if let Some((key, _text, rect)) = self.resolve_tray_tooltip_at(pt) {
+                let ops = DeferredWinOps {
+                    hide_explorer_tooltips_pid: self.shared.explorer_pid.load(Ordering::Acquire),
+                    ..DeferredWinOps::default()
+                };
                 match &self.tray_hover_candidate {
                     Some((prev_key, _, since)) if prev_key == &key => {
                         if since.elapsed() >= TRAY_TOOLTIP_DELAY {
@@ -3160,6 +3242,7 @@ impl UiThreadState {
                         self.tray_hover_candidate = Some((key, rect, Instant::now()));
                     }
                 }
+                return ops;
             } else {
                 self.tray_hover_candidate = None;
             }
@@ -3629,7 +3712,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                     }
                     DeferredWinOps::default()
                 }
-                TIMER_HOVER_POLL => st.poll_hover_preview(),
+                TIMER_HOVER_POLL => {
+                    if let ActiveFlyout::Volume(v) = &mut st.active {
+                        v.poll_pending_chime();
+                    }
+                    st.poll_hover_preview()
+                }
                 _ => DeferredWinOps::default(),
             })
             .unwrap_or_default();
@@ -4077,7 +4165,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 ..Default::default()
                             };
                         }
-                        if !s.query().is_empty() || s.drive_filter.is_some() {
+                        if s.is_search_mode() {
                             s.clear_query(&st.search_index);
                             let mut ops = DeferredWinOps::default();
                             st.sync_caret_timer(&mut ops);
@@ -4086,8 +4174,10 @@ unsafe extern "system" fn flyout_wnd_proc(
                         }
                     } else if let ActiveFlyout::Clock(s) = &mut st.active {
                         if s.close_overlays() {
+                            let mut ops = DeferredWinOps::default();
+                            st.sync_caret_timer(&mut ops);
                             st.relayout_and_redraw_active();
-                            return DeferredWinOps::default();
+                            return ops;
                         }
                     } else if let ActiveFlyout::Network(s) = &mut st.active
                         && s.close_context_menu()
@@ -4137,10 +4227,16 @@ unsafe extern "system" fn flyout_wnd_proc(
                         return ops;
                     }
                 } else if let ActiveFlyout::Clock(s) = &mut st.active {
-                    match s.on_key_down(vk.0, ctrl, shift) {
-                        ClockAction::Redraw => st.redraw_active(255, 0),
-                        ClockAction::ResizeRedraw => st.relayout_and_redraw_active(),
-                        _ => {}
+                    let act = s.on_key_down(vk.0, ctrl, shift);
+                    if !matches!(act, ClockAction::None) {
+                        let mut ops = DeferredWinOps::default();
+                        st.sync_caret_timer(&mut ops);
+                        match act {
+                            ClockAction::Redraw => st.redraw_active(255, 0),
+                            ClockAction::ResizeRedraw => st.relayout_and_redraw_active(),
+                            _ => {}
+                        }
+                        return ops;
                     }
                 } else if let ActiveFlyout::Language(s) = &mut st.active {
                     if (vk == VK_UP && s.move_selection(-1)) || (vk == VK_DOWN && s.move_selection(1)) {

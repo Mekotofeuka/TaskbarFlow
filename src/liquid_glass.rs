@@ -861,18 +861,13 @@ fn compose_backdrop_strip(
         force_redraw,
     );
 
-    if fully_occluded {
+    if fully_occluded && overlapping.len() == 1 {
         ov.wp_live_animating = false;
         if !need_overlap_capture {
             return false;
         }
-        let mut captured_any = false;
-        for &(whwnd, wrect, erect) in overlapping.iter().rev() {
-            if capture_window_slice(whwnd, wrect, erect, tray_rect, &mut ov.src_buf) {
-                captured_any = true;
-            }
-        }
-        if captured_any {
+        let &(whwnd, wrect, erect) = &overlapping[0];
+        if capture_window_slice(whwnd, wrect, erect, tray_rect, &mut ov.src_buf) {
             ov.last_overlap_sig = cur_sig;
             ov.last_overlap_capture = Instant::now();
             ov.overlap_valid = true;
@@ -932,6 +927,7 @@ fn compose_backdrop_strip(
                 ov.wp_valid = true;
             } else if !ov.wp_valid
                 && capture_static_wallpaper_strip(tray_rect, &mut ov.wp_strip_buf)
+                && has_nonblack_pixels(&ov.wp_strip_buf)
             {
                 ov.wp_valid = true;
                 wp_updated = true;
@@ -943,14 +939,19 @@ fn compose_backdrop_strip(
         ov.wp_live_animating = false;
         ov.wp_static_streak = 0;
         if !ov.wp_valid || switched_to_static {
-            if capture_static_wallpaper_strip(tray_rect, &mut ov.wp_strip_buf) {
+            let mut probe_buf = vec![0u8; ov.wp_strip_buf.len()];
+            if capture_static_wallpaper_strip(tray_rect, &mut probe_buf)
+                && has_nonblack_pixels(&probe_buf)
+            {
+                ov.wp_strip_buf.copy_from_slice(&probe_buf);
                 ov.wp_valid = true;
-            } else {
+                wp_updated = true;
+            } else if !ov.wp_valid {
                 for px in ov.wp_strip_buf.chunks_exact_mut(4) {
                     px.copy_from_slice(&[36, 30, 24, 255]);
                 }
+                wp_updated = true;
             }
-            wp_updated = true;
         }
     }
 
@@ -1335,6 +1336,12 @@ fn separable_box_blur(src: &[u8], dst: &mut [u8], scratch: &mut [u8], w: usize, 
     }
 }
 
+fn has_nonblack_pixels(buf: &[u8]) -> bool {
+    buf.chunks_exact(4)
+        .step_by(16)
+        .any(|p| p[0] > 2 || p[1] > 2 || p[2] > 2)
+}
+
 fn fast_hash_pixels(buf: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for chunk in buf.chunks(64) {
@@ -1580,7 +1587,9 @@ pub fn render_flyout_backdrop_cached(
             cache.wp_is_live = true;
             cache.wp_rect = rect;
         } else if !cache.wp_valid {
-            if capture_static_wallpaper_strip(rect, &mut cache.wp_buf) {
+            if capture_static_wallpaper_strip(rect, &mut cache.wp_buf)
+                && has_nonblack_pixels(&cache.wp_buf)
+            {
                 cache.wp_valid = true;
                 cache.wp_is_live = false;
                 cache.wp_rect = rect;
@@ -1592,7 +1601,9 @@ pub fn render_flyout_backdrop_cached(
             }
         }
     } else if !cache.wp_valid || cache.wp_is_live {
-        if capture_static_wallpaper_strip(rect, &mut cache.wp_buf) {
+        if capture_static_wallpaper_strip(rect, &mut cache.wp_buf)
+            && has_nonblack_pixels(&cache.wp_buf)
+        {
             cache.wp_valid = true;
             cache.wp_is_live = false;
             cache.wp_rect = rect;
@@ -1619,25 +1630,46 @@ pub fn render_flyout_backdrop_cached(
         return None;
     }
 
-    // Fast 2x downsampled blur keeps live 30-60 FPS Liquid Glass silky even on 680x580 Start Menu.
-    let blur_r = match cfg.taskbar_style {
-        TaskbarStyleMode::LiquidGlass => usize::from(cfg.glass_blur).max(6),
-        TaskbarStyleMode::Blur | TaskbarStyleMode::Acrylic => 12,
-        TaskbarStyleMode::Transparent | TaskbarStyleMode::TransparentGradient => 4,
-        _ => 6,
+    // Compact tooltips (<=360x120) blur at 1x native resolution so live wallpaper/window
+    // refraction stays crisp and genuinely glassy instead of smearing into a flat solid pill.
+    let compact_tooltip = w <= 360 && h <= 120;
+    let (blur_buf, bw, bh) = if compact_tooltip {
+        let blur_r = match cfg.taskbar_style {
+            TaskbarStyleMode::LiquidGlass => usize::from(cfg.glass_blur).clamp(2, 6),
+            TaskbarStyleMode::Blur | TaskbarStyleMode::Acrylic => 5,
+            TaskbarStyleMode::Transparent | TaskbarStyleMode::TransparentGradient => 2,
+            _ => 3,
+        };
+        if cache.half_a.len() != len {
+            cache.half_a.resize(len, 0);
+        }
+        if cache.half_b.len() != len {
+            cache.half_b.resize(len, 0);
+        }
+        separable_box_blur(&cache.src, &mut cache.half_b, &mut cache.half_a, w, h, blur_r);
+        (&cache.half_b[..len], w, h)
+    } else {
+        // Fast 2x downsampled blur keeps live 30-60 FPS Liquid Glass silky even on 680x580 Start Menu.
+        let blur_r = match cfg.taskbar_style {
+            TaskbarStyleMode::LiquidGlass => usize::from(cfg.glass_blur).max(6),
+            TaskbarStyleMode::Blur | TaskbarStyleMode::Acrylic => 12,
+            TaskbarStyleMode::Transparent | TaskbarStyleMode::TransparentGradient => 4,
+            _ => 6,
+        };
+        let hw = (w / 2).max(1);
+        let hh = (h / 2).max(1);
+        let hlen = hw * hh * 4;
+        if cache.half_a.len() != hlen {
+            cache.half_a.resize(hlen, 0);
+        }
+        if cache.half_b.len() != hlen {
+            cache.half_b.resize(hlen, 0);
+        }
+        downsample_2x(&cache.src, w, h, &mut cache.half_a, hw, hh);
+        let half_blur = (blur_r / 2).max(1);
+        separable_box_blur(&cache.half_a, &mut cache.half_b, &mut cache.src[..hlen], hw, hh, half_blur);
+        (&cache.half_b[..hlen], hw, hh)
     };
-    let hw = (w / 2).max(1);
-    let hh = (h / 2).max(1);
-    let hlen = hw * hh * 4;
-    if cache.half_a.len() != hlen {
-        cache.half_a.resize(hlen, 0);
-    }
-    if cache.half_b.len() != hlen {
-        cache.half_b.resize(hlen, 0);
-    }
-    downsample_2x(&cache.src, w, h, &mut cache.half_a, hw, hh);
-    let half_blur = (blur_r / 2).max(1);
-    separable_box_blur(&cache.half_a, &mut cache.half_b, &mut cache.src[..hlen], hw, hh, half_blur);
 
     let (refraction, dispersion, specular, tint) = match cfg.taskbar_style {
         TaskbarStyleMode::LiquidGlass => (
@@ -1662,9 +1694,9 @@ pub fn render_flyout_backdrop_cached(
     };
 
     let avg_luma = render_flyout_glass_pixels(
-        &cache.half_b,
-        hw,
-        hh,
+        blur_buf,
+        bw,
+        bh,
         &mut out_bgra[..len],
         w,
         h,
@@ -1743,8 +1775,10 @@ fn render_flyout_glass_pixels(
     let half_w = cx;
     let half_h = cy;
     let r = (radius as f32).min(half_w).min(half_h).max(0.0);
-    let bezel = (half_w.min(half_h) * 0.34).clamp(14.0, 28.0);
-    let r_grad = r.max(8.0).min(half_w).min(half_h);
+    let bezel = (half_w.min(half_h) * 0.52).clamp(6.0, 24.0);
+    let r_grad = r.max(6.0).min(half_w).min(half_h);
+    let sample_margin_y = (h / 5).min(12);
+    let sample_margin_x = (w / 6).min(12);
 
     let mut luma_sum = 0.0f64;
     let mut luma_cnt = 0u64;
@@ -1752,7 +1786,7 @@ fn render_flyout_glass_pixels(
     for y in 0..h {
         let fy = y as f32 + 0.5 - cy;
         let row_off = y * w * 4;
-        let sample_row = y >= 12 && y + 12 < h && (y & 3) == 0;
+        let sample_row = y >= sample_margin_y && y + sample_margin_y < h && (y & 3) == 0;
         let top_gloss = (1.0 - (y as f32 / h as f32)).powi(2);
 
         for x in 0..w {
@@ -1868,7 +1902,7 @@ fn render_flyout_glass_pixels(
                 }
             }
 
-            if sample_row && x >= 12 && x + 12 < w && (x & 3) == 0 {
+            if sample_row && x >= sample_margin_x && x + sample_margin_x < w && (x & 3) == 0 {
                 luma_sum += f64::from(0.299 * r_col + 0.587 * g_col + 0.114 * b_col);
                 luma_cnt += 1;
             }

@@ -46,6 +46,8 @@ pub fn needs_flyouts(cfg: &Config) -> bool {
         && (cfg.flyout_volume
             || cfg.flyout_mixer
             || (cfg.mic_control_enabled && !cfg.mic_hotkey.is_empty())
+            || cfg.wheel_volume_mode != "off"
+            || cfg.middle_click_mute_volume
             || cfg.flyout_clock
             || cfg.flyout_network
             || cfg.flyout_tray_overflow
@@ -370,6 +372,26 @@ pub fn describe_modules(cfg: &Config, daemon_running: bool) -> Vec<ModuleStatus>
             "Мини-плеер в окне звука и таймер плавного затухания перед сном в микшере",
         ),
         m(
+            "wheel_and_middle_click",
+            ModuleStage::Available,
+            cfg.wheel_volume_mode != "off"
+                || cfg.middle_click_mute_volume
+                || cfg.middle_click_close_preview,
+            daemon_running
+                && !cfg.paused
+                && (cfg.wheel_volume_mode != "off"
+                    || cfg.middle_click_mute_volume
+                    || (cfg.flyout_previews && cfg.middle_click_close_preview)),
+            &[
+                "wheel_volume_mode",
+                "wheel_volume_step",
+                "middle_click_mute_volume",
+                "middle_click_close_preview",
+            ],
+            "Mouse wheel volume scroll over volume icon or empty taskbar and intuitive middle-click mute/close",
+            "Громкость колёсиком над значком звука или пустой панелью и средний клик (мьют звука / закрытие превью)",
+        ),
+        m(
             "display_brightness",
             ModuleStage::Planned,
             false,
@@ -416,6 +438,9 @@ mod tests {
             bt_battery_enabled: false,
             media_controls_enabled: false,
             sleep_timer_enabled: false,
+            wheel_volume_mode: "off".to_string(),
+            middle_click_mute_volume: false,
+            middle_click_close_preview: false,
             flyout_clock: false,
             flyout_network: false,
             flyout_tray_overflow: false,

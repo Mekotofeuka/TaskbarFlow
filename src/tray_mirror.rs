@@ -183,6 +183,20 @@ pub fn current_mirror_rects() -> Vec<RECT> {
         .unwrap_or_default()
 }
 
+/// Returns `(src_rect, dst_rect)` mappings for all active (non-occluded) secondary tray mirrors.
+pub fn current_mirror_mappings() -> Vec<(RECT, RECT)> {
+    LIVE_MIRROR_TARGETS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|v| {
+            v.iter()
+                .filter(|t| !t.occluded)
+                .map(|t| (t.src_rect, t.dst_rect))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// If screen point `(sx, sy)` is inside an active secondary tray mirror, maps it to
 /// `(primary_src_x, primary_src_y, mirror_dst_rect)`.
 pub fn map_mirror_point_to_primary_tray(sx: i32, sy: i32) -> Option<(i32, i32, RECT)> {

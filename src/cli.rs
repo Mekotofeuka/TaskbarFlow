@@ -398,6 +398,19 @@ pub fn config_schema() -> Vec<ConfigFieldSpec> {
         spec("sleep_timer_fade_secs", "u32", "media_and_sleep", json!(d.sleep_timer_fade_secs), Some(15), Some(600), None,
             "Duration of gradual volume fade-out at the end of Sleep Timer in seconds (15..600)",
             "Длительность плавного затухания громкости перед концом таймера сна в секундах (15..600)"),
+        spec("wheel_volume_mode", "enum", "wheel_and_middle_click", json!(d.wheel_volume_mode), None, None,
+            Some(vec!["volume_icon", "taskbar_empty", "off"]),
+            "Mouse wheel volume control area: volume_icon (default), taskbar_empty (volume icon + empty taskbar), or off",
+            "Где работает колёсико громкости: volume_icon (значок звука), taskbar_empty (значок и пустая панель) или off (выкл)"),
+        spec("wheel_volume_step", "u8", "wheel_and_middle_click", json!(d.wheel_volume_step), Some(1), Some(10), None,
+            "Volume step per mouse wheel notch above 10% (1..10; automatically 1% at or below 10%)",
+            "Шаг громкости за щелчок колёсика выше 10% (1..10; до 10% автоматически шаг 1%)"),
+        spec("middle_click_mute_volume", "bool", "wheel_and_middle_click", json!(d.middle_click_mute_volume), None, None, None,
+            "Middle-click on the taskbar volume icon to mute/unmute system sound",
+            "Средний клик по значку звука на панели задач для быстрого выключения/включения звука"),
+        spec("middle_click_close_preview", "bool", "wheel_and_middle_click", json!(d.middle_click_close_preview), None, None, None,
+            "Middle-click on a window preview card to close that window",
+            "Средний клик по карточке превью окна для закрытия этого окна"),
         spec("flyout_clock", "bool", "flyout_clock", json!(d.flyout_clock), None, None, None,
             "Enable custom Liquid Glass Clock & Calendar flyout",
             "Включить свои часы и календарь"),
@@ -750,6 +763,16 @@ pub fn apply_single_setting(cfg: &mut Config, key: &str, raw: &str) -> Result<()
         "sleep_timer_pause_media" => cfg.sleep_timer_pause_media = parse_bool(raw)?,
         "sleep_timer_restore_volume" => cfg.sleep_timer_restore_volume = parse_bool(raw)?,
         "sleep_timer_fade_secs" => cfg.sleep_timer_fade_secs = parse_u32_range(raw, 15, 600)?,
+        "wheel_volume_mode" => {
+            let v = raw.to_ascii_lowercase();
+            if !matches!(v.as_str(), "volume_icon" | "taskbar_empty" | "off") {
+                return Err("allowed values: volume_icon, taskbar_empty, off".to_string());
+            }
+            cfg.wheel_volume_mode = v;
+        }
+        "wheel_volume_step" => cfg.wheel_volume_step = parse_u32_range(raw, 1, 10)? as u8,
+        "middle_click_mute_volume" => cfg.middle_click_mute_volume = parse_bool(raw)?,
+        "middle_click_close_preview" => cfg.middle_click_close_preview = parse_bool(raw)?,
         "flyout_clock" => cfg.flyout_clock = parse_bool(raw)?,
         "flyout_network" => cfg.flyout_network = parse_bool(raw)?,
         "flyout_tray_overflow" => cfg.flyout_tray_overflow = parse_bool(raw)?,

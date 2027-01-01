@@ -1242,6 +1242,23 @@ pub(crate) fn fallback_device_desc(friendly: &str) -> String {
     trimmed.to_string()
 }
 
+/// Builds a `VT_LPWSTR` `PROPVARIANT` (required by Windows Core Audio `IPropertyStore` for
+/// `PKEY_Device_DeviceDesc`; `PROPVARIANT::from(&str)` produces `VT_BSTR` which MMDevice rejects).
+fn make_lpwstr_propvariant(text: &str) -> Option<PROPVARIANT> {
+    let bstr = PROPVARIANT::from(text);
+    let mut dst = PROPVARIANT::default();
+    unsafe {
+        windows::Win32::System::Com::StructuredStorage::PropVariantChangeType(
+            &mut dst,
+            &bstr,
+            windows::Win32::System::Com::StructuredStorage::PVCHF_DEFAULT,
+            windows::Win32::System::Variant::VT_LPWSTR,
+        )
+        .ok()?;
+    }
+    Some(dst)
+}
+
 /// Renames an audio endpoint directly in Windows via `IMMDevice::OpenPropertyStore(STGM_READWRITE)`
 /// and `PKEY_Device_DeviceDesc` (same mechanism as `mmsys.cpl`; no admin rights required).
 pub(crate) fn rename_audio_device_in_windows(dev_id: &str, new_name: &str) -> bool {
@@ -1249,6 +1266,9 @@ pub(crate) fn rename_audio_device_in_windows(dev_id: &str, new_name: &str) -> bo
     if trimmed.is_empty() || dev_id.trim().is_empty() {
         return false;
     }
+    let Some(pv) = make_lpwstr_propvariant(trimmed) else {
+        return false;
+    };
     let wide_id: Vec<u16> = dev_id.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let Ok(enm) =
@@ -1262,7 +1282,6 @@ pub(crate) fn rename_audio_device_in_windows(dev_id: &str, new_name: &str) -> bo
         let Ok(store) = dev.OpenPropertyStore(STGM_READWRITE) else {
             return false;
         };
-        let pv = PROPVARIANT::from(trimmed);
         if store.SetValue(&PKEY_DEVICE_DESC, &pv).is_err() {
             return false;
         }
@@ -1328,7 +1347,38 @@ pub(crate) fn set_master_volume_and_mute(v: f32, mute: Option<bool>) {
     }
 }
 
-fn set_master_mute(muted: bool) {
+pub(crate) fn read_master_volume_and_mute() -> Option<(f32, bool)> {
+    let cached = AUDIO_CACHE.with(|c| {
+        let borrow = c.borrow();
+        let h = borrow.as_ref()?;
+        unsafe {
+            let v = h.endpoint.GetMasterVolumeLevelScalar().ok()?;
+            let m = h.endpoint.GetMute().ok()?.as_bool();
+            Some((v, m))
+        }
+    });
+    if cached.is_some() {
+        return cached;
+    }
+    invalidate_audio_cache();
+    unsafe {
+        let enm =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let dev = enm
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .or_else(|_| enm.GetDefaultAudioEndpoint(eRender, eMultimedia))
+            .ok()?;
+        let ep = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+        let v = ep.GetMasterVolumeLevelScalar().ok()?;
+        let m = ep.GetMute().ok()?.as_bool();
+        AUDIO_CACHE.with(|c| {
+            *c.borrow_mut() = Some(CachedAudioHandles { endpoint: ep });
+        });
+        Some((v, m))
+    }
+}
+
+pub(crate) fn set_master_mute(muted: bool) {
     let cached_ok = AUDIO_CACHE.with(|c| {
         let borrow = c.borrow();
         let Some(h) = borrow.as_ref() else {
@@ -1415,6 +1465,20 @@ mod tests {
         assert_eq!(snap_volume_and_mute(0.01), (0.01, false));
         assert_eq!(snap_volume_and_mute(0.426), (0.43, false));
         assert_eq!(snap_volume_and_mute(1.2), (1.0, false));
+    }
+
+    #[test]
+    fn rename_propvariant_uses_vt_lpwstr_and_preserves_unicode() {
+        let pv = make_lpwstr_propvariant("Динамики").expect("VT_LPWSTR conversion");
+        assert_eq!(pv.vt(), windows::Win32::System::Variant::VT_LPWSTR);
+        unsafe {
+            let pw = PropVariantToStringAlloc(&pv).expect("PropVariantToStringAlloc");
+            let s = pw.to_string().expect("utf16");
+            CoTaskMemFree(Some(pw.0 as *const c_void));
+            assert_eq!(s, "Динамики");
+        }
+        assert!(!rename_audio_device_in_windows("", "Динамики"));
+        assert!(!rename_audio_device_in_windows("{id}", "   "));
     }
 
     #[test]

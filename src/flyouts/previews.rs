@@ -839,6 +839,19 @@ pub fn is_point_on_taskbar_surface(sx: i32, sy: i32) -> bool {
     }
 }
 
+/// Fast kernel-side check that screen point `(sx, sy)` lands directly on our uncovered secondary tray mirror.
+pub fn is_point_on_mirror_surface(sx: i32, sy: i32) -> bool {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x: sx, y: sy });
+        if hit.is_invalid() {
+            return false;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let root_cls = win32_api::get_class_name(if root.is_invalid() { hit } else { root });
+        root_cls == "TaskbarFlow_TrayMirror"
+    }
+}
+
 /// Pure in-memory hit-test against background-cached `MSTaskListWClass` buttons (running windows only).
 pub fn find_taskbar_button_at(
     buttons: &[TaskbarButtonInfo],

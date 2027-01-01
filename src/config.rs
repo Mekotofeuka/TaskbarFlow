@@ -122,6 +122,10 @@ pub struct Config {
     pub sleep_timer_pause_media: bool,
     pub sleep_timer_restore_volume: bool,
     pub sleep_timer_fade_secs: u32,
+    pub wheel_volume_mode: String,
+    pub wheel_volume_step: u8,
+    pub middle_click_mute_volume: bool,
+    pub middle_click_close_preview: bool,
     pub flyout_clock: bool,
     pub flyout_network: bool,
     pub flyout_tray_overflow: bool,
@@ -195,6 +199,10 @@ impl Default for Config {
             sleep_timer_pause_media: true,
             sleep_timer_restore_volume: true,
             sleep_timer_fade_secs: 120,
+            wheel_volume_mode: "volume_icon".to_string(),
+            wheel_volume_step: 2,
+            middle_click_mute_volume: true,
+            middle_click_close_preview: true,
             flyout_clock: true,
             flyout_network: true,
             flyout_tray_overflow: true,
@@ -259,6 +267,13 @@ impl Config {
         self.night_light_brightness = self.night_light_brightness.clamp(40, 100);
         self.flyout_rounding = self.flyout_rounding.clamp(0, 32);
         self.flyout_preview_delay_ms = self.flyout_preview_delay_ms.clamp(0, 1000);
+        self.wheel_volume_step = self.wheel_volume_step.clamp(1, 10);
+        if !matches!(
+            self.wheel_volume_mode.as_str(),
+            "volume_icon" | "taskbar_empty" | "off"
+        ) {
+            self.wheel_volume_mode = "volume_icon".to_string();
+        }
         self.mic_hotkey = crate::flyouts::mic::normalize_hotkey_or_empty(&self.mic_hotkey)
             .unwrap_or_default();
         if !matches!(

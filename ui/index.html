@@ -1640,6 +1640,50 @@
               </div>
             </div>
           </div>
+
+          <div class="card">
+            <div class="card-title" data-i18n="wheel_card_title"></div>
+            <div class="card-desc" data-i18n="wheel_card_desc"></div>
+            <div class="row" style="flex-wrap:wrap">
+              <div class="row-info">
+                <span class="row-label" data-i18n="wheel_mode_label"></span>
+                <span class="row-hint" data-i18n="wheel_mode_hint"></span>
+              </div>
+              <div class="fps-pills" id="wheelModePills" role="group">
+                <button class="fps-pill active" data-wheel-mode="volume_icon" type="button" data-i18n="wheel_mode_icon"></button>
+                <button class="fps-pill" data-wheel-mode="taskbar_empty" type="button" data-i18n="wheel_mode_bar"></button>
+                <button class="fps-pill" data-wheel-mode="off" type="button" data-i18n="wheel_mode_off"></button>
+              </div>
+            </div>
+            <div class="row" style="flex-wrap:wrap">
+              <div class="row-info">
+                <span class="row-label" data-i18n="wheel_step_label"></span>
+                <span class="row-hint" data-i18n="wheel_step_hint"></span>
+              </div>
+              <div class="fps-pills" id="wheelStepPills" role="group">
+                <button class="fps-pill active" data-wheel-step="2" type="button">2%</button>
+                <button class="fps-pill" data-wheel-step="4" type="button">4%</button>
+                <button class="fps-pill" data-wheel-step="5" type="button">5%</button>
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="grid-2">
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="mid_mute_label"></span>
+                  <span class="row-hint" data-i18n="mid_mute_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="middleClickMuteVolume" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="mid_close_prev_label"></span>
+                  <span class="row-hint" data-i18n="mid_close_prev_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="middleClickClosePreview" /><span class="switch-track"></span></label>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- TAB 2: POSITION & ELEMENTS -->
@@ -1983,6 +2027,17 @@ const I18N = {
     flyout_test_label: 'Быстрая проверка окон', flyout_test_hint: 'Открывает выбранный флайаут прямо сейчас',
     flyout_btn_vol: 'Громкость', flyout_btn_clock: 'Часы', flyout_btn_net: 'Сеть',
     flyout_btn_tray: 'Трей', flyout_btn_lang: 'Язык', flyout_btn_start: 'Пуск', flyout_btn_prev: 'Превью',
+    wheel_card_title: 'Колёсико громкости и средний клик',
+    wheel_card_desc: 'Быстрая регулировка звука колёсиком мыши без лишнего «динь» и удобные действия средней кнопкой',
+    wheel_mode_label: 'Где работает колёсико громкости',
+    wheel_mode_hint: 'На пустой панели чужие значки трея и полноэкранные игры никогда не перехватываются',
+    wheel_mode_icon: 'Значок звука', wheel_mode_bar: 'Значок и пустая панель', wheel_mode_off: 'Выкл',
+    wheel_step_label: 'Шаг громкости за щелчок',
+    wheel_step_hint: 'На тихой громкости до 10% автоматически включается точный шаг 1%',
+    mid_mute_label: 'Средний клик по значку звука',
+    mid_mute_hint: 'Мгновенно выключает или включает звук на основном и втором мониторе',
+    mid_close_prev_label: 'Средний клик по превью окна',
+    mid_close_prev_hint: 'Закрывает окно по нажатию колёсиком на его миниатюру',
     pos_card_title: 'Центрирование и смещение',
     dont_center: 'Отключить центрирование', dont_center_hint: 'Иконки остаются слева, работает только оформление панели',
     center_between: 'Центрировать между Пуском и треем', center_between_hint: 'Учитывает ширину области уведомлений справа',
@@ -2119,6 +2174,17 @@ const I18N = {
     flyout_test_label: 'Quick preview', flyout_test_hint: 'Opens the selected flyout immediately',
     flyout_btn_vol: 'Volume', flyout_btn_clock: 'Clock', flyout_btn_net: 'Network',
     flyout_btn_tray: 'Tray', flyout_btn_lang: 'Language', flyout_btn_start: 'Start', flyout_btn_prev: 'Preview',
+    wheel_card_title: 'Mouse wheel volume & middle-click',
+    wheel_card_desc: 'Silent scroll volume control with a glass level capsule and intuitive middle-click actions',
+    wheel_mode_label: 'Wheel volume area',
+    wheel_mode_hint: 'Never hijacks third-party tray icons or fullscreen games and videos',
+    wheel_mode_icon: 'Volume icon', wheel_mode_bar: 'Icon & empty taskbar', wheel_mode_off: 'Off',
+    wheel_step_label: 'Volume step per notch',
+    wheel_step_hint: 'Automatically switches to fine 1% steps at or below 10% volume',
+    mid_mute_label: 'Middle-click volume icon',
+    mid_mute_hint: 'Instantly mutes or unmutes system audio on primary and secondary displays',
+    mid_close_prev_label: 'Middle-click window preview',
+    mid_close_prev_hint: 'Closes a window when middle-clicking its preview thumbnail',
     pos_card_title: 'Centering & offset',
     dont_center: 'Disable centering', dont_center_hint: 'Keep icons left-aligned and apply styling only',
     center_between: 'Center between Start and tray', center_between_hint: 'Accounts for notification area width on the right',
@@ -2444,6 +2510,22 @@ function syncGlassFpsPills(forceInput = false) {
   if (inp && (forceInput || document.activeElement !== inp)) {
     inp.value = isCustom ? String(fps) : '';
   }
+}
+
+function syncWheelPills() {
+  if (!cfg) return;
+  const mode = String(cfg.wheel_volume_mode || 'volume_icon');
+  document.querySelectorAll('#wheelModePills .fps-pill').forEach(b => {
+    const on = b.dataset.wheelMode === mode;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const step = Number(cfg.wheel_volume_step || 2);
+  document.querySelectorAll('#wheelStepPills .fps-pill').forEach(b => {
+    const on = Number(b.dataset.wheelStep) === step;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
 }
 
 /* Custom Rounded Animated Select Component with full Keyboard Navigation */
@@ -3693,6 +3775,8 @@ function hydrateControls() {
   setChk('flyoutLanguage', cfg.flyout_language ?? true);
   setChk('flyoutStart', cfg.flyout_start ?? true);
   setChk('flyoutPreviews', cfg.flyout_previews ?? true);
+  setChk('middleClickMuteVolume', cfg.middle_click_mute_volume ?? true);
+  setChk('middleClickClosePreview', cfg.middle_click_close_preview ?? true);
   setVal('flyoutRounding', cfg.flyout_rounding ?? 18);
   setVal('flyoutPreviewDelay', cfg.flyout_preview_delay_ms ?? 140);
 
@@ -3700,6 +3784,7 @@ function hydrateControls() {
   applyTranslations();
   syncGlassCardVisibility();
   syncGlassFpsPills();
+  syncWheelPills();
   renderCurveGraph();
   renderPreview();
 }
@@ -3981,6 +4066,26 @@ function bindEvents() {
   bindCheck('flyoutLanguage', 'flyout_language');
   bindCheck('flyoutStart', 'flyout_start');
   bindCheck('flyoutPreviews', 'flyout_previews');
+  bindCheck('middleClickMuteVolume', 'middle_click_mute_volume');
+  bindCheck('middleClickClosePreview', 'middle_click_close_preview');
+  document.querySelectorAll('#wheelModePills .fps-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!cfg) return;
+      cfg.wheel_volume_mode = String(btn.dataset.wheelMode || 'volume_icon');
+      syncWheelPills();
+      pushConfigDebounced();
+    });
+  });
+  bindPillArrowNav(document.getElementById('wheelModePills'), '.fps-pill');
+  document.querySelectorAll('#wheelStepPills .fps-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!cfg) return;
+      cfg.wheel_volume_step = Number(btn.dataset.wheelStep || 2);
+      syncWheelPills();
+      pushConfigDebounced();
+    });
+  });
+  bindPillArrowNav(document.getElementById('wheelStepPills'), '.fps-pill');
 
   // Interactive custom curve editor
   bindCurveEditor();

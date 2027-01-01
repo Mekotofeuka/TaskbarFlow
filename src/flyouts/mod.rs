@@ -14,6 +14,7 @@ pub mod start_menu;
 pub mod text_input;
 pub mod tray_overflow;
 pub mod volume;
+pub mod wheel_volume;
 
 use crate::config::Config;
 use crate::engine::EngineCommand;
@@ -104,6 +105,9 @@ const WM_CMD_CONTEXT_MENU_READY: u32 = WM_APP + 64;
 const WM_CMD_TRAY_DRAG_DEMOTE: u32 = WM_APP + 65;
 const WM_CMD_LIVE_TRAY_CLICK: u32 = WM_APP + 66;
 const WM_CMD_MEDIA_READY: u32 = WM_APP + 67;
+const WM_CMD_WHEEL_VOLUME: u32 = WM_APP + 68;
+const WM_CMD_MIDDLE_MUTE_VOLUME: u32 = WM_APP + 69;
+const WM_CMD_SHOW_VOL_OSD: u32 = WM_APP + 70;
 
 const CTX_TAG_QUEUED: usize = 0;
 const CTX_TAG_CLOCK: usize = 1;
@@ -124,6 +128,7 @@ const TIMER_HOVER_POLL: usize = 103;
 const TIMER_HEARTBEAT: usize = 105;
 const TIMER_CARET_BLINK: usize = 106;
 const TIMER_MIC_TOAST: usize = 107;
+const TIMER_VOL_OSD: usize = 108;
 
 const ANIM_DURATION_SECS: f32 = 0.17;
 const PREVIEW_ANIM_SECS: f32 = 0.14;
@@ -150,6 +155,9 @@ const FLAG_START: u32 = 1 << 5;
 const FLAG_LANGUAGE: u32 = 1 << 6;
 const FLAG_PREVIEWS: u32 = 1 << 7;
 const FLAG_MIXER: u32 = 1 << 8;
+const FLAG_WHEEL_VOL_ICON: u32 = 1 << 9;
+const FLAG_WHEEL_TASKBAR_EMPTY: u32 = 1 << 10;
+const FLAG_MID_MUTE_VOL: u32 = 1 << 11;
 
 fn pack_enabled_flags(cfg: &Config) -> u32 {
     let mut f = 0u32;
@@ -162,6 +170,14 @@ fn pack_enabled_flags(cfg: &Config) -> u32 {
     if cfg.flyout_start { f |= FLAG_START; }
     if cfg.flyout_language { f |= FLAG_LANGUAGE; }
     if cfg.flyout_previews { f |= FLAG_PREVIEWS; }
+    match cfg.wheel_volume_mode.as_str() {
+        "volume_icon" => f |= FLAG_WHEEL_VOL_ICON,
+        "taskbar_empty" => f |= FLAG_WHEEL_VOL_ICON | FLAG_WHEEL_TASKBAR_EMPTY,
+        _ => {}
+    }
+    if cfg.middle_click_mute_volume {
+        f |= FLAG_MID_MUTE_VOL;
+    }
     f
 }
 
@@ -241,32 +257,74 @@ impl MultiButtonSlot {
     }
 }
 
+const MAX_EMPTY_RECTS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct EmptyStripSlot {
+    len: u8,
+    items: [RECT; MAX_EMPTY_RECTS],
+}
+
+impl Default for EmptyStripSlot {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            items: [RECT::default(); MAX_EMPTY_RECTS],
+        }
+    }
+}
+
+impl EmptyStripSlot {
+    fn from_slice(src: &[RECT]) -> Self {
+        let mut out = Self::default();
+        let n = src.len().min(MAX_EMPTY_RECTS);
+        out.len = n as u8;
+        out.items[..n].copy_from_slice(&src[..n]);
+        out
+    }
+
+    fn contains(&self, pt: POINT) -> bool {
+        let n = (self.len as usize).min(MAX_EMPTY_RECTS);
+        self.items[..n].iter().any(|&r| pt_in_rect(pt, r))
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct HookRectSnapshot {
     start: RectSlot,
     clock: RectSlot,
     chevron: RectSlot,
     volume: RectSlot,
+    mirror_volume: RectSlot,
     network: RectSlot,
     language: RectSlot,
     notify: RectSlot,
     mirror: RectSlot,
     taskbar: RectSlot,
+    empty_taskbar: EmptyStripSlot,
     multi_buttons: MultiButtonSlot,
 }
 
 impl HookRectSnapshot {
-    fn from_cached(c: &CachedHitRects, multi_rects: &[RECT], mirror_rects: &[RECT]) -> Self {
+    fn from_cached(
+        c: &CachedHitRects,
+        multi_rects: &[RECT],
+        mirror_rects: &[RECT],
+        mirror_volume_rects: &[RECT],
+        empty_taskbar_rects: &[RECT],
+    ) -> Self {
         Self {
             start: RectSlot::from_slice(&c.start_rects),
             clock: RectSlot::from_slice(&c.clock_rects),
             chevron: RectSlot::from_slice(&c.chevron_rects),
             volume: RectSlot::from_slice(&c.volume_rects),
+            mirror_volume: RectSlot::from_slice(mirror_volume_rects),
             network: RectSlot::from_slice(&c.network_rects),
             language: RectSlot::from_slice(&c.language_rects),
             notify: RectSlot::from_slice(&c.notify_rects),
             mirror: RectSlot::from_slice(mirror_rects),
             taskbar: RectSlot::from_slice(&c.taskbar_rects),
+            empty_taskbar: EmptyStripSlot::from_slice(empty_taskbar_rects),
             multi_buttons: MultiButtonSlot::from_slice(multi_rects),
         }
     }
@@ -601,6 +659,7 @@ static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_NEXT_LBUTTONUP: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_NEXT_RBUTTONUP: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_NEXT_MBUTTONUP: AtomicBool = AtomicBool::new(false);
 static TRAY_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRAY_DRAG_START_X: AtomicI32 = AtomicI32::new(0);
 static TRAY_DRAG_START_Y: AtomicI32 = AtomicI32::new(0);
@@ -853,6 +912,12 @@ impl FlyoutHandle {
         if lower == "preview" || lower == "previews" {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CMD_OPEN_PREVIEW, WPARAM(0), LPARAM(0));
+            }
+            return true;
+        }
+        if lower == "vol_osd" || lower == "volume_osd" {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CMD_SHOW_VOL_OSD, WPARAM(0), LPARAM(0));
             }
             return true;
         }
@@ -1455,6 +1520,8 @@ struct UiThreadState {
     sleep_badge_hwnd: HWND,
     sleep_badge_renderer: Option<FlyoutRenderer>,
     sleep_badge_visible: bool,
+    wheel_acc: wheel_volume::WheelAccumulator,
+    volume_osd: wheel_volume::VolumeOsd,
 }
 
 fn should_remark_fullscreen(fs_hwnd: HWND, restore_fg: Option<HWND>, current_fg: HWND) -> bool {
@@ -1735,6 +1802,8 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         sleep_badge_hwnd: HWND::default(),
         sleep_badge_renderer: None,
         sleep_badge_visible: false,
+        wheel_acc: wheel_volume::WheelAccumulator::new(),
+        volume_osd: wheel_volume::VolumeOsd::new(),
     });
 
     UI_STATE.with(|cell| {
@@ -4121,6 +4190,95 @@ unsafe extern "system" fn flyout_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_CMD_WHEEL_VOLUME => {
+            let delta = (wparam.0 as u16 as i16) as i32;
+            let (cx, cy) = unpack_xy(lparam);
+            let show_timer = with_ui(|st| {
+                let cfg = st.cfg();
+                if cfg.paused || cfg.wheel_volume_mode == "off" {
+                    return false;
+                }
+                let ticks = st.wheel_acc.push(delta);
+                if ticks == 0 {
+                    return false;
+                }
+                let Some(osd) = wheel_volume::apply_wheel_ticks(ticks, cfg.wheel_volume_step) else {
+                    return false;
+                };
+                match &mut st.active {
+                    ActiveFlyout::Volume(vol) => {
+                        vol.refresh(&cfg);
+                        st.redraw_active(255, 0);
+                        return false;
+                    }
+                    ActiveFlyout::Mixer(mix) => {
+                        mix.refresh(&cfg);
+                        st.redraw_active(255, 0);
+                    }
+                    _ => {}
+                }
+                st.volume_osd.show(osd, cx, cy, &cfg);
+                true
+            })
+            .unwrap_or(false);
+            if show_timer {
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_VOL_OSD, wheel_volume::OSD_HIDE_MS, None);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CMD_MIDDLE_MUTE_VOLUME => {
+            let (cx, cy) = unpack_xy(lparam);
+            let show_timer = with_ui(|st| {
+                let cfg = st.cfg();
+                if cfg.paused || !cfg.middle_click_mute_volume {
+                    return false;
+                }
+                let Some(osd) = wheel_volume::toggle_master_mute() else {
+                    return false;
+                };
+                match &mut st.active {
+                    ActiveFlyout::Volume(vol) => {
+                        vol.refresh(&cfg);
+                        st.redraw_active(255, 0);
+                    }
+                    ActiveFlyout::Mixer(mix) => {
+                        mix.refresh(&cfg);
+                        st.redraw_active(255, 0);
+                    }
+                    _ => {}
+                }
+                st.volume_osd.show(osd, cx, cy, &cfg);
+                true
+            })
+            .unwrap_or(false);
+            if show_timer {
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_VOL_OSD, wheel_volume::OSD_HIDE_MS, None);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CMD_SHOW_VOL_OSD => {
+            let show_timer = with_ui(|st| {
+                let cfg = st.cfg();
+                let (v, muted) = volume::read_master_volume_and_mute().unwrap_or((0.5, false));
+                let pct = (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                st.volume_osd
+                    .show(wheel_volume::VolumeOsdState { pct, muted }, pt.x, pt.y, &cfg);
+                true
+            })
+            .unwrap_or(false);
+            if show_timer {
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_VOL_OSD, wheel_volume::OSD_HIDE_MS, None);
+                }
+            }
+            LRESULT(0)
+        }
         WM_CMD_CONFIG => {
             let ops = with_ui(|st| {
                 st.sync_mic_hotkey();
@@ -4132,6 +4290,13 @@ unsafe extern "system" fn flyout_wnd_proc(
                 tray_overflow::set_native_overflow_cloaked(overflow_on);
                 if !cfg.sleep_timer_enabled || cfg.paused {
                     sleep_timer::cancel();
+                }
+                if cfg.paused || (cfg.wheel_volume_mode == "off" && !cfg.middle_click_mute_volume) {
+                    st.wheel_acc.reset();
+                    st.volume_osd.hide();
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_VOL_OSD);
+                    }
                 }
                 st.sync_sleep_badge();
                 if !previews_on {
@@ -4158,6 +4323,10 @@ unsafe extern "system" fn flyout_wnd_proc(
                 st.unregister_mic_hotkey();
                 st.destroy_mic_toast();
                 st.destroy_sleep_badge();
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_VOL_OSD);
+                }
+                st.volume_osd.destroy();
                 let mut o = st.close_flyout();
                 let o2 = st.close_preview();
                 if o2.hide_preview.is_some() {
@@ -4279,6 +4448,13 @@ unsafe extern "system" fn flyout_wnd_proc(
             let ops = with_ui(|st| match id {
                 TIMER_MIC_TOAST => {
                     st.hide_mic_toast();
+                    DeferredWinOps::default()
+                }
+                TIMER_VOL_OSD => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_VOL_OSD);
+                    }
+                    st.volume_osd.hide();
                     DeferredWinOps::default()
                 }
                 TIMER_LIVE_TICK => {
@@ -5356,20 +5532,25 @@ unsafe extern "system" fn preview_wnd_proc(
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             let (x, y) = unpack_xy(lparam);
             let middle = msg == WM_MBUTTONDOWN;
-            let ops = with_ui(|st| match st.preview.on_click(x, y, middle) {
-                PreviewClickResult::Activated => {
-                    st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
-                    let mut ops = st.close_preview();
-                    if matches!(st.active, ActiveFlyout::StartMenu(_)) {
-                        let f_ops = st.close_flyout();
-                        ops.hide_flyout = f_ops.hide_flyout;
-                        ops.stop_live_timer = f_ops.stop_live_timer;
-                        ops.stop_caret_timer = f_ops.stop_caret_timer;
-                    }
-                    ops
+            let ops = with_ui(|st| {
+                if middle && !st.cfg().middle_click_close_preview {
+                    return DeferredWinOps::default();
                 }
-                PreviewClickResult::CloseIndex(idx) => st.close_preview_item(idx),
-                PreviewClickResult::None => DeferredWinOps::default(),
+                match st.preview.on_click(x, y, middle) {
+                    PreviewClickResult::Activated => {
+                        st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+                        let mut ops = st.close_preview();
+                        if matches!(st.active, ActiveFlyout::StartMenu(_)) {
+                            let f_ops = st.close_flyout();
+                            ops.hide_flyout = f_ops.hide_flyout;
+                            ops.stop_live_timer = f_ops.stop_live_timer;
+                            ops.stop_caret_timer = f_ops.stop_caret_timer;
+                        }
+                        ops
+                    }
+                    PreviewClickResult::CloseIndex(idx) => st.close_preview_item(idx),
+                    PreviewClickResult::None => DeferredWinOps::default(),
+                }
             })
             .unwrap_or_default();
             ops.execute();
@@ -5586,31 +5767,75 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
+    if msg_u32 == WM_MBUTTONUP {
+        if SUPPRESS_NEXT_MBUTTONUP.swap(false, Ordering::AcqRel) {
+            return LRESULT(1);
+        }
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
     if msg_u32 == WM_MOUSEWHEEL {
-        if let Some(shared) = SHARED.get()
-            && shared.flyout_visible.load(Ordering::Acquire)
-        {
+        if let Some(shared) = SHARED.get() {
             let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
             let pt = ms.pt;
-            let ar = RECT {
-                left: shared.active_l.load(Ordering::Acquire),
-                top: shared.active_t.load(Ordering::Acquire),
-                right: shared.active_r.load(Ordering::Acquire),
-                bottom: shared.active_b.load(Ordering::Acquire),
-            };
-            if pt_in_rect(pt, ar) {
-                let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
-                if !hwnd.is_invalid() {
-                    let lp = (((pt.y as u16) as usize) << 16) | ((pt.x as u16) as usize);
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(hwnd),
-                            WM_MOUSEWHEEL,
-                            WPARAM(ms.mouseData as usize),
-                            LPARAM(lp as isize),
-                        );
+            if shared.flyout_visible.load(Ordering::Acquire) {
+                let ar = RECT {
+                    left: shared.active_l.load(Ordering::Acquire),
+                    top: shared.active_t.load(Ordering::Acquire),
+                    right: shared.active_r.load(Ordering::Acquire),
+                    bottom: shared.active_b.load(Ordering::Acquire),
+                };
+                if pt_in_rect(pt, ar) {
+                    let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                    if !hwnd.is_invalid() {
+                        let lp = (((pt.y as u16) as usize) << 16) | ((pt.x as u16) as usize);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_MOUSEWHEEL,
+                                WPARAM(ms.mouseData as usize),
+                                LPARAM(lp as isize),
+                            );
+                        }
+                        return LRESULT(1);
                     }
-                    return LRESULT(1);
+                }
+            }
+
+            let flags = shared.enabled_flags.load(Ordering::Acquire);
+            if (flags & FLAG_PAUSED) == 0
+                && (flags & FLAG_WHEEL_VOL_ICON) != 0
+                && unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) >= 0 }
+                && let Some(snap) = shared.hook_rects.try_read()
+            {
+                let on_primary_vol =
+                    snap.volume.contains(pt) && previews::is_point_on_taskbar_surface(pt.x, pt.y);
+                let on_mirror_vol = !on_primary_vol
+                    && snap.mirror_volume.contains(pt)
+                    && previews::is_point_on_mirror_surface(pt.x, pt.y);
+                let on_empty_bar = !on_primary_vol
+                    && !on_mirror_vol
+                    && (flags & FLAG_WHEEL_TASKBAR_EMPTY) != 0
+                    && snap.empty_taskbar.contains(pt)
+                    && !snap.notify.contains(pt)
+                    && !snap.mirror.contains(pt)
+                    && previews::is_point_on_taskbar_surface(pt.x, pt.y);
+
+                if on_primary_vol || on_mirror_vol || on_empty_bar {
+                    let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                    if !hwnd.is_invalid() {
+                        let delta_u16 = (ms.mouseData >> 16) as u16;
+                        let lp = (((pt.y as i16 as u16) as usize) << 16)
+                            | ((pt.x as i16 as u16) as usize);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_CMD_WHEEL_VOLUME,
+                                WPARAM(delta_u16 as usize),
+                                LPARAM(lp as isize),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
                 }
             }
         }
@@ -5676,7 +5901,38 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if let Some(snap) = shared.hook_rects.try_read() {
         in_mirror = snap.mirror.contains(pt);
         let shift_held = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
-        let paused = (shared.enabled_flags.load(Ordering::Acquire) & FLAG_PAUSED) != 0;
+        let flags = shared.enabled_flags.load(Ordering::Acquire);
+        let paused = (flags & FLAG_PAUSED) != 0;
+
+        if msg_u32 == WM_MBUTTONDOWN
+            && !shift_held
+            && !paused
+            && (flags & FLAG_MID_MUTE_VOL) != 0
+        {
+            let hit_primary_vol = !in_mirror
+                && snap.volume.contains(pt)
+                && previews::is_point_on_taskbar_surface(pt.x, pt.y);
+            let hit_mirror_vol = in_mirror
+                && snap.mirror_volume.contains(pt)
+                && previews::is_point_on_mirror_surface(pt.x, pt.y);
+            if hit_primary_vol || hit_mirror_vol {
+                let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                if !hwnd.is_invalid() {
+                    SUPPRESS_NEXT_MBUTTONUP.store(true, Ordering::Release);
+                    let lp = (((pt.y as i16 as u16) as usize) << 16)
+                        | ((pt.x as i16 as u16) as usize);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_CMD_MIDDLE_MUTE_VOLUME,
+                            WPARAM(0),
+                            LPARAM(lp as isize),
+                        );
+                    }
+                    return LRESULT(1);
+                }
+            }
+        }
         let hit_kind = if msg_u32 == WM_LBUTTONDOWN && !shift_held {
             snap.hit_flyout(pt)
         } else {
@@ -6138,12 +6394,63 @@ fn inject_win_mask_key() {
 
 fn refresh_hit_rects(shared: &SharedFlyoutState) {
     let mut cached = CachedHitRects::default();
+    let mut empty_candidate_bars: Vec<RECT> = Vec::new();
+    let mut blocked_rects: Vec<RECT> = Vec::new();
     let mut taskbars = win32_api::enumerate_taskbar_windows();
     // Ensure primary monitor taskbars come first so default anchors always prefer primary display.
     taskbars.sort_by_key(|&(_, is_primary)| !is_primary);
     for (tray, is_primary) in taskbars {
-        if let Some(r) = win32_api::get_window_rect(tray) {
+        let bar_rect = win32_api::get_window_rect(tray);
+        if let Some(r) = bar_rect {
             cached.taskbar_rects.push(r);
+        }
+        // Collect all visible non-tasklist children on this taskbar (Start, Search, TaskView, News,
+        // TrayNotifyWnd, ClockButton, toolbars) so `taskbar_empty` never hijacks any taskbar widget.
+        unsafe {
+            let mut child = HWND::default();
+            for _ in 0..32 {
+                child = FindWindowExW(
+                    Some(tray),
+                    if child.is_invalid() { None } else { Some(child) },
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                )
+                .unwrap_or_default();
+                if child.is_invalid() {
+                    break;
+                }
+                if !IsWindowVisible(child).as_bool() {
+                    continue;
+                }
+                let cls = win32_api::get_class_name(child);
+                if matches!(cls.as_str(), "ReBarWindow32" | "WorkerW" | "MSTaskListWClass") {
+                    if cls == "ReBarWindow32" {
+                        let mut sub = HWND::default();
+                        for _ in 0..16 {
+                            sub = FindWindowExW(
+                                Some(child),
+                                if sub.is_invalid() { None } else { Some(sub) },
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                            )
+                            .unwrap_or_default();
+                            if sub.is_invalid() {
+                                break;
+                            }
+                            if IsWindowVisible(sub).as_bool()
+                                && win32_api::get_class_name(sub) != "MSTaskSwWClass"
+                                && let Some(sr) = win32_api::get_window_rect(sub)
+                            {
+                                blocked_rects.push(sr);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(cr) = win32_api::get_window_rect(child) {
+                    blocked_rects.push(cr);
+                }
+            }
         }
         if let Some(start) = win32_api::find_child_by_class(tray, "Start")
             && unsafe { IsWindowVisible(start).as_bool() }
@@ -6161,6 +6468,9 @@ fn refresh_hit_rects(shared: &SharedFlyoutState) {
         }
         .or_else(|| win32_api::find_child_by_class(tray, "MSTaskListWClass"));
         if let Some(tl) = tl_hwnd {
+            if let Some(r) = bar_rect {
+                empty_candidate_bars.push(r);
+            }
             if let Some(r) = win32_api::get_window_rect(tl) {
                 cached.tasklist_rects.push(r);
             }
@@ -6214,10 +6524,24 @@ fn refresh_hit_rects(shared: &SharedFlyoutState) {
         })
         .map(|b| b.rect)
         .collect();
-    let mirror_rects = crate::tray_mirror::current_mirror_rects();
-    shared
-        .hook_rects
-        .store(HookRectSnapshot::from_cached(&cached, &multi_rects, &mirror_rects));
+    let mirror_mappings = crate::tray_mirror::current_mirror_mappings();
+    let mirror_rects: Vec<RECT> = mirror_mappings.iter().map(|&(_, dst)| dst).collect();
+    let mirror_volume_rects =
+        wheel_volume::project_volume_rects_to_mirrors(&cached.volume_rects, &mirror_mappings);
+    blocked_rects.extend(cached.taskbar_buttons.iter().map(|b| b.rect));
+    blocked_rects.extend(cached.notify_rects.iter().copied());
+    blocked_rects.extend(cached.clock_rects.iter().copied());
+    blocked_rects.extend(cached.start_rects.iter().copied());
+    blocked_rects.extend(mirror_rects.iter().copied());
+    let empty_taskbar_rects =
+        wheel_volume::compute_empty_taskbar_rects(&empty_candidate_bars, &blocked_rects);
+    shared.hook_rects.store(HookRectSnapshot::from_cached(
+        &cached,
+        &multi_rects,
+        &mirror_rects,
+        &mirror_volume_rects,
+        &empty_taskbar_rects,
+    ));
     if let Ok(mut g) = shared.rects.write() {
         *g = cached;
     }
@@ -6417,7 +6741,7 @@ mod tests {
         let mut cached = CachedHitRects::default();
         cached.start_rects.push(RECT { left: 0, top: 1040, right: 48, bottom: 1080 });
         cached.taskbar_rects.push(RECT { left: 0, top: 1040, right: 1920, bottom: 1080 });
-        seq.store(HookRectSnapshot::from_cached(&cached, &[], &[]));
+        seq.store(HookRectSnapshot::from_cached(&cached, &[], &[], &[], &[]));
         let snap = seq.try_read().expect("seqlock readable");
         assert!(snap.start.contains(POINT { x: 10, y: 1060 }));
         assert!(!snap.start.contains(POINT { x: 200, y: 1060 }));
@@ -6453,7 +6777,7 @@ mod tests {
         cached.volume_rects.push(RECT { left: 1780, top: 1040, right: 1810, bottom: 1080 });
         cached.clock_rects.push(RECT { left: 1840, top: 1040, right: 1910, bottom: 1080 });
         let mirror = [RECT { left: 2800, top: 1040, right: 3100, bottom: 1080 }];
-        let snap = HookRectSnapshot::from_cached(&cached, &[], &mirror);
+        let snap = HookRectSnapshot::from_cached(&cached, &[], &mirror, &[], &[]);
         assert_eq!(snap.hit_flyout(POINT { x: 1795, y: 1060 }), Some(FlyoutKind::Volume));
         assert_eq!(snap.hit_flyout(POINT { x: 1875, y: 1060 }), Some(FlyoutKind::Clock));
         assert_eq!(snap.hit_flyout(POINT { x: 960, y: 540 }), None);

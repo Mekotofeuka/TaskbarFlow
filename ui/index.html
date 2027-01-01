@@ -1543,6 +1543,34 @@
               </div>
               <div class="row">
                 <div class="row-info">
+                  <span class="row-label" data-i18n="media_ctrl_label"></span>
+                  <span class="row-hint" data-i18n="media_ctrl_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="mediaControlsEnabled" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="sleep_timer_label"></span>
+                  <span class="row-hint" data-i18n="sleep_timer_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="sleepTimerEnabled" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="sleep_pause_label"></span>
+                  <span class="row-hint" data-i18n="sleep_pause_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="sleepTimerPauseMedia" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="sleep_restore_label"></span>
+                  <span class="row-hint" data-i18n="sleep_restore_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="sleepTimerRestoreVolume" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
                   <span class="row-label" data-i18n="flyout_clock_label"></span>
                   <span class="row-hint" data-i18n="flyout_clock_hint"></span>
                 </div>
@@ -1941,6 +1969,10 @@ const I18N = {
     mic_mute_all_label: 'Глушить все микрофоны сразу', mic_mute_all_hint: 'Выключает сразу все подключённые микрофоны вместо только основного',
     bt_battery_label: 'Заряд Bluetooth-устройств', bt_battery_hint: 'Показывает заряд Bluetooth-наушников, мыши и стандартных беспроводных устройств',
     mic_hotkey_label: 'Горячая клавиша микрофона', mic_hotkey_hint: 'Например Ctrl+Alt+M или F9 (пусто = выключено; безопасно для игр)',
+    media_ctrl_label: 'Мини-плеер в окне звука', media_ctrl_hint: 'Полоска текущего трека или видео с обложкой и кнопками паузы (прячется, когда ничего не играет)',
+    sleep_timer_label: 'Таймер сна в микшере', sleep_timer_hint: 'Плавное снижение громкости перед сном на 15, 30 или 60 минут',
+    sleep_pause_label: 'Пауза плеера в конце таймера сна', sleep_pause_hint: 'Останавливает музыку и видео, когда громкость доходит до нуля',
+    sleep_restore_label: 'Возвращать громкость после паузы', sleep_restore_hint: 'Восстанавливает прежнюю громкость после паузы, чтобы утром не крутить её вручную',
     flyout_clock_label: 'Часы и календарь', flyout_clock_hint: 'Живые часы с секундами и календарь по месяцам',
     flyout_net_label: 'Сеть и трафик RX/TX', flyout_net_hint: 'Адаптеры, IP-адреса и скорость приёма/отдачи в реальном времени',
     flyout_tray_label: 'Скрытый трей (^)', flyout_tray_hint: 'Сетка скрытых иконок трея в стиле панели',
@@ -2073,6 +2105,10 @@ const I18N = {
     mic_mute_all_label: 'Mute all microphones together', mic_mute_all_hint: 'Mutes every active microphone at once instead of only the default device',
     bt_battery_label: 'Bluetooth device battery', bt_battery_hint: 'Shows battery level for Bluetooth headphones, mice, and standard HID devices',
     mic_hotkey_label: 'Microphone mute hotkey', mic_hotkey_hint: 'E.g. Ctrl+Alt+M or F9 (leave blank to disable; anti-cheat safe)',
+    media_ctrl_label: 'Mini media player in Volume', media_ctrl_hint: 'Compact strip with track artwork and playback controls (hides when nothing is playing)',
+    sleep_timer_label: 'Sleep timer in Mixer', sleep_timer_hint: 'Gradual volume fade-out for 15, 30, or 60 minutes',
+    sleep_pause_label: 'Pause media when sleep timer ends', sleep_pause_hint: 'Pauses active music and video once volume reaches zero',
+    sleep_restore_label: 'Restore volume after pausing', sleep_restore_hint: 'Brings your original volume back after media is paused',
     flyout_clock_label: 'Clock & calendar', flyout_clock_hint: 'Live seconds clock and scrollable monthly calendar',
     flyout_net_label: 'Network & live RX/TX', flyout_net_hint: 'Active adapters, IP addresses, and live throughput',
     flyout_tray_label: 'Hidden tray overflow (^)', flyout_tray_hint: 'Glass grid of hidden notification icons',
@@ -3647,6 +3683,10 @@ function hydrateControls() {
   setChk('micMuteAll', cfg.mic_mute_all ?? false);
   setChk('btBatteryEnabled', cfg.bt_battery_enabled ?? true);
   setVal('micHotkey', cfg.mic_hotkey ?? '');
+  setChk('mediaControlsEnabled', cfg.media_controls_enabled ?? true);
+  setChk('sleepTimerEnabled', cfg.sleep_timer_enabled ?? true);
+  setChk('sleepTimerPauseMedia', cfg.sleep_timer_pause_media ?? true);
+  setChk('sleepTimerRestoreVolume', cfg.sleep_timer_restore_volume ?? true);
   setChk('flyoutClock', cfg.flyout_clock ?? true);
   setChk('flyoutNetwork', cfg.flyout_network ?? true);
   setChk('flyoutTrayOverflow', cfg.flyout_tray_overflow ?? true);
@@ -3931,6 +3971,10 @@ function bindEvents() {
       scheduleSave();
     });
   }
+  bindCheck('mediaControlsEnabled', 'media_controls_enabled');
+  bindCheck('sleepTimerEnabled', 'sleep_timer_enabled');
+  bindCheck('sleepTimerPauseMedia', 'sleep_timer_pause_media');
+  bindCheck('sleepTimerRestoreVolume', 'sleep_timer_restore_volume');
   bindCheck('flyoutClock', 'flyout_clock');
   bindCheck('flyoutNetwork', 'flyout_network');
   bindCheck('flyoutTrayOverflow', 'flyout_tray_overflow');

@@ -538,6 +538,7 @@ pub struct MixerState {
     pub master_devices_open: bool,
     pub mic: MicState,
     pub peripherals: Vec<WirelessDeviceBattery>,
+    sleep_enabled: bool,
     apps: Vec<MixerApp>,
     expanded_route_key: Option<String>,
     policy_available: bool,
@@ -563,6 +564,7 @@ impl MixerState {
             master_devices_open: false,
             mic: MicState::default(),
             peripherals: Vec::new(),
+            sleep_enabled: cfg.sleep_timer_enabled,
             apps: Vec::new(),
             expanded_route_key: None,
             policy_available: false,
@@ -624,6 +626,7 @@ impl MixerState {
         } else {
             self.mic = MicState::default();
         }
+        self.sleep_enabled = cfg.sleep_timer_enabled;
 
         for app in &mut apps {
             if let Some(&prev) = prev_peaks.get(&app.key) {
@@ -753,6 +756,9 @@ impl MixerState {
         }
         if !self.peripherals.is_empty() {
             h += 34.0;
+        }
+        if self.sleep_enabled {
+            h += crate::flyouts::sleep_timer::SLEEP_CARD_H + 8.0;
         }
         h
     }
@@ -1043,6 +1049,22 @@ impl MixerState {
                 wf - 28.0,
                 pal,
             );
+            extra_y += 34.0;
+        }
+        let mut sleep_tip: Option<(f32, f32, f32, String)> = None;
+        if cfg.sleep_timer_enabled {
+            let snap = crate::flyouts::sleep_timer::snapshot();
+            let lay = crate::flyouts::sleep_timer::SleepCardLayout::compute(14.0, extra_y, wf - 28.0);
+            sleep_tip = crate::flyouts::sleep_timer::render_sleep_card(
+                r,
+                &snap,
+                &lay,
+                self.hover_x,
+                self.hover_y,
+                cfg.sleep_timer_pause_media,
+                pal,
+                ru,
+            );
         }
 
         // Section label above app list
@@ -1123,6 +1145,8 @@ impl MixerState {
             mic::draw_tooltip_pill(r, lx, ly, 24.0, tip, wf, pal);
         } else if let Some((mx, my, tip)) = mic_tip {
             mic::draw_tooltip_pill(r, mx, my, 28.0, &tip, wf, pal);
+        } else if let Some((sx, sy, sw, tip)) = sleep_tip {
+            mic::draw_tooltip_pill(r, sx, sy, sw, &tip, wf, pal);
         }
 
         // Scrollbar thumb when content overflows
@@ -1546,10 +1570,10 @@ impl MixerState {
             return MixerAction::Redraw;
         }
 
-        // Microphone strip
+        // Microphone strip + Sleep timer card
+        let mut extra_y = HEADER_H + self.master_section_height();
         if cfg.mic_control_enabled && self.mic.available {
-            let mic_y = HEADER_H + self.master_section_height();
-            let lay = MicStripLayout::compute(14.0, mic_y, wf - 28.0);
+            let lay = MicStripLayout::compute(14.0, extra_y, wf - 28.0);
             if yf >= lay.mute_y - 2.0
                 && yf <= lay.mute_y + lay.mute_size + 2.0
                 && xf >= lay.mute_x - 2.0
@@ -1566,6 +1590,28 @@ impl MixerState {
                 self.mic
                     .apply_slider((xf - lay.slider_x) / lay.slider_w, cfg.mic_mute_all);
                 self.drag_target = Some(MixerDragTarget::Mic);
+                return MixerAction::Redraw;
+            }
+            extra_y += MIC_STRIP_H + 8.0;
+        }
+        if cfg.bt_battery_enabled && !self.peripherals.is_empty() {
+            extra_y += 34.0;
+        }
+        if cfg.sleep_timer_enabled {
+            let lay = crate::flyouts::sleep_timer::SleepCardLayout::compute(14.0, extra_y, wf - 28.0);
+            if let Some(act) = lay.hit_test(xf, yf, crate::flyouts::sleep_timer::is_active()) {
+                match act {
+                    crate::flyouts::sleep_timer::SleepCardAction::StartMinutes(m) => {
+                        crate::flyouts::sleep_timer::start(m, cfg);
+                    }
+                    crate::flyouts::sleep_timer::SleepCardAction::ExtendMinutes(m) => {
+                        crate::flyouts::sleep_timer::extend(m);
+                    }
+                    crate::flyouts::sleep_timer::SleepCardAction::Cancel => {
+                        crate::flyouts::sleep_timer::cancel();
+                        self.refresh(cfg);
+                    }
+                }
                 return MixerAction::Redraw;
             }
         }

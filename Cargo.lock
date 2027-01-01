@@ -2041,6 +2041,7 @@ dependencies = [
  "tao",
  "toml 0.8.2",
  "windows",
+ "windows-future",
  "winresource",
  "wry",
 ]

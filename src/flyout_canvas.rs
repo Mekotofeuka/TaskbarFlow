@@ -7,13 +7,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
     ID2D1Factory, ID2D1SolidColorBrush,
 };
@@ -288,7 +291,7 @@ type SizedIcon = (u32, Option<(ID2D1Bitmap, f32, f32)>);
 const ICON_CACHE_MAX_KEYS: usize = 128;
 
 pub struct FlyoutRenderer {
-    _d2d: ID2D1Factory,
+    d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
     wic: IWICImagingFactory,
     rt: ID2D1DCRenderTarget,
@@ -310,6 +313,7 @@ pub struct FlyoutRenderer {
     icon_cache: HashMap<String, (u64, Vec<SizedIcon>)>,
     icon_lru_tick: u64,
     icon_loader: IconLoader,
+    media_art_cache: Option<(u64, ID2D1Bitmap)>,
 }
 
 impl FlyoutRenderer {
@@ -345,7 +349,7 @@ impl FlyoutRenderer {
             let f_clock = make_font(&dwrite, 34.0, DWRITE_FONT_WEIGHT_LIGHT)?;
 
             Ok(Self {
-                _d2d: d2d,
+                d2d,
                 _dwrite: dwrite,
                 wic,
                 rt,
@@ -367,6 +371,7 @@ impl FlyoutRenderer {
                 icon_cache: HashMap::new(),
                 icon_lru_tick: 0,
                 icon_loader: IconLoader::spawn(),
+                media_art_cache: None,
             })
         }
     }
@@ -399,6 +404,7 @@ impl FlyoutRenderer {
     }
 
     pub fn release_idle_surface(&mut self) {
+        self.media_art_cache = None;
         self.free_surface();
     }
 
@@ -738,6 +744,189 @@ impl FlyoutRenderer {
             p1.Y = y2;
             self.rt.DrawLine(p0, p1, &self.solid_brush, stroke_w, None);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_triangle(
+        &self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        x3: f32,
+        y3: f32,
+        color: RgbaF,
+    ) {
+        if color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.d2d.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            let pt = |x: f32, y: f32| {
+                let mut p = D2D1_ELLIPSE::default().point;
+                p.X = x;
+                p.Y = y;
+                p
+            };
+            sink.BeginFigure(pt(x1, y1), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(pt(x2, y2));
+            sink.AddLine(pt(x3, y3));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.solid_brush.SetColor(&color.to_d2d());
+                self.rt.FillGeometry(&geo, &self.solid_brush, None);
+            }
+        }
+    }
+
+    /// Draws a true transparent-cutout crescent moon using two Direct2D arcs (looks crisp on glass).
+    pub fn fill_crescent_moon(&self, cx: f32, cy: f32, r: f32, color: RgbaF) {
+        if r <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.d2d.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            // Top tip and right-bottom tip of the crescent
+            let pt = |x: f32, y: f32| {
+                let mut p = D2D1_ELLIPSE::default().point;
+                p.X = x;
+                p.Y = y;
+                p
+            };
+            let start = pt(cx + r * 0.22, cy - r * 0.94);
+            let end = pt(cx + r * 0.94, cy + r * 0.28);
+            sink.BeginFigure(start, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: end,
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_LARGE,
+            });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: start,
+                size: D2D_SIZE_F {
+                    width: r * 0.78,
+                    height: r * 0.78,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.solid_brush.SetColor(&color.to_d2d());
+                self.rt.FillGeometry(&geo, &self.solid_brush, None);
+            }
+        }
+    }
+
+    /// Draws a premultiplied BGRA square bitmap (e.g. album artwork) clipped cleanly to a rounded rect.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pbgra_rounded(
+        &mut self,
+        cache_key: u64,
+        px_size: u32,
+        pbgra: &[u8],
+        x: f32,
+        y: f32,
+        draw_size: f32,
+        radius: f32,
+    ) -> bool {
+        if px_size == 0 || pbgra.len() < (px_size * px_size * 4) as usize {
+            return false;
+        }
+        let needs_upload = self
+            .media_art_cache
+            .as_ref()
+            .is_none_or(|(k, _)| *k != cache_key);
+        if needs_upload {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let sz = D2D_SIZE_U {
+                width: px_size,
+                height: px_size,
+            };
+            let bmp = unsafe {
+                self.rt
+                    .CreateBitmap(sz, Some(pbgra.as_ptr() as *const c_void), px_size * 4, &props)
+                    .ok()
+            };
+            match bmp {
+                Some(b) => self.media_art_cache = Some((cache_key, b)),
+                None => return false,
+            }
+        }
+        let Some((_, ref bmp)) = self.media_art_cache else {
+            return false;
+        };
+        let dst = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + draw_size,
+            bottom: y + draw_size,
+        };
+        unsafe {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: dst,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            if let Ok(clip_geo) = self.d2d.CreateRoundedRectangleGeometry(&rr)
+                && let Ok(layer) = self.rt.CreateLayer(None)
+            {
+                let mut lp = D2D1_LAYER_PARAMETERS {
+                    contentBounds: dst,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(clip_geo.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Default::default(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                // Identity 3x2 matrix for maskTransform
+                lp.maskTransform.M11 = 1.0;
+                lp.maskTransform.M22 = 1.0;
+                self.rt.PushLayer(&lp, &layer);
+                self.rt.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                self.rt.PopLayer();
+                std::mem::ManuallyDrop::drop(&mut lp.geometricMask);
+                return true;
+            }
+            self.rt.DrawBitmap(
+                bmp,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
     }
 
     fn font_format(&self, font: FontKind) -> &IDWriteTextFormat {

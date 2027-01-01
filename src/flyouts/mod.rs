@@ -3,11 +3,13 @@ pub mod clock;
 pub mod context_menu;
 pub mod jump_list;
 pub mod language;
+pub mod media;
 pub mod mic;
 pub mod mixer;
 pub mod network;
 pub mod previews;
 pub mod search_index;
+pub mod sleep_timer;
 pub mod start_menu;
 pub mod text_input;
 pub mod tray_overflow;
@@ -100,6 +102,7 @@ const WM_CMD_OPEN_CONTEXT_MENU: u32 = WM_APP + 63;
 const WM_CMD_CONTEXT_MENU_READY: u32 = WM_APP + 64;
 const WM_CMD_TRAY_DRAG_DEMOTE: u32 = WM_APP + 65;
 const WM_CMD_LIVE_TRAY_CLICK: u32 = WM_APP + 66;
+const WM_CMD_MEDIA_READY: u32 = WM_APP + 67;
 
 const CTX_TAG_QUEUED: usize = 0;
 const CTX_TAG_CLOCK: usize = 1;
@@ -2223,7 +2226,11 @@ impl UiThreadState {
         let ru = cfg_snap.ui_lang == "ru";
 
         self.active = match kind {
-            FlyoutKind::Volume => ActiveFlyout::Volume(VolumeState::refresh_new(&cfg_snap)),
+            FlyoutKind::Volume => ActiveFlyout::Volume(VolumeState::refresh_new(
+                &cfg_snap,
+                self.flyout_hwnd,
+                WM_CMD_MEDIA_READY,
+            )),
             FlyoutKind::Mixer => {
                 let st = MixerState::open_fresh(&cfg_snap);
                 st.prewarm_icons(&mut self.renderer);
@@ -3917,6 +3924,22 @@ unsafe extern "system" fn flyout_wnd_proc(
             ops.execute();
             LRESULT(0)
         }
+        WM_CMD_MEDIA_READY => {
+            let _ = with_ui(|st| {
+                let cfg_snap = st.cfg();
+                if let ActiveFlyout::Volume(vol) = &mut st.active {
+                    let prev_sz = vol.desired_size(&cfg_snap);
+                    if vol.sync_media() {
+                        if vol.desired_size(&cfg_snap) != prev_sz {
+                            st.relayout_and_redraw_active();
+                        } else {
+                            st.redraw_active(255, 0);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_CMD_CONFIG => {
             let ops = with_ui(|st| {
                 st.sync_mic_hotkey();
@@ -3926,6 +3949,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                 previews::set_native_thumbnail_cloaked(previews_on);
                 let overflow_on = !cfg.paused && cfg.flyout_tray_overflow;
                 tray_overflow::set_native_overflow_cloaked(overflow_on);
+                if !cfg.sleep_timer_enabled || cfg.paused {
+                    sleep_timer::cancel();
+                }
                 if !previews_on {
                     ops = st.close_preview();
                 }
@@ -4049,10 +4075,16 @@ unsafe extern "system" fn flyout_wnd_proc(
                 previews::pulse_thumbnail_heartbeat();
                 tray_overflow::pulse_overflow_heartbeat();
                 mixer::enforce_locked_volumes_if_any(now_ms);
+                let sleep_ticked = sleep_timer::tick_if_active();
                 let _ = with_ui(|st| {
                     st.maybe_prewarm_start_icons();
                     st.maybe_check_due_reminders();
                     st.maybe_trim_idle_memory();
+                    if sleep_ticked
+                        && matches!(st.active, ActiveFlyout::Mixer(_) | ActiveFlyout::Volume(_))
+                    {
+                        st.redraw_active(255, 0);
+                    }
                 });
                 return LRESULT(0);
             }

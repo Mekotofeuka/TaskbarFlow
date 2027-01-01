@@ -1,7 +1,10 @@
 use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
 use crate::flyouts::bt_battery::{self, WirelessDeviceBattery};
+use crate::flyouts::media::{self, MEDIA_STRIP_H, MediaStripLayout, MediaWatcher};
 use crate::flyouts::mic::{self, MIC_STRIP_H, MicState, MicStripLayout};
+use crate::flyouts::sleep_timer;
+use windows::Win32::Foundation::HWND;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -43,6 +46,7 @@ pub struct VolumeState {
     pub devices_expanded: bool,
     pub mic: MicState,
     pub peripherals: Vec<WirelessDeviceBattery>,
+    pub media: Option<MediaWatcher>,
     pub drag_target: Option<DragTarget>,
     pub hover_y: i32,
     pub hover_x: i32,
@@ -56,7 +60,12 @@ pub enum DragTarget {
 }
 
 impl VolumeState {
-    pub fn refresh_new(cfg: &Config) -> Self {
+    pub fn refresh_new(cfg: &Config, notify_hwnd: HWND, media_msg: u32) -> Self {
+        let media = if cfg.media_controls_enabled {
+            Some(MediaWatcher::start(notify_hwnd, media_msg))
+        } else {
+            None
+        };
         let mut st = Self {
             master_vol: 0.5,
             master_muted: false,
@@ -64,6 +73,7 @@ impl VolumeState {
             devices_expanded: false,
             mic: MicState::default(),
             peripherals: Vec::new(),
+            media,
             drag_target: None,
             hover_x: -1,
             hover_y: -1,
@@ -71,6 +81,10 @@ impl VolumeState {
         };
         st.refresh(cfg);
         st
+    }
+
+    pub fn sync_media(&mut self) -> bool {
+        self.media.as_mut().is_some_and(MediaWatcher::sync)
     }
 
     pub fn refresh(&mut self, cfg: &Config) {
@@ -94,6 +108,11 @@ impl VolumeState {
             self.mic.refresh();
         } else {
             self.mic = MicState::default();
+        }
+        if !cfg.media_controls_enabled {
+            self.media = None;
+        } else if let Some(ref mut m) = self.media {
+            m.sync();
         }
         self.master_vol = vol;
         self.master_muted = muted;
@@ -119,8 +138,13 @@ impl VolumeState {
         if cfg.bt_battery_enabled && !self.peripherals.is_empty() {
             h += 36;
         }
+        if cfg.media_controls_enabled
+            && self.media.as_ref().and_then(MediaWatcher::current).is_some()
+        {
+            h += (MEDIA_STRIP_H as i32) + 8;
+        }
         h += 44; // Footer button
-        (FLYOUT_W, h.clamp(160, 520))
+        (FLYOUT_W, h.clamp(160, 580))
     }
 
     pub fn render(&self, r: &mut FlyoutRenderer, cfg: &Config, w: i32, h: i32) {
@@ -283,6 +307,23 @@ impl VolumeState {
 
         if cfg.bt_battery_enabled && !self.peripherals.is_empty() {
             bt_battery::render_peripherals_strip(r, &self.peripherals, 14.0, y, wf - 28.0, pal);
+            y += 36.0;
+        }
+
+        let mut media_tip: Option<(f32, f32, f32, String)> = None;
+        if cfg.media_controls_enabled
+            && let Some(m) = self.media.as_ref().and_then(MediaWatcher::current)
+        {
+            let lay = MediaStripLayout::compute(14.0, y, wf - 28.0, m.source_count);
+            media_tip = media::render_media_strip(
+                r,
+                m,
+                &lay,
+                self.hover_x,
+                self.hover_y,
+                pal,
+                ru,
+            );
         }
 
         // Footer: optional Volume Mixer button + Windows sound settings
@@ -297,15 +338,33 @@ impl VolumeState {
                 r.fill_rounded_rect(mix_x, fy, btn_w, 28.0, 8.0, pal.card_hover);
                 r.stroke_rounded_rect(mix_x, fy, btn_w, 28.0, 8.0, 1.0, pal.border);
             }
+            let sleep_snap = sleep_timer::snapshot();
+            let mix_lbl = if sleep_snap.active {
+                format!(
+                    "{} · {}",
+                    if ru { "Микшер" } else { "Mixer" },
+                    sleep_timer::format_countdown(sleep_snap.remaining_secs)
+                )
+            } else if ru {
+                "Микшер громкости".to_string()
+            } else {
+                "Volume mixer".to_string()
+            };
             r.draw_text(
-                if ru { "Микшер громкости" } else { "Volume mixer" },
+                &mix_lbl,
                 mix_x + 8.0,
                 fy,
                 btn_w - 16.0,
                 28.0,
                 FontKind::Sm,
                 TextAlign::Left,
-                if mix_hov { pal.text } else { pal.muted },
+                if sleep_snap.active {
+                    pal.accent
+                } else if mix_hov {
+                    pal.text
+                } else {
+                    pal.muted
+                },
             );
 
             let set_hov = self.hit_rect(set_x, fy, btn_w, 28.0);
@@ -343,6 +402,8 @@ impl VolumeState {
 
         if let Some((tx, ty, tip)) = mic_tip {
             mic::draw_tooltip_pill(r, tx, ty, 28.0, &tip, wf, pal);
+        } else if let Some((tx, ty, tw, tip)) = media_tip {
+            mic::draw_tooltip_pill(r, tx, ty, tw, &tip, wf, pal);
         }
     }
 
@@ -412,6 +473,22 @@ impl VolumeState {
                 self.mic
                     .apply_slider((xf - lay.slider_x) / lay.slider_w, cfg.mic_mute_all);
                 self.drag_target = Some(DragTarget::Mic);
+                return VolumeAction::Redraw;
+            }
+            cy += MIC_STRIP_H + 8.0;
+        }
+        if cfg.bt_battery_enabled && !self.peripherals.is_empty() {
+            cy += 36.0;
+        }
+
+        // Media mini-player strip
+        if cfg.media_controls_enabled
+            && let Some(ref mut watcher) = self.media
+            && let Some(snap) = watcher.current()
+        {
+            let lay = MediaStripLayout::compute(14.0, cy, wf - 28.0, snap.source_count);
+            if let Some(cmd) = lay.hit_test(xf, yf, snap) {
+                watcher.send(cmd);
                 return VolumeAction::Redraw;
             }
         }
@@ -739,7 +816,7 @@ pub(crate) fn snap_volume_and_mute(raw: f32) -> (f32, bool) {
     }
 }
 
-fn set_master_volume_and_mute(v: f32, mute: Option<bool>) {
+pub(crate) fn set_master_volume_and_mute(v: f32, mute: Option<bool>) {
     let clamped = v.clamp(0.0, 1.0);
     let cached_ok = AUDIO_CACHE.with(|c| {
         let borrow = c.borrow();
@@ -871,6 +948,7 @@ mod tests {
             devices_expanded: false,
             mic: MicState::default(),
             peripherals: Vec::new(),
+            media: None,
             drag_target: None,
             hover_x: -1,
             hover_y: -1,

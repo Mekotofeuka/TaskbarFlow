@@ -406,6 +406,110 @@ impl VolumeOsd {
         self.visible = true;
     }
 
+    pub fn show_brightness(&mut self, pct: u8, cursor_x: i32, cursor_y: i32, cfg: &Config) {
+        if self.hwnd.is_invalid() {
+            let hwnd = unsafe {
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TOPMOST
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TRANSPARENT,
+                    windows::core::w!("STATIC"),
+                    windows::core::w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            if hwnd.is_invalid() {
+                return;
+            }
+            win32_api::set_excluded_from_peek(hwnd, true);
+            self.hwnd = hwnd;
+        }
+
+        if self.renderer.is_none() {
+            let Ok(r) = FlyoutRenderer::new() else {
+                return;
+            };
+            self.renderer = Some(r);
+        }
+        let Some(r) = self.renderer.as_mut() else {
+            return;
+        };
+
+        let w = 232i32;
+        let h = 46i32;
+        let work = monitor_work_area(cursor_x, cursor_y);
+        let x = work.left + (work.right - work.left - w) / 2;
+        let y = work.bottom - h - 22;
+        let bg_buf = vec![0u8; (w * h * 4) as usize];
+
+        let is_dark = cfg.ui_theme != UiTheme::Light;
+        r.set_backdrop_luma(if is_dark { 24.0 } else { 220.0 });
+        let pal = r.palette(cfg);
+        let sun_col = RgbaF::new(1.0, 0.78, 0.32, 1.0);
+
+        if r.begin_frame(w, h, &bg_buf) {
+            let pill_bg = if is_dark {
+                RgbaF::new(0.08, 0.10, 0.14, 0.92)
+            } else {
+                RgbaF::new(0.97, 0.98, 1.0, 0.95)
+            };
+            r.fill_rounded_rect(1.0, 1.0, (w - 2) as f32, (h - 2) as f32, 14.0, pill_bg);
+            r.stroke_rounded_rect(
+                1.0,
+                1.0,
+                (w - 2) as f32,
+                (h - 2) as f32,
+                14.0,
+                1.3,
+                RgbaF::new(sun_col.r, sun_col.g, sun_col.b, 0.68),
+            );
+
+            let cy = (h as f32) * 0.5;
+            crate::flyouts::displays::draw_sun_glyph(r, 24.0, cy, 7.2, sun_col);
+
+            let bar_x = 46.0f32;
+            let bar_w = 122.0f32;
+            let bar_h = 6.0f32;
+            let bar_y = cy - bar_h * 0.5;
+            r.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 3.0, pal.track_bg);
+
+            let fill_w = (bar_w * (f32::from(pct.min(100)) / 100.0)).clamp(0.0, bar_w);
+            if fill_w > 1.0 {
+                r.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, 3.0, sun_col);
+            }
+
+            r.draw_text(
+                &format!("{}%", pct.min(100)),
+                bar_x + bar_w + 8.0,
+                0.0,
+                48.0,
+                h as f32,
+                FontKind::BodyBold,
+                TextAlign::Right,
+                pal.text,
+            );
+
+            r.end_and_present(self.hwnd, x, y, 255);
+        }
+
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.visible = true;
+    }
+
     pub fn hide(&mut self) {
         if !self.hwnd.is_invalid() {
             unsafe {

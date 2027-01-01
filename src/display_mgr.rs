@@ -728,6 +728,11 @@ fn apply_topology_raw(mode: &str) -> Result<(), String> {
     }
 }
 
+/// Immediately switches display topology like Win+P (used by the Displays quick flyout).
+pub fn apply_topology_direct(mode: &str) -> Result<(), String> {
+    apply_topology_raw(mode)
+}
+
 fn spawn_failsafe_watchdog(expected_gen: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(12));

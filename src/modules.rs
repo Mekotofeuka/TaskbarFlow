@@ -45,6 +45,7 @@ pub fn needs_flyouts(cfg: &Config) -> bool {
     !cfg.paused
         && (cfg.flyout_volume
             || cfg.flyout_mixer
+            || cfg.flyout_displays
             || (cfg.mic_control_enabled && !cfg.mic_hotkey.is_empty())
             || cfg.wheel_volume_mode != "off"
             || cfg.middle_click_mute_volume
@@ -393,12 +394,16 @@ pub fn describe_modules(cfg: &Config, daemon_running: bool) -> Vec<ModuleStatus>
         ),
         m(
             "display_brightness",
-            ModuleStage::Planned,
-            false,
-            false,
-            &[],
-            "Hardware external monitor brightness & Displays quick flyout (planned)",
-            "Аппаратная яркость внешних мониторов и шторка «Экраны» (в планах)",
+            ModuleStage::Available,
+            cfg.flyout_displays,
+            active(cfg.flyout_displays),
+            &[
+                "flyout_displays",
+                "displays_link_all",
+                "displays_wheel_step",
+            ],
+            "Hardware external monitor brightness (DDC/CI, HDR, laptop LCD, software fallback), Displays flyout, Night Light & Keep Screen On",
+            "Аппаратная яркость мониторов, шторка «Экраны» (яркость, Ночной свет, режим экранов и «Не гасить экран»)",
         ),
         m(
             "mini_monitor",
@@ -433,6 +438,7 @@ mod tests {
             mirror_tray_to_secondary: false,
             flyout_volume: false,
             flyout_mixer: false,
+            flyout_displays: false,
             mic_control_enabled: false,
             mic_hotkey: String::new(),
             bt_battery_enabled: false,

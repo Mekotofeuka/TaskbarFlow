@@ -113,6 +113,9 @@ pub struct Config {
 
     pub flyout_volume: bool,
     pub flyout_mixer: bool,
+    pub flyout_displays: bool,
+    pub displays_link_all: bool,
+    pub displays_wheel_step: u8,
     pub mic_control_enabled: bool,
     pub mic_mute_all: bool,
     pub mic_hotkey: String,
@@ -190,6 +193,9 @@ impl Default for Config {
 
             flyout_volume: true,
             flyout_mixer: true,
+            flyout_displays: true,
+            displays_link_all: false,
+            displays_wheel_step: 5,
             mic_control_enabled: true,
             mic_mute_all: false,
             mic_hotkey: String::new(),
@@ -268,6 +274,7 @@ impl Config {
         self.flyout_rounding = self.flyout_rounding.clamp(0, 32);
         self.flyout_preview_delay_ms = self.flyout_preview_delay_ms.clamp(0, 1000);
         self.wheel_volume_step = self.wheel_volume_step.clamp(1, 10);
+        self.displays_wheel_step = self.displays_wheel_step.clamp(1, 25);
         if !matches!(
             self.wheel_volume_mode.as_str(),
             "volume_icon" | "taskbar_empty" | "off"

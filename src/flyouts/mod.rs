@@ -1,6 +1,8 @@
+pub mod brightness;
 pub mod bt_battery;
 pub mod clock;
 pub mod context_menu;
+pub mod displays;
 pub mod jump_list;
 pub mod language;
 pub mod media;
@@ -21,6 +23,7 @@ use crate::engine::EngineCommand;
 use crate::flyout_canvas::{FlyoutRenderer, WM_CMD_ICONS_READY};
 use crate::liquid_glass::{self, FlyoutBackdropCache};
 use crate::win32_api;
+use crate::flyouts::displays::{DisplaysAction, DisplaysState};
 use clock::{ClockAction, ClockState};
 use context_menu::{ContextMenuAction, ContextMenuRow, ContextMenuState};
 use language::LanguageState;
@@ -108,6 +111,8 @@ const WM_CMD_MEDIA_READY: u32 = WM_APP + 67;
 const WM_CMD_WHEEL_VOLUME: u32 = WM_APP + 68;
 const WM_CMD_MIDDLE_MUTE_VOLUME: u32 = WM_APP + 69;
 const WM_CMD_SHOW_VOL_OSD: u32 = WM_APP + 70;
+const WM_CMD_DISPLAYS_READY: u32 = WM_APP + 71;
+const WM_CMD_WHEEL_BRIGHTNESS: u32 = WM_APP + 72;
 
 const CTX_TAG_QUEUED: usize = 0;
 const CTX_TAG_CLOCK: usize = 1;
@@ -158,12 +163,14 @@ const FLAG_MIXER: u32 = 1 << 8;
 const FLAG_WHEEL_VOL_ICON: u32 = 1 << 9;
 const FLAG_WHEEL_TASKBAR_EMPTY: u32 = 1 << 10;
 const FLAG_MID_MUTE_VOL: u32 = 1 << 11;
+const FLAG_DISPLAYS: u32 = 1 << 12;
 
 fn pack_enabled_flags(cfg: &Config) -> u32 {
     let mut f = 0u32;
     if cfg.paused { f |= FLAG_PAUSED; }
     if cfg.flyout_volume { f |= FLAG_VOLUME; }
     if cfg.flyout_mixer { f |= FLAG_MIXER; }
+    if cfg.flyout_displays { f |= FLAG_DISPLAYS; }
     if cfg.flyout_clock { f |= FLAG_CLOCK; }
     if cfg.flyout_network { f |= FLAG_NETWORK; }
     if cfg.flyout_tray_overflow { f |= FLAG_OVERFLOW; }
@@ -185,6 +192,7 @@ fn kind_flag(kind: FlyoutKind) -> u32 {
     match kind {
         FlyoutKind::Volume => FLAG_VOLUME,
         FlyoutKind::Mixer => FLAG_MIXER,
+        FlyoutKind::Displays => FLAG_DISPLAYS,
         FlyoutKind::Clock => FLAG_CLOCK,
         FlyoutKind::Network => FLAG_NETWORK,
         FlyoutKind::TrayOverflow => FLAG_OVERFLOW,
@@ -296,6 +304,8 @@ struct HookRectSnapshot {
     chevron: RectSlot,
     volume: RectSlot,
     mirror_volume: RectSlot,
+    displays_icon: RectSlot,
+    mirror_displays_icon: RectSlot,
     network: RectSlot,
     language: RectSlot,
     notify: RectSlot,
@@ -311,6 +321,8 @@ impl HookRectSnapshot {
         multi_rects: &[RECT],
         mirror_rects: &[RECT],
         mirror_volume_rects: &[RECT],
+        displays_icon_rects: &[RECT],
+        mirror_displays_icon_rects: &[RECT],
         empty_taskbar_rects: &[RECT],
     ) -> Self {
         Self {
@@ -319,6 +331,8 @@ impl HookRectSnapshot {
             chevron: RectSlot::from_slice(&c.chevron_rects),
             volume: RectSlot::from_slice(&c.volume_rects),
             mirror_volume: RectSlot::from_slice(mirror_volume_rects),
+            displays_icon: RectSlot::from_slice(displays_icon_rects),
+            mirror_displays_icon: RectSlot::from_slice(mirror_displays_icon_rects),
             network: RectSlot::from_slice(&c.network_rects),
             language: RectSlot::from_slice(&c.language_rects),
             notify: RectSlot::from_slice(&c.notify_rects),
@@ -410,6 +424,7 @@ pub enum FlyoutKind {
     StartMenu = 5,
     Language = 6,
     Mixer = 7,
+    Displays = 8,
 }
 
 impl FlyoutKind {
@@ -422,6 +437,7 @@ impl FlyoutKind {
             5 => Some(Self::StartMenu),
             6 => Some(Self::Language),
             7 => Some(Self::Mixer),
+            8 => Some(Self::Displays),
             _ => None,
         }
     }
@@ -430,6 +446,7 @@ impl FlyoutKind {
         match name.trim().to_ascii_lowercase().as_str() {
             "volume" | "audio" => Some(Self::Volume),
             "mixer" | "volume_mixer" | "app_mixer" => Some(Self::Mixer),
+            "displays" | "display" | "brightness" | "screen" | "screens" => Some(Self::Displays),
             "clock" | "calendar" => Some(Self::Clock),
             "network" | "net" => Some(Self::Network),
             "tray_overflow" | "overflow" | "chevron" => Some(Self::TrayOverflow),
@@ -970,6 +987,12 @@ impl FlyoutHandle {
                 FlyoutKind::Clock => r.clock_rects.first(),
                 FlyoutKind::TrayOverflow => r.chevron_rects.first(),
                 FlyoutKind::Volume | FlyoutKind::Mixer => r.volume_rects.first(),
+                FlyoutKind::Displays => {
+                    if let Some(rc) = crate::ipc_tray::displays_tray_icon_rect() {
+                        return ((rc.left + rc.right) / 2, rc.top);
+                    }
+                    r.volume_rects.first().or_else(|| r.notify_rects.first())
+                }
                 FlyoutKind::Network => r.network_rects.first(),
                 FlyoutKind::Language => r.language_rects.first(),
             };
@@ -1439,6 +1462,7 @@ enum ActiveFlyout {
     None,
     Volume(VolumeState),
     Mixer(MixerState),
+    Displays(DisplaysState),
     Clock(ClockState),
     Network(NetworkState),
     TrayOverflow(TrayOverflowState),
@@ -1453,6 +1477,7 @@ impl ActiveFlyout {
             Self::None | Self::ContextMenu(_) => None,
             Self::Volume(_) => Some(FlyoutKind::Volume),
             Self::Mixer(_) => Some(FlyoutKind::Mixer),
+            Self::Displays(_) => Some(FlyoutKind::Displays),
             Self::Clock(_) => Some(FlyoutKind::Clock),
             Self::Network(_) => Some(FlyoutKind::Network),
             Self::TrayOverflow(_) => Some(FlyoutKind::TrayOverflow),
@@ -2025,6 +2050,27 @@ fn persist_start_prefs(shared: &Arc<SharedFlyoutState>, view: &str, sort: &str) 
     }
 }
 
+fn persist_displays_prefs(
+    shared: &Arc<SharedFlyoutState>,
+    link_all: bool,
+    night_enabled: bool,
+    night_warmth: u32,
+) {
+    let snap = if let Ok(mut g) = shared.cfg.write() {
+        g.displays_link_all = link_all;
+        g.night_light_enabled = night_enabled;
+        g.night_light_warmth = night_warmth.min(100);
+        Some(g.clone())
+    } else {
+        None
+    };
+    if let Some(cfg) = snap {
+        std::thread::spawn(move || {
+            let _ = cfg.save(&Config::config_path());
+        });
+    }
+}
+
 impl UiThreadState {
     fn cfg(&self) -> Config {
         self.shared.cfg.read().map(|g| g.clone()).unwrap_or_default()
@@ -2440,6 +2486,11 @@ impl UiThreadState {
                 st.prewarm_icons(&mut self.renderer);
                 ActiveFlyout::Mixer(st)
             }
+            FlyoutKind::Displays => ActiveFlyout::Displays(DisplaysState::open_fresh(
+                &cfg_snap,
+                self.flyout_hwnd,
+                WM_CMD_DISPLAYS_READY,
+            )),
             FlyoutKind::Clock => ActiveFlyout::Clock(ClockState::new()),
             FlyoutKind::Network => ActiveFlyout::Network(NetworkState::refresh_new()),
             FlyoutKind::TrayOverflow => {
@@ -2504,6 +2555,7 @@ impl UiThreadState {
                 | FlyoutKind::Network
                 | FlyoutKind::Volume
                 | FlyoutKind::Mixer
+                | FlyoutKind::Displays
                 | FlyoutKind::TrayOverflow
         ) {
             ops.start_live_timer = Some(self.flyout_hwnd);
@@ -2966,6 +3018,7 @@ impl UiThreadState {
         let (w, h) = match &self.active {
             ActiveFlyout::Volume(s) => s.desired_size(&cfg_snap),
             ActiveFlyout::Mixer(s) => s.desired_size(),
+            ActiveFlyout::Displays(s) => s.desired_size(&cfg_snap),
             ActiveFlyout::Clock(s) => s.desired_size(),
             ActiveFlyout::Network(s) => s.desired_size(),
             ActiveFlyout::TrayOverflow(s) => s.desired_size(),
@@ -3157,6 +3210,7 @@ impl UiThreadState {
         match &self.active {
             ActiveFlyout::Volume(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::Mixer(s) => s.render(&mut self.renderer, &cfg, w, h),
+            ActiveFlyout::Displays(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::Clock(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::Network(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::TrayOverflow(s) => s.render(&mut self.renderer, &cfg, w, h),
@@ -4190,6 +4244,54 @@ unsafe extern "system" fn flyout_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_CMD_DISPLAYS_READY => {
+            let _ = with_ui(|st| {
+                let cfg_snap = st.cfg();
+                if let ActiveFlyout::Displays(disp) = &mut st.active {
+                    let prev_sz = disp.desired_size(&cfg_snap);
+                    let _ = disp.sync_from_probe();
+                    if disp.desired_size(&cfg_snap) != prev_sz {
+                        st.relayout_and_redraw_active();
+                    } else {
+                        st.redraw_active(255, 0);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CMD_WHEEL_BRIGHTNESS => {
+            let delta = (wparam.0 as u16 as i16) as i32;
+            let (cx, cy) = unpack_xy(lparam);
+            let show_timer = with_ui(|st| {
+                let cfg = st.cfg();
+                if cfg.paused || !cfg.flyout_displays {
+                    return false;
+                }
+                let ticks = st.wheel_acc.push(delta);
+                if ticks == 0 {
+                    return false;
+                }
+                let Some((avg_pct, _)) =
+                    brightness::apply_wheel_brightness_ticks(ticks, cfg.displays_wheel_step)
+                else {
+                    return false;
+                };
+                if let ActiveFlyout::Displays(disp) = &mut st.active {
+                    let _ = disp.sync_from_probe();
+                    st.redraw_active(255, 0);
+                    return false;
+                }
+                st.volume_osd.show_brightness(avg_pct, cx, cy, &cfg);
+                true
+            })
+            .unwrap_or(false);
+            if show_timer {
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_VOL_OSD, wheel_volume::OSD_HIDE_MS, None);
+                }
+            }
+            LRESULT(0)
+        }
         WM_CMD_WHEEL_VOLUME => {
             let delta = (wparam.0 as u16 as i16) as i32;
             let (cx, cy) = unpack_xy(lparam);
@@ -4501,6 +4603,16 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 st.redraw_active(255, 0);
                             }
                         }
+                        ActiveFlyout::Displays(disp) => {
+                            let prev_sz = disp.desired_size(&cfg_snap);
+                            if disp.sync_live_tick() {
+                                if disp.desired_size(&cfg_snap) != prev_sz {
+                                    st.relayout_and_redraw_active();
+                                } else {
+                                    st.redraw_active(255, 0);
+                                }
+                            }
+                        }
                         ActiveFlyout::TrayOverflow(ov) => {
                             let prev_sz = ov.desired_size();
                             if ov.refresh_live() {
@@ -4582,6 +4694,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let changed = match &mut st.active {
                     ActiveFlyout::Volume(s) => s.on_mouse_move(x, y, w, &cfg_snap),
                     ActiveFlyout::Mixer(s) => s.on_mouse_move(x, y, w, h, &cfg_snap),
+                    ActiveFlyout::Displays(s) => s.on_mouse_move(x as f32, y as f32, w, h),
                     ActiveFlyout::Clock(s) => {
                         let c = s.on_mouse_move(x, y, w, ru);
                         if s.desired_size().1 != h {
@@ -4719,6 +4832,29 @@ unsafe extern "system" fn flyout_wnd_proc(
                         MixerAction::Close => return st.close_flyout(),
                         MixerAction::None => {}
                     },
+                    ActiveFlyout::Displays(s) if !right => {
+                        match s.on_mouse_down(x as f32, y as f32, w, h) {
+                            DisplaysAction::Redraw => {
+                                st.shared.flyout_captured.store(true, Ordering::Release);
+                                ops.set_capture = Some(hwnd);
+                                st.redraw_active(255, 0);
+                            }
+                            DisplaysAction::ResizeAndRedraw => {
+                                let (la, ne, nw) = (s.link_all, s.night_enabled, s.night_warmth);
+                                persist_displays_prefs(&st.shared, la, ne, nw);
+                                st.relayout_and_redraw_active();
+                            }
+                            DisplaysAction::PersistPrefs {
+                                link_all,
+                                night_enabled,
+                                night_warmth,
+                            } => {
+                                persist_displays_prefs(&st.shared, link_all, night_enabled, night_warmth);
+                                st.redraw_active(255, 0);
+                            }
+                            DisplaysAction::None => {}
+                        }
+                    }
                     ActiveFlyout::Clock(s) => {
                         match s.on_mouse_down(x, y, w, right, dbl, shift, ru) {
                             ClockAction::Redraw => {
@@ -4875,6 +5011,20 @@ unsafe extern "system" fn flyout_wnd_proc(
                         ops.release_capture = true;
                         st.redraw_active(255, 0);
                     }
+                    ActiveFlyout::Displays(s) => {
+                        let act = s.on_mouse_up();
+                        st.shared.flyout_captured.store(false, Ordering::Release);
+                        ops.release_capture = true;
+                        if let DisplaysAction::PersistPrefs {
+                            link_all,
+                            night_enabled,
+                            night_warmth,
+                        } = act
+                        {
+                            persist_displays_prefs(&st.shared, link_all, night_enabled, night_warmth);
+                        }
+                        st.redraw_active(255, 0);
+                    }
                     ActiveFlyout::Clock(s) => {
                         if matches!(s.on_mouse_up(), ClockAction::ResizeRedraw) {
                             st.shared.flyout_captured.store(false, Ordering::Release);
@@ -5024,6 +5174,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let w = st.active_rect.right - st.active_rect.left;
                 let lx = sx - st.active_rect.left;
                 let ly = sy - st.active_rect.top;
+                let disp_step = st.cfg().displays_wheel_step;
                 match &mut st.active {
                     ActiveFlyout::Volume(s) => {
                         s.on_wheel(delta);
@@ -5032,6 +5183,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                     ActiveFlyout::Mixer(s) => {
                         let h = st.active_rect.bottom - st.active_rect.top;
                         if s.on_wheel(delta, ly, h) {
+                            st.redraw_active(255, 0);
+                        }
+                    }
+                    ActiveFlyout::Displays(s) => {
+                        if s.on_wheel(lx as f32, ly as f32, w, delta, disp_step) {
                             st.redraw_active(255, 0);
                         }
                     }
@@ -5803,6 +5959,35 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
             let flags = shared.enabled_flags.load(Ordering::Acquire);
             if (flags & FLAG_PAUSED) == 0
+                && (flags & FLAG_DISPLAYS) != 0
+                && unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) >= 0 }
+                && let Some(snap) = shared.hook_rects.try_read()
+            {
+                let on_primary_disp = snap.displays_icon.contains(pt)
+                    && previews::is_point_on_taskbar_surface(pt.x, pt.y);
+                let on_mirror_disp = !on_primary_disp
+                    && snap.mirror_displays_icon.contains(pt)
+                    && previews::is_point_on_mirror_surface(pt.x, pt.y);
+                if on_primary_disp || on_mirror_disp {
+                    let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                    if !hwnd.is_invalid() {
+                        let delta_u16 = (ms.mouseData >> 16) as u16;
+                        let lp = (((pt.y as i16 as u16) as usize) << 16)
+                            | ((pt.x as i16 as u16) as usize);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_CMD_WHEEL_BRIGHTNESS,
+                                WPARAM(delta_u16 as usize),
+                                LPARAM(lp as isize),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            }
+
+            if (flags & FLAG_PAUSED) == 0
                 && (flags & FLAG_WHEEL_VOL_ICON) != 0
                 && unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) >= 0 }
                 && let Some(snap) = shared.hook_rects.try_read()
@@ -6528,6 +6713,11 @@ fn refresh_hit_rects(shared: &SharedFlyoutState) {
     let mirror_rects: Vec<RECT> = mirror_mappings.iter().map(|&(_, dst)| dst).collect();
     let mirror_volume_rects =
         wheel_volume::project_volume_rects_to_mirrors(&cached.volume_rects, &mirror_mappings);
+    let displays_icon_rects: Vec<RECT> = crate::ipc_tray::displays_tray_icon_rect()
+        .into_iter()
+        .collect();
+    let mirror_displays_icon_rects =
+        wheel_volume::project_volume_rects_to_mirrors(&displays_icon_rects, &mirror_mappings);
     blocked_rects.extend(cached.taskbar_buttons.iter().map(|b| b.rect));
     blocked_rects.extend(cached.notify_rects.iter().copied());
     blocked_rects.extend(cached.clock_rects.iter().copied());
@@ -6540,6 +6730,8 @@ fn refresh_hit_rects(shared: &SharedFlyoutState) {
         &multi_rects,
         &mirror_rects,
         &mirror_volume_rects,
+        &displays_icon_rects,
+        &mirror_displays_icon_rects,
         &empty_taskbar_rects,
     ));
     if let Ok(mut g) = shared.rects.write() {
@@ -6741,7 +6933,7 @@ mod tests {
         let mut cached = CachedHitRects::default();
         cached.start_rects.push(RECT { left: 0, top: 1040, right: 48, bottom: 1080 });
         cached.taskbar_rects.push(RECT { left: 0, top: 1040, right: 1920, bottom: 1080 });
-        seq.store(HookRectSnapshot::from_cached(&cached, &[], &[], &[], &[]));
+        seq.store(HookRectSnapshot::from_cached(&cached, &[], &[], &[], &[], &[], &[]));
         let snap = seq.try_read().expect("seqlock readable");
         assert!(snap.start.contains(POINT { x: 10, y: 1060 }));
         assert!(!snap.start.contains(POINT { x: 200, y: 1060 }));
@@ -6777,7 +6969,7 @@ mod tests {
         cached.volume_rects.push(RECT { left: 1780, top: 1040, right: 1810, bottom: 1080 });
         cached.clock_rects.push(RECT { left: 1840, top: 1040, right: 1910, bottom: 1080 });
         let mirror = [RECT { left: 2800, top: 1040, right: 3100, bottom: 1080 }];
-        let snap = HookRectSnapshot::from_cached(&cached, &[], &mirror, &[], &[]);
+        let snap = HookRectSnapshot::from_cached(&cached, &[], &mirror, &[], &[], &[], &[]);
         assert_eq!(snap.hit_flyout(POINT { x: 1795, y: 1060 }), Some(FlyoutKind::Volume));
         assert_eq!(snap.hit_flyout(POINT { x: 1875, y: 1060 }), Some(FlyoutKind::Clock));
         assert_eq!(snap.hit_flyout(POINT { x: 960, y: 540 }), None);

@@ -1515,6 +1515,20 @@
               </div>
               <div class="row">
                 <div class="row-info">
+                  <span class="row-label" data-i18n="flyout_displays_label"></span>
+                  <span class="row-hint" data-i18n="flyout_displays_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="flyoutDisplays" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="displays_link_label"></span>
+                  <span class="row-hint" data-i18n="displays_link_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="displaysLinkAll" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
                   <span class="row-label" data-i18n="mic_ctrl_label"></span>
                   <span class="row-hint" data-i18n="mic_ctrl_hint"></span>
                 </div>
@@ -1631,6 +1645,7 @@
               </div>
               <div class="fps-pills" id="flyoutTestPills" role="group">
                 <button class="fps-pill" data-flyout="volume" type="button" data-i18n="flyout_btn_vol"></button>
+                <button class="fps-pill" data-flyout="displays" type="button" data-i18n="flyout_btn_displays"></button>
                 <button class="fps-pill" data-flyout="clock" type="button" data-i18n="flyout_btn_clock"></button>
                 <button class="fps-pill" data-flyout="network" type="button" data-i18n="flyout_btn_net"></button>
                 <button class="fps-pill" data-flyout="overflow" type="button" data-i18n="flyout_btn_tray"></button>
@@ -2009,6 +2024,8 @@ const I18N = {
     flyouts_card_desc: 'Собственные стеклянные окна без правки файлов Windows. Shift+клик всегда открывает родное окно системы',
     flyout_vol_label: 'Окно громкости', flyout_vol_hint: 'Общая громкость, выбор устройства вывода и быстрый переход в микшер',
     flyout_mixer_label: 'Свой микшер громкости', flyout_mixer_hint: 'Отдельный микшер с выбором наушников/колонок на программу и фиксацией уровня',
+    flyout_displays_label: 'Шторка «Экраны» и яркость', flyout_displays_hint: 'Значок-солнышко в трее: аппаратная яркость мониторов, Ночной свет, режим экранов и «Не гасить экран»',
+    displays_link_label: 'Связать яркость всех мониторов', displays_link_hint: 'Ползунок двигает все экраны сразу с сохранением разницы между ними',
     mic_ctrl_label: 'Микрофон в окне звука', mic_ctrl_hint: 'Быстрый мьют, ползунок и живой индикатор голоса в окне звука и микшере',
     mic_mute_all_label: 'Глушить все микрофоны сразу', mic_mute_all_hint: 'Выключает сразу все подключённые микрофоны вместо только основного',
     bt_battery_label: 'Заряд Bluetooth-устройств', bt_battery_hint: 'Показывает заряд Bluetooth-наушников, мыши и стандартных беспроводных устройств',
@@ -2025,7 +2042,7 @@ const I18N = {
     flyout_prev_label: 'Живые DWM-превью окон', flyout_prev_hint: 'Аппаратные миниатюры окон при наведении на иконки панели',
     flyout_rounding_label: 'Скругление флайаутов', flyout_delay_label: 'Задержка превью окон',
     flyout_test_label: 'Быстрая проверка окон', flyout_test_hint: 'Открывает выбранный флайаут прямо сейчас',
-    flyout_btn_vol: 'Громкость', flyout_btn_clock: 'Часы', flyout_btn_net: 'Сеть',
+    flyout_btn_vol: 'Громкость', flyout_btn_displays: 'Экраны', flyout_btn_clock: 'Часы', flyout_btn_net: 'Сеть',
     flyout_btn_tray: 'Трей', flyout_btn_lang: 'Язык', flyout_btn_start: 'Пуск', flyout_btn_prev: 'Превью',
     wheel_card_title: 'Колёсико громкости и средний клик',
     wheel_card_desc: 'Быстрая регулировка звука колёсиком мыши без лишнего «динь» и удобные действия средней кнопкой',
@@ -2156,6 +2173,8 @@ const I18N = {
     flyouts_card_desc: 'Native glass flyouts without modifying Windows files. Hold Shift+click to open native Windows flyouts anytime',
     flyout_vol_label: 'Volume flyout', flyout_vol_hint: 'Master volume, output device switcher, and quick link to mixer',
     flyout_mixer_label: 'Custom volume mixer', flyout_mixer_hint: 'Per-app volume mixer with output device routing, live meters, and volume lock',
+    flyout_displays_label: 'Displays & brightness flyout', flyout_displays_hint: 'Sun icon in tray: hardware monitor brightness, Night Light, multi-screen mode, and Keep Screen On',
+    displays_link_label: 'Link all monitors brightness', displays_link_hint: 'Adjusts every display together while preserving relative differences',
     mic_ctrl_label: 'Microphone in sound flyouts', mic_ctrl_hint: 'Quick mute, slider, and live voice level inside Volume and Mixer',
     mic_mute_all_label: 'Mute all microphones together', mic_mute_all_hint: 'Mutes every active microphone at once instead of only the default device',
     bt_battery_label: 'Bluetooth device battery', bt_battery_hint: 'Shows battery level for Bluetooth headphones, mice, and standard HID devices',
@@ -2172,7 +2191,7 @@ const I18N = {
     flyout_prev_label: 'Live DWM window previews', flyout_prev_hint: 'Hardware thumbnails when hovering taskbar app buttons',
     flyout_rounding_label: 'Flyout corner radius', flyout_delay_label: 'Preview hover delay',
     flyout_test_label: 'Quick preview', flyout_test_hint: 'Opens the selected flyout immediately',
-    flyout_btn_vol: 'Volume', flyout_btn_clock: 'Clock', flyout_btn_net: 'Network',
+    flyout_btn_vol: 'Volume', flyout_btn_displays: 'Displays', flyout_btn_clock: 'Clock', flyout_btn_net: 'Network',
     flyout_btn_tray: 'Tray', flyout_btn_lang: 'Language', flyout_btn_start: 'Start', flyout_btn_prev: 'Preview',
     wheel_card_title: 'Mouse wheel volume & middle-click',
     wheel_card_desc: 'Silent scroll volume control with a glass level capsule and intuitive middle-click actions',
@@ -3761,6 +3780,8 @@ function hydrateControls() {
   setVal('nightLightBrightness', cfg.night_light_brightness ?? 100);
   setChk('flyoutVolume', cfg.flyout_volume ?? true);
   setChk('flyoutMixer', cfg.flyout_mixer ?? true);
+  setChk('flyoutDisplays', cfg.flyout_displays ?? true);
+  setChk('displaysLinkAll', cfg.displays_link_all ?? false);
   setChk('micControlEnabled', cfg.mic_control_enabled ?? true);
   setChk('micMuteAll', cfg.mic_mute_all ?? false);
   setChk('btBatteryEnabled', cfg.bt_battery_enabled ?? true);
@@ -4045,6 +4066,8 @@ function bindEvents() {
   bindCheck('showTrayIcon', 'show_tray_icon');
   bindCheck('flyoutVolume', 'flyout_volume');
   bindCheck('flyoutMixer', 'flyout_mixer');
+  bindCheck('flyoutDisplays', 'flyout_displays');
+  bindCheck('displaysLinkAll', 'displays_link_all');
   bindCheck('micControlEnabled', 'mic_control_enabled');
   bindCheck('micMuteAll', 'mic_mute_all');
   bindCheck('btBatteryEnabled', 'bt_battery_enabled');

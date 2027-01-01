@@ -43,6 +43,9 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
             | "--get"
             | "--set"
             | "--recheck-os"
+            | "--displays"
+            | "--set-brightness"
+            | "--keep-awake"
     );
     if !is_cli {
         return None;
@@ -87,6 +90,9 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
         "--schema" => handle_schema(wants_json),
         "--get" => handle_get(args, config_path, wants_json),
         "--set" => handle_set(args, config_path, wants_json),
+        "--displays" => handle_displays_info(config_path, wants_json),
+        "--set-brightness" => handle_set_brightness(args, wants_json),
+        "--keep-awake" => handle_keep_awake(args, wants_json),
         _ => 0,
     };
 
@@ -117,7 +123,10 @@ HEADLESS / AI AUTOMATION COMMANDS (no mouse or screenshots needed):
   TaskbarFlow.exe --get [key] [--json]       Read one setting or the entire config.toml
   TaskbarFlow.exe --set k=v [k2=v2] [--json] Validate, save config.toml, and apply live to daemon
   TaskbarFlow.exe --recheck-os [--json]      Re-detect Windows 10/11 version and refresh os_profile.json
-  TaskbarFlow.exe --open-flyout <kind>       Open/close flyout (volume|mixer|clock|network|start|language|tray_overflow|close)
+  TaskbarFlow.exe --open-flyout <kind>       Open/close flyout (volume|mixer|displays|clock|network|start|language|tray_overflow|close)
+  TaskbarFlow.exe --displays [--json]        List monitors, hardware brightness, Night Light & Keep Screen On
+  TaskbarFlow.exe --set-brightness <N|1=N>   Set monitor brightness (0..100 for all, or 1=50 for monitor #1)
+  TaskbarFlow.exe --keep-awake <spec>        Keep screen on: off | 30m | 1h | 2h | on (indefinite)
   TaskbarFlow.exe --version [--json]         Print TaskbarFlow version and cached OS info
   TaskbarFlow.exe --help                     Show this help message
 
@@ -371,6 +380,15 @@ pub fn config_schema() -> Vec<ConfigFieldSpec> {
         spec("flyout_mixer", "bool", "volume_mixer", json!(d.flyout_mixer), None, None, None,
             "Enable custom Liquid Glass per-app Volume Mixer with output device routing",
             "Включить свой микшер громкости с выбором устройства вывода на программу"),
+        spec("flyout_displays", "bool", "display_brightness", json!(d.flyout_displays), None, None, None,
+            "Enable Displays & hardware brightness tray icon, flyout, Night Light & Keep Screen On",
+            "Включить иконку и шторку «Экраны» (яркость мониторов, Ночной свет и «Не гасить экран»)"),
+        spec("displays_link_all", "bool", "display_brightness", json!(d.displays_link_all), None, None, None,
+            "Link all monitors brightness sliders together while preserving relative offsets",
+            "Связать яркость всех мониторов вместе с сохранением разницы между ними"),
+        spec("displays_wheel_step", "u8", "display_brightness", json!(d.displays_wheel_step), Some(1), Some(25), None,
+            "Brightness step per mouse wheel notch over the Displays icon (1..25)",
+            "Шаг яркости за щелчок колёсика над иконкой «Экраны» (1..25)"),
         spec("mic_control_enabled", "bool", "mic_and_battery", json!(d.mic_control_enabled), None, None, None,
             "Show microphone mute, slider, and live voice meter in Volume & Mixer flyouts",
             "Показывать кнопку мьюта, ползунок и уровень микрофона в окне звука и микшере"),
@@ -483,7 +501,10 @@ fn handle_schema(wants_json: bool) -> i32 {
                 "--get [key] [--json]",
                 "--set <key>=<value> [...] [--json]",
                 "--recheck-os [--json]",
-                "--open-flyout <volume|mixer|clock|network|start|language|tray_overflow|close>",
+                "--open-flyout <volume|mixer|displays|clock|network|start|language|tray_overflow|close>",
+                "--displays [--json]",
+                "--set-brightness <0..100|1=N>",
+                "--keep-awake <off|30m|1h|2h|on>",
                 "--daemon",
                 "--ui",
                 "--stop",
@@ -752,6 +773,9 @@ pub fn apply_single_setting(cfg: &mut Config, key: &str, raw: &str) -> Result<()
         "night_light_brightness" => cfg.night_light_brightness = parse_u32_range(raw, 40, 100)?,
         "flyout_volume" => cfg.flyout_volume = parse_bool(raw)?,
         "flyout_mixer" => cfg.flyout_mixer = parse_bool(raw)?,
+        "flyout_displays" => cfg.flyout_displays = parse_bool(raw)?,
+        "displays_link_all" => cfg.displays_link_all = parse_bool(raw)?,
+        "displays_wheel_step" => cfg.displays_wheel_step = parse_u32_range(raw, 1, 25)? as u8,
         "mic_control_enabled" => cfg.mic_control_enabled = parse_bool(raw)?,
         "mic_mute_all" => cfg.mic_mute_all = parse_bool(raw)?,
         "mic_hotkey" => {
@@ -835,6 +859,118 @@ fn parse_u32_range(raw: &str, min: u32, max: u32) -> Result<u32, String> {
         return Err(format!("value {v} out of range [{min}..{max}]"));
     }
     Ok(v)
+}
+
+fn handle_displays_info(config_path: &Path, wants_json: bool) -> i32 {
+    let cfg = Config::load_or_default(config_path);
+    let monitors = crate::flyouts::brightness::probe_all_monitors();
+    let awake = crate::flyouts::brightness::keep_awake_status_from_daemon();
+    let snap = crate::display_mgr::query_displays();
+    if wants_json {
+        print_json(&json!({
+            "ok": true,
+            "topology": snap.topology,
+            "flyout_displays": cfg.flyout_displays,
+            "displays_link_all": cfg.displays_link_all,
+            "night_light": {
+                "enabled": cfg.night_light_enabled,
+                "warmth": cfg.night_light_warmth,
+            },
+            "keep_awake": awake,
+            "monitors": monitors,
+        }));
+    } else {
+        println!("Topology: {} | Night Light: {} ({}%)", snap.topology, cfg.night_light_enabled, cfg.night_light_warmth);
+        for (i, m) in monitors.iter().enumerate() {
+            println!("  [{}] {} ({}) — {}% ({:?})", i + 1, m.friendly_name, m.device_name, m.brightness, m.backend);
+        }
+    }
+    0
+}
+
+fn handle_set_brightness(args: &[String], wants_json: bool) -> i32 {
+    let Some(spec) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
+        eprintln!("Usage: TaskbarFlow.exe --set-brightness <0..100|1=50|all=60>");
+        return 2;
+    };
+    let monitors = crate::flyouts::brightness::probe_all_monitors();
+    if monitors.is_empty() {
+        eprintln!("No active monitors found.");
+        return 1;
+    }
+    let (target_idx, pct) = if let Some((lhs, rhs)) = spec.split_once('=') {
+        let Ok(v) = rhs.trim().parse::<u8>() else {
+            eprintln!("Invalid brightness value (expected 0..100): {spec}");
+            return 2;
+        };
+        if v > 100 {
+            eprintln!("Brightness out of range 0..100: {v}");
+            return 2;
+        }
+        let l = lhs.trim().to_ascii_lowercase();
+        if l == "all" || l == "*" {
+            (None, v)
+        } else if let Ok(idx) = l.parse::<usize>()
+            && idx >= 1
+            && idx <= monitors.len()
+        {
+            (Some(idx - 1), v)
+        } else {
+            eprintln!("Invalid monitor index '{lhs}' (1..={})", monitors.len());
+            return 2;
+        }
+    } else if let Ok(v) = spec.trim().parse::<u8>()
+        && v <= 100
+    {
+        (None, v)
+    } else {
+        eprintln!("Invalid brightness spec (expected 0..100 or 1=50): {spec}");
+        return 2;
+    };
+
+    let mut updated = Vec::new();
+    for (i, m) in monitors.iter().enumerate() {
+        if target_idx.is_none() || target_idx == Some(i) {
+            let ok = crate::flyouts::brightness::apply_monitor_brightness_sync(m, pct);
+            updated.push(json!({
+                "index": i + 1,
+                "name": m.friendly_name,
+                "backend": m.backend,
+                "brightness": pct,
+                "ok": ok,
+            }));
+        }
+    }
+    if wants_json {
+        print_json(&json!({ "ok": true, "updated": updated }));
+    } else {
+        for u in &updated {
+            println!("{} -> {}% (ok={})", u["name"], u["brightness"], u["ok"]);
+        }
+    }
+    0
+}
+
+fn handle_keep_awake(args: &[String], wants_json: bool) -> i32 {
+    let Some(spec) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
+        eprintln!("Usage: TaskbarFlow.exe --keep-awake <off|30m|1h|2h|on>");
+        return 2;
+    };
+    if let Err(err) = crate::flyouts::brightness::parse_keep_awake_spec(spec) {
+        eprintln!("Invalid keep-awake spec '{spec}': {err}");
+        return 2;
+    }
+    let delivered = ipc_tray::send_ipc(&IpcRequest::SetKeepAwake {
+        spec: spec.to_string(),
+    });
+    if wants_json {
+        print_json(&json!({ "ok": delivered, "spec": spec, "daemon_notified": delivered }));
+    } else if delivered {
+        println!("Keep screen on updated: {spec}");
+    } else {
+        eprintln!("TaskbarFlow daemon is not running.");
+    }
+    if delivered { 0 } else { 1 }
 }
 
 fn parse_u8_range(raw: &str, min: u8, max: u8) -> Result<u8, String> {

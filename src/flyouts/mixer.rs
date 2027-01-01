@@ -976,6 +976,7 @@ impl MixerState {
         let card_right_pad = if has_scroll { 24.0 } else { 14.0 };
         let card_w = wf - 14.0 - card_right_pad;
 
+        let mut lock_tooltip: Option<(f32, f32, bool)> = None;
         r.push_clip(0.0, vp_top, wf, vp_h);
         if self.apps.is_empty() {
             r.draw_text(
@@ -997,13 +998,71 @@ impl MixerState {
             for (i, app) in self.apps.iter().enumerate() {
                 let drop_h = self.route_dropdown_height(app);
                 let total_h = APP_CARD_H + drop_h;
-                if ay + total_h >= vp_top - 8.0 && ay <= vp_top + vp_h + 8.0 {
-                    self.render_app_card(r, i, app, 14.0, ay, card_w, total_h, pal, ru);
+                if ay + total_h >= vp_top - 8.0
+                    && ay <= vp_top + vp_h + 8.0
+                    && let Some(tip) = self.render_app_card(
+                        r,
+                        i,
+                        app,
+                        14.0,
+                        ay,
+                        card_w,
+                        total_h,
+                        pal,
+                        ru,
+                        vp_top,
+                        vp_top + vp_h,
+                    )
+                {
+                    lock_tooltip = Some(tip);
                 }
                 ay += total_h + APP_CARD_GAP;
             }
         }
         r.pop_clip();
+
+        if let Some((lx, ly, locked)) = lock_tooltip {
+            let tip = if locked {
+                if ru {
+                    "Громкость зафиксирована"
+                } else {
+                    "Volume locked"
+                }
+            } else if ru {
+                "Зафиксировать громкость"
+            } else {
+                "Lock volume"
+            };
+            let text_w = r
+                .measure_text_x(tip, tip.chars().count(), FontKind::Xs)
+                .max(80.0);
+            let tip_w = (text_w + 18.0).min(wf - 20.0);
+            let tip_h = 24.0;
+            let tip_x = (lx + 12.0 - tip_w * 0.5).clamp(10.0, wf - tip_w - 10.0);
+            let tip_y = if ly - tip_h - 6.0 >= 8.0 {
+                ly - tip_h - 6.0
+            } else {
+                ly + 28.0
+            };
+            let is_dark = pal.text.r > 0.5;
+            let tip_bg = if is_dark {
+                RgbaF::new(0.09, 0.11, 0.15, 0.96)
+            } else {
+                RgbaF::new(0.98, 0.99, 1.0, 0.97)
+            };
+            r.fill_rounded_rect(tip_x, tip_y, tip_w, tip_h, 7.0, tip_bg);
+            r.stroke_rounded_rect(tip_x, tip_y, tip_w, tip_h, 7.0, 1.0, pal.border);
+            r.draw_text(
+                tip,
+                tip_x + 6.0,
+                tip_y,
+                tip_w - 12.0,
+                tip_h,
+                FontKind::Xs,
+                TextAlign::Center,
+                pal.text,
+            );
+        }
 
         // Scrollbar thumb when content overflows
         if has_scroll {
@@ -1084,7 +1143,9 @@ impl MixerState {
         total_h: f32,
         pal: ThemePalette,
         ru: bool,
-    ) {
+        vp_top: f32,
+        vp_bottom: f32,
+    ) -> Option<(f32, f32, bool)> {
         r.fill_rounded_rect(x, y, w, total_h, 11.0, pal.card_bg);
         r.stroke_rounded_rect(x, y, w, total_h, 11.0, 1.0, pal.border);
 
@@ -1132,7 +1193,11 @@ impl MixerState {
 
         // Volume lock button
         let lock_y = y + 7.0;
-        let lock_hov = self.hit_rect(lock_x, lock_y, lock_w, 24.0);
+        let lock_visible = lock_y + 24.0 > vp_top && lock_y < vp_bottom;
+        let lock_hov = lock_visible
+            && (self.hover_y as f32) >= vp_top
+            && (self.hover_y as f32) <= vp_bottom
+            && self.hit_rect(lock_x, lock_y, lock_w, 24.0);
         if app.locked || lock_hov {
             r.fill_rounded_rect(
                 lock_x,
@@ -1150,13 +1215,26 @@ impl MixerState {
                 r.stroke_rounded_rect(lock_x, lock_y, lock_w, 24.0, 6.0, 1.0, pal.accent);
             }
         }
+        let hole_color = if pal.text.r > 0.5 {
+            RgbaF::new(0.08, 0.10, 0.14, 0.95)
+        } else {
+            RgbaF::new(0.98, 0.99, 1.0, 0.98)
+        };
         draw_lock_glyph(
             r,
             lock_x + lock_w * 0.5,
             lock_y + 12.0,
             app.locked,
-            if app.locked { pal.accent } else { pal.muted },
+            if app.locked {
+                pal.accent
+            } else if lock_hov {
+                pal.text
+            } else {
+                pal.muted
+            },
+            hole_color,
         );
+        let lock_tip = lock_hov.then_some((lock_x, lock_y, app.locked));
 
         // Per-app output device button
         if can_route {
@@ -1339,6 +1417,7 @@ impl MixerState {
                 dy += DROPDOWN_ROW_H;
             }
         }
+        lock_tip
     }
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, h: i32, ru: bool) -> MixerAction {
@@ -1859,13 +1938,14 @@ unsafe fn collect_device_sessions(
             continue;
         };
         let is_sys = unsafe { c2.IsSystemSoundsSession() } == S_OK;
+        let self_pid = std::process::id();
         let pid = if is_sys {
             0
         } else {
             let Ok(p) = (unsafe { c2.GetProcessId() }) else {
                 continue;
             };
-            if p == 0 {
+            if p == 0 || p == self_pid {
                 continue;
             }
             p
@@ -2069,12 +2149,37 @@ fn draw_peak_bar(r: &FlyoutRenderer, x: f32, y: f32, w: f32, peak: f32, pal: The
     }
 }
 
-fn draw_lock_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, locked: bool, color: RgbaF) {
-    // Shackle
-    let sx = if locked { cx } else { cx + 2.0 };
-    r.stroke_rounded_rect(sx - 3.5, cy - 6.5, 7.0, 6.5, 3.0, 1.4, color);
-    // Lock body
-    r.fill_rounded_rect(cx - 5.0, cy - 1.5, 10.0, 7.5, 2.0, color);
+fn draw_lock_glyph(
+    r: &FlyoutRenderer,
+    cx: f32,
+    cy: f32,
+    locked: bool,
+    color: RgbaF,
+    hole_color: RgbaF,
+) {
+    let body_y = cy - 0.5;
+    if locked {
+        // Closed shackle anchored symmetrically on both sides of the lock body.
+        r.draw_line(cx - 3.0, body_y, cx - 3.0, cy - 4.4, 1.5, color);
+        r.draw_line(cx - 3.0, cy - 4.4, cx - 1.7, cy - 6.0, 1.5, color);
+        r.draw_line(cx - 1.7, cy - 6.0, cx + 1.7, cy - 6.0, 1.5, color);
+        r.draw_line(cx + 1.7, cy - 6.0, cx + 3.0, cy - 4.4, 1.5, color);
+        r.draw_line(cx + 3.0, cy - 4.4, cx + 3.0, body_y, 1.5, color);
+        // Solid body with high-contrast keyhole.
+        r.fill_rounded_rect(cx - 5.0, body_y, 10.0, 7.5, 2.0, color);
+        r.fill_circle(cx, cy + 2.5, 1.25, hole_color);
+        r.draw_line(cx, cy + 3.2, cx, cy + 5.1, 1.15, hole_color);
+    } else {
+        // Clearly open shackle: raised on the left, right arm lifted with an unmistakable air gap.
+        r.draw_line(cx - 3.0, body_y, cx - 3.0, cy - 5.8, 1.45, color);
+        r.draw_line(cx - 3.0, cy - 5.8, cx - 1.7, cy - 7.3, 1.45, color);
+        r.draw_line(cx - 1.7, cy - 7.3, cx + 1.8, cy - 7.3, 1.45, color);
+        r.draw_line(cx + 1.8, cy - 7.3, cx + 3.2, cy - 5.8, 1.45, color);
+        r.draw_line(cx + 3.2, cy - 5.8, cx + 3.2, cy - 4.3, 1.45, color);
+        // Outlined body so unlocked vs locked is readable at a single glance.
+        r.stroke_rounded_rect(cx - 5.0, body_y, 10.0, 7.5, 2.0, 1.35, color);
+        r.fill_circle(cx, cy + 3.2, 1.15, color);
+    }
 }
 
 #[cfg(test)]

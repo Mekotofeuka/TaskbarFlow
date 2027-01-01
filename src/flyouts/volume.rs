@@ -1,6 +1,9 @@
 use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
+use crate::flyouts::bt_battery::{self, WirelessDeviceBattery};
+use crate::flyouts::mic::{self, MIC_STRIP_H, MicState, MicStripLayout};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -14,23 +17,32 @@ use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
 };
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, PWSTR};
 
 const FLYOUT_W: i32 = 344;
+
+const PKEY_DEVICE_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x8C7ED206_3F8A_4827_B3AB_AE9E1FAEFC6C),
+    pid: 2,
+};
 
 #[derive(Debug, Clone)]
 pub struct AudioDevice {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+    pub container_id: Option<String>,
+    pub battery_pct: Option<u8>,
 }
 
-#[derive(Debug, Clone)]
 pub struct VolumeState {
     pub master_vol: f32,
     pub master_muted: bool,
     pub devices: Vec<AudioDevice>,
     pub devices_expanded: bool,
+    pub mic: MicState,
+    pub peripherals: Vec<WirelessDeviceBattery>,
     pub drag_target: Option<DragTarget>,
     pub hover_y: i32,
     pub hover_x: i32,
@@ -40,38 +52,75 @@ pub struct VolumeState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragTarget {
     Master,
+    Mic,
 }
 
 impl VolumeState {
-    pub fn refresh_new() -> Self {
+    pub fn refresh_new(cfg: &Config) -> Self {
         let mut st = Self {
             master_vol: 0.5,
             master_muted: false,
             devices: Vec::new(),
             devices_expanded: false,
+            mic: MicState::default(),
+            peripherals: Vec::new(),
             drag_target: None,
             hover_x: -1,
             hover_y: -1,
             pending_chime_at: None,
         };
-        st.refresh();
+        st.refresh(cfg);
         st
     }
 
-    pub fn refresh(&mut self) {
-        let (vol, muted, devices) = query_audio_state();
+    pub fn refresh(&mut self, cfg: &Config) {
+        let (vol, muted, mut devices) = query_audio_state();
+        if cfg.bt_battery_enabled {
+            let snap = bt_battery::query_cached_snapshot(false);
+            let mut audio_cids = HashSet::new();
+            let mut audio_names = Vec::with_capacity(devices.len());
+            for dev in &mut devices {
+                dev.battery_pct = snap.lookup_audio_device(dev.container_id.as_deref(), &dev.name);
+                if let Some(ref cid) = dev.container_id {
+                    audio_cids.insert(cid.clone());
+                }
+                audio_names.push(dev.name.to_ascii_lowercase());
+            }
+            self.peripherals = snap.non_audio_peripherals(&audio_cids, &audio_names);
+        } else {
+            self.peripherals.clear();
+        }
+        if cfg.mic_control_enabled {
+            self.mic.refresh();
+        } else {
+            self.mic = MicState::default();
+        }
         self.master_vol = vol;
         self.master_muted = muted;
         self.devices = devices;
     }
 
-    pub fn desired_size(&self) -> (i32, i32) {
+    pub fn tick_meters(&mut self, cfg: &Config) -> bool {
+        if cfg.mic_control_enabled && self.mic.available {
+            self.mic.tick_meter()
+        } else {
+            false
+        }
+    }
+
+    pub fn desired_size(&self, cfg: &Config) -> (i32, i32) {
         let mut h = 116; // Header + master slider card
         if self.devices_expanded {
             h += (self.devices.len().min(5) as i32) * 34 + 10;
         }
+        if cfg.mic_control_enabled && self.mic.available {
+            h += (MIC_STRIP_H as i32) + 8;
+        }
+        if cfg.bt_battery_enabled && !self.peripherals.is_empty() {
+            h += 36;
+        }
         h += 44; // Footer button
-        (FLYOUT_W, h.clamp(160, 480))
+        (FLYOUT_W, h.clamp(160, 520))
     }
 
     pub fn render(&self, r: &mut FlyoutRenderer, cfg: &Config, w: i32, h: i32) {
@@ -80,12 +129,15 @@ impl VolumeState {
         let wf = w as f32;
 
         // Header: active device pill (click to expand output switcher)
-        let active_name = self
-            .devices
-            .iter()
-            .find(|d| d.is_default)
+        let active_dev = self.devices.iter().find(|d| d.is_default);
+        let active_name = active_dev
             .map(|d| d.name.as_str())
             .unwrap_or(if ru { "Аудиоустройство" } else { "Audio output" });
+        let active_bat = if cfg.bt_battery_enabled {
+            active_dev.and_then(|d| d.battery_pct)
+        } else {
+            None
+        };
 
         let hdr_hover = self.hit_rect(14.0, 12.0, wf - 28.0, 34.0);
         r.fill_rounded_rect(
@@ -99,11 +151,16 @@ impl VolumeState {
         if hdr_hover {
             r.stroke_rounded_rect(14.0, 12.0, wf - 28.0, 34.0, 10.0, 1.0, pal.border);
         }
+        let bat_reserve = if let Some(pct) = active_bat {
+            bt_battery::draw_battery_badge(r, wf - 46.0, 29.0, pct, pal) + 8.0
+        } else {
+            0.0
+        };
         r.draw_text(
             active_name,
             26.0,
             12.0,
-            wf - 74.0,
+            (wf - 74.0 - bat_reserve).max(60.0),
             34.0,
             FontKind::BodyBold,
             TextAlign::Left,
@@ -139,11 +196,18 @@ impl VolumeState {
                 } else if hov {
                     r.fill_circle(30.0, ry + 15.0, 2.5, pal.muted);
                 }
+                let dev_bat_w = if cfg.bt_battery_enabled
+                    && let Some(pct) = dev.battery_pct
+                {
+                    bt_battery::draw_battery_badge(r, wf - 26.0, ry + 15.0, pct, pal) + 8.0
+                } else {
+                    0.0
+                };
                 r.draw_text(
                     &dev.name,
                     40.0,
                     ry,
-                    wf - 66.0,
+                    (wf - 66.0 - dev_bat_w).max(60.0),
                     30.0,
                     if dev.is_default || hov { FontKind::BodyBold } else { FontKind::Sm },
                     TextAlign::Left,
@@ -197,6 +261,29 @@ impl VolumeState {
 
         let pct = format!("{}", (self.master_vol * 100.0).round() as i32);
         r.draw_text(&pct, wf - 54.0, y + 4.0, 40.0, 36.0, FontKind::Num, TextAlign::Right, pal.text);
+        y += 50.0;
+
+        let mut mic_tip: Option<(f32, f32, String)> = None;
+        if cfg.mic_control_enabled && self.mic.available {
+            let lay = MicStripLayout::compute(14.0, y, wf - 28.0);
+            mic_tip = mic::render_mic_strip(
+                r,
+                &self.mic,
+                &lay,
+                self.hover_x,
+                self.hover_y,
+                self.drag_target == Some(DragTarget::Mic),
+                cfg.mic_mute_all,
+                &cfg.mic_hotkey,
+                pal,
+                ru,
+            );
+            y += MIC_STRIP_H + 8.0;
+        }
+
+        if cfg.bt_battery_enabled && !self.peripherals.is_empty() {
+            bt_battery::render_peripherals_strip(r, &self.peripherals, 14.0, y, wf - 28.0, pal);
+        }
 
         // Footer: optional Volume Mixer button + Windows sound settings
         let fy = (h - 38) as f32;
@@ -253,9 +340,13 @@ impl VolumeState {
                 if foot_hov { pal.text } else { pal.muted },
             );
         }
+
+        if let Some((tx, ty, tip)) = mic_tip {
+            mic::draw_tooltip_pill(r, tx, ty, 28.0, &tip, wf, pal);
+        }
     }
 
-    pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, h: i32, mixer_enabled: bool) -> VolumeAction {
+    pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, h: i32, cfg: &Config) -> VolumeAction {
         let wf = w as f32;
         let xf = x as f32;
         let yf = y as f32;
@@ -275,7 +366,7 @@ impl VolumeState {
                     let _ = set_default_audio_device(&id);
                     invalidate_audio_cache();
                     self.devices_expanded = false;
-                    self.refresh();
+                    self.refresh(cfg);
                     return VolumeAction::ResizeRedraw;
                 }
             }
@@ -300,11 +391,35 @@ impl VolumeState {
             self.drag_target = Some(DragTarget::Master);
             return VolumeAction::Redraw;
         }
+        cy += 50.0;
+
+        // Microphone strip
+        if cfg.mic_control_enabled && self.mic.available {
+            let lay = MicStripLayout::compute(14.0, cy, wf - 28.0);
+            if yf >= lay.mute_y - 2.0
+                && yf <= lay.mute_y + lay.mute_size + 2.0
+                && xf >= lay.mute_x - 2.0
+                && xf <= lay.mute_x + lay.mute_size + 2.0
+            {
+                self.mic.toggle_mute(cfg.mic_mute_all);
+                return VolumeAction::Redraw;
+            }
+            if yf >= lay.y + 18.0
+                && yf <= lay.y + MIC_STRIP_H
+                && xf >= lay.slider_x - 8.0
+                && xf <= lay.slider_x + lay.slider_w + 8.0
+            {
+                self.mic
+                    .apply_slider((xf - lay.slider_x) / lay.slider_w, cfg.mic_mute_all);
+                self.drag_target = Some(DragTarget::Mic);
+                return VolumeAction::Redraw;
+            }
+        }
 
         // Footer buttons
         let fy = (h - 38) as f32;
         if yf >= fy && yf <= fy + 30.0 {
-            if mixer_enabled {
+            if cfg.flyout_mixer {
                 let btn_w = (wf - 36.0) * 0.5;
                 if xf >= 14.0 && xf <= 14.0 + btn_w {
                     return VolumeAction::OpenMixer;
@@ -321,7 +436,7 @@ impl VolumeState {
         VolumeAction::None
     }
 
-    pub fn on_mouse_move(&mut self, x: i32, y: i32, w: i32) -> bool {
+    pub fn on_mouse_move(&mut self, x: i32, y: i32, w: i32, cfg: &Config) -> bool {
         self.hover_x = x;
         self.hover_y = y;
         let wf = w as f32;
@@ -331,6 +446,12 @@ impl VolumeState {
                 let track_x = 60.0;
                 let track_w = wf - 118.0;
                 self.apply_master_slider((xf - track_x) / track_w);
+                true
+            }
+            Some(DragTarget::Mic) => {
+                let lay = MicStripLayout::compute(14.0, 0.0, wf - 28.0);
+                self.mic
+                    .apply_slider((xf - lay.slider_x) / lay.slider_w, cfg.mic_mute_all);
                 true
             }
             None => true,
@@ -558,11 +679,14 @@ fn query_audio_state() -> (f32, bool, Vec<AudioDevice>) {
                     && let Some(id) = device_id(&dev)
                 {
                     let name = device_friendly_name(&dev).unwrap_or_else(|| id.clone());
+                    let container_id = device_container_id(&dev);
                     let is_default = id == default_id;
                     devices.push(AudioDevice {
                         id,
                         name,
                         is_default,
+                        container_id,
+                        battery_pct: None,
                     });
                 }
             }
@@ -589,6 +713,18 @@ pub(crate) unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
         CoTaskMemFree(Some(pw.0 as *const c_void));
     }
     s
+}
+
+pub(crate) unsafe fn device_container_id(dev: &IMMDevice) -> Option<String> {
+    let store = unsafe { dev.OpenPropertyStore(STGM_READ).ok()? };
+    let pv = unsafe { store.GetValue(&PKEY_DEVICE_CONTAINER_ID).ok()? };
+    let pw = unsafe { PropVariantToStringAlloc(&pv).ok()? };
+    let s = unsafe { pw.to_string().ok() };
+    unsafe {
+        CoTaskMemFree(Some(pw.0 as *const c_void));
+    }
+    s.map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
 }
 
 /// Snaps a raw slider scalar to Windows integer percent (`0..=100`) and derives mute state:
@@ -733,6 +869,8 @@ mod tests {
             master_muted: false,
             devices: Vec::new(),
             devices_expanded: false,
+            mic: MicState::default(),
+            peripherals: Vec::new(),
             drag_target: None,
             hover_x: -1,
             hover_y: -1,

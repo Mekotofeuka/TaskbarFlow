@@ -1515,6 +1515,34 @@
               </div>
               <div class="row">
                 <div class="row-info">
+                  <span class="row-label" data-i18n="mic_ctrl_label"></span>
+                  <span class="row-hint" data-i18n="mic_ctrl_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="micControlEnabled" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="mic_mute_all_label"></span>
+                  <span class="row-hint" data-i18n="mic_mute_all_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="micMuteAll" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="bt_battery_label"></span>
+                  <span class="row-hint" data-i18n="bt_battery_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="btBatteryEnabled" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="mic_hotkey_label"></span>
+                  <span class="row-hint" data-i18n="mic_hotkey_hint"></span>
+                </div>
+                <input type="text" id="micHotkey" placeholder="Ctrl+Alt+M" style="width:128px;padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-elevated);color:var(--text);font:inherit;font-size:12px" />
+              </div>
+              <div class="row">
+                <div class="row-info">
                   <span class="row-label" data-i18n="flyout_clock_label"></span>
                   <span class="row-hint" data-i18n="flyout_clock_hint"></span>
                 </div>
@@ -1907,8 +1935,12 @@ const I18N = {
     max_style_label: 'Менять стиль при развёрнутом окне', max_style_hint: 'Подменяет материал панели, когда на мониторе открыто окно на весь экран',
     flyouts_card_title: 'Liquid Flyouts — всплывающие окна',
     flyouts_card_desc: 'Собственные стеклянные окна без правки файлов Windows. Shift+клик всегда открывает родное окно системы',
-    flyout_vol_label: 'Громкость и микшер', flyout_vol_hint: 'Общая громкость, выбор устройства и ползунки приложений',
+    flyout_vol_label: 'Окно громкости', flyout_vol_hint: 'Общая громкость, выбор устройства вывода и быстрый переход в микшер',
     flyout_mixer_label: 'Свой микшер громкости', flyout_mixer_hint: 'Отдельный микшер с выбором наушников/колонок на программу и фиксацией уровня',
+    mic_ctrl_label: 'Микрофон в окне звука', mic_ctrl_hint: 'Быстрый мьют, ползунок и живой индикатор голоса в окне звука и микшере',
+    mic_mute_all_label: 'Глушить все микрофоны сразу', mic_mute_all_hint: 'Выключает сразу все подключённые микрофоны вместо только основного',
+    bt_battery_label: 'Заряд Bluetooth-устройств', bt_battery_hint: 'Показывает заряд Bluetooth-наушников, мыши и стандартных беспроводных устройств',
+    mic_hotkey_label: 'Горячая клавиша микрофона', mic_hotkey_hint: 'Например Ctrl+Alt+M или F9 (пусто = выключено; безопасно для игр)',
     flyout_clock_label: 'Часы и календарь', flyout_clock_hint: 'Живые часы с секундами и календарь по месяцам',
     flyout_net_label: 'Сеть и трафик RX/TX', flyout_net_hint: 'Адаптеры, IP-адреса и скорость приёма/отдачи в реальном времени',
     flyout_tray_label: 'Скрытый трей (^)', flyout_tray_hint: 'Сетка скрытых иконок трея в стиле панели',
@@ -2035,8 +2067,12 @@ const I18N = {
     max_style_label: 'Override style on maximized window', max_style_hint: 'Switches taskbar material when a window is maximized on that screen',
     flyouts_card_title: 'Liquid Flyouts',
     flyouts_card_desc: 'Native glass flyouts without modifying Windows files. Hold Shift+click to open native Windows flyouts anytime',
-    flyout_vol_label: 'Volume & app mixer', flyout_vol_hint: 'Master volume, output device switcher, and per-app sliders',
+    flyout_vol_label: 'Volume flyout', flyout_vol_hint: 'Master volume, output device switcher, and quick link to mixer',
     flyout_mixer_label: 'Custom volume mixer', flyout_mixer_hint: 'Per-app volume mixer with output device routing, live meters, and volume lock',
+    mic_ctrl_label: 'Microphone in sound flyouts', mic_ctrl_hint: 'Quick mute, slider, and live voice level inside Volume and Mixer',
+    mic_mute_all_label: 'Mute all microphones together', mic_mute_all_hint: 'Mutes every active microphone at once instead of only the default device',
+    bt_battery_label: 'Bluetooth device battery', bt_battery_hint: 'Shows battery level for Bluetooth headphones, mice, and standard HID devices',
+    mic_hotkey_label: 'Microphone mute hotkey', mic_hotkey_hint: 'E.g. Ctrl+Alt+M or F9 (leave blank to disable; anti-cheat safe)',
     flyout_clock_label: 'Clock & calendar', flyout_clock_hint: 'Live seconds clock and scrollable monthly calendar',
     flyout_net_label: 'Network & live RX/TX', flyout_net_hint: 'Active adapters, IP addresses, and live throughput',
     flyout_tray_label: 'Hidden tray overflow (^)', flyout_tray_hint: 'Glass grid of hidden notification icons',
@@ -3607,6 +3643,10 @@ function hydrateControls() {
   setVal('nightLightBrightness', cfg.night_light_brightness ?? 100);
   setChk('flyoutVolume', cfg.flyout_volume ?? true);
   setChk('flyoutMixer', cfg.flyout_mixer ?? true);
+  setChk('micControlEnabled', cfg.mic_control_enabled ?? true);
+  setChk('micMuteAll', cfg.mic_mute_all ?? false);
+  setChk('btBatteryEnabled', cfg.bt_battery_enabled ?? true);
+  setVal('micHotkey', cfg.mic_hotkey ?? '');
   setChk('flyoutClock', cfg.flyout_clock ?? true);
   setChk('flyoutNetwork', cfg.flyout_network ?? true);
   setChk('flyoutTrayOverflow', cfg.flyout_tray_overflow ?? true);
@@ -3880,6 +3920,17 @@ function bindEvents() {
   bindCheck('showTrayIcon', 'show_tray_icon');
   bindCheck('flyoutVolume', 'flyout_volume');
   bindCheck('flyoutMixer', 'flyout_mixer');
+  bindCheck('micControlEnabled', 'mic_control_enabled');
+  bindCheck('micMuteAll', 'mic_mute_all');
+  bindCheck('btBatteryEnabled', 'bt_battery_enabled');
+  const micHkEl = document.getElementById('micHotkey');
+  if (micHkEl) {
+    micHkEl.addEventListener('change', () => {
+      if (!cfg) return;
+      cfg.mic_hotkey = String(micHkEl.value || '').trim();
+      scheduleSave();
+    });
+  }
   bindCheck('flyoutClock', 'flyout_clock');
   bindCheck('flyoutNetwork', 'flyout_network');
   bindCheck('flyoutTrayOverflow', 'flyout_tray_overflow');

@@ -1,7 +1,9 @@
+pub mod bt_battery;
 pub mod clock;
 pub mod context_menu;
 pub mod jump_list;
 pub mod language;
+pub mod mic;
 pub mod mixer;
 pub mod network;
 pub mod previews;
@@ -55,10 +57,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, ReleaseCapture,
-    SendInput, SetActiveWindow, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON,
-    VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT, VK_UP,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, RegisterHotKey,
+    ReleaseCapture, SendInput, SetActiveWindow, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, UnregisterHotKey, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, CS_DBLCLKS, CallNextHookEx,
@@ -67,15 +69,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetShellWindow, GetWindowThreadProcessId, HCURSOR, HHOOK, HWND_TOPMOST, ICONINFO, IDC_ARROW,
     IDC_HAND, IDC_IBEAM, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG, MSLLHOOKSTRUCT,
     MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
-    RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, ShowWindowAsync, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, ShowWindowAsync, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_HOTKEY,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -117,6 +119,7 @@ const TIMER_LIVE_TICK: usize = 101;
 const TIMER_HOVER_POLL: usize = 103;
 const TIMER_HEARTBEAT: usize = 105;
 const TIMER_CARET_BLINK: usize = 106;
+const TIMER_MIC_TOAST: usize = 107;
 
 const ANIM_DURATION_SECS: f32 = 0.17;
 const PREVIEW_ANIM_SECS: f32 = 0.14;
@@ -1442,6 +1445,9 @@ struct UiThreadState {
     idle_since: Option<Instant>,
     idle_trimmed: bool,
     last_reminder_check: Instant,
+    registered_mic_hotkey: Option<String>,
+    mic_toast_hwnd: HWND,
+    mic_toast_renderer: Option<FlyoutRenderer>,
 }
 
 fn should_remark_fullscreen(fs_hwnd: HWND, restore_fg: Option<HWND>, current_fg: HWND) -> bool {
@@ -1716,6 +1722,9 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         idle_since: Some(Instant::now()),
         idle_trimmed: false,
         last_reminder_check: past,
+        registered_mic_hotkey: None,
+        mic_toast_hwnd: HWND::default(),
+        mic_toast_renderer: None,
     });
 
     UI_STATE.with(|cell| {
@@ -1723,6 +1732,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
             *slot = Some(st);
         }
     });
+    let _ = with_ui(|st| st.sync_mic_hotkey());
 
     // Proactively enable in-process DWMWA_CLOAK on Explorer's TaskListThumbnailWnd / NotifyIconOverflowWindow.
     if are_previews_enabled(&shared) {
@@ -1970,6 +1980,176 @@ impl UiThreadState {
         self.renderer.prewarm_icons(batch);
     }
 
+    fn sync_mic_hotkey(&mut self) {
+        let cfg = self.cfg();
+        let desired = if !cfg.paused && cfg.mic_control_enabled && !cfg.mic_hotkey.is_empty() {
+            Some(cfg.mic_hotkey.clone())
+        } else {
+            None
+        };
+        if desired == self.registered_mic_hotkey {
+            return;
+        }
+        self.unregister_mic_hotkey();
+        if let Some(ref spec) = desired
+            && let Some(parsed) = mic::parse_hotkey(spec)
+        {
+            let ok = unsafe {
+                RegisterHotKey(
+                    Some(self.flyout_hwnd),
+                    mic::HOTKEY_MIC_MUTE_ID,
+                    parsed.win32_modifiers(),
+                    parsed.vk,
+                )
+                .is_ok()
+            };
+            if ok {
+                self.registered_mic_hotkey = Some(parsed.canonical);
+            }
+        }
+    }
+
+    fn unregister_mic_hotkey(&mut self) {
+        if self.registered_mic_hotkey.take().is_some() {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.flyout_hwnd), mic::HOTKEY_MIC_MUTE_ID);
+            }
+        }
+    }
+
+    fn show_mic_toast(&mut self, muted: bool, affected_count: usize) {
+        let cfg = self.cfg();
+        let ru = cfg.ui_lang == "ru";
+        let label = if muted {
+            if cfg.mic_mute_all && affected_count > 1 {
+                if ru { "Все микрофоны выкл." } else { "All microphones muted" }
+            } else if ru {
+                "Микрофон выключен"
+            } else {
+                "Microphone muted"
+            }
+        } else if cfg.mic_mute_all && affected_count > 1 {
+            if ru { "Все микрофоны вкл." } else { "All microphones live" }
+        } else if ru {
+            "Микрофон включён"
+        } else {
+            "Microphone live"
+        };
+
+        if self.mic_toast_hwnd.is_invalid() {
+            let hwnd = unsafe {
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    windows::core::w!("STATIC"),
+                    windows::core::w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            if hwnd.is_invalid() {
+                return;
+            }
+            win32_api::set_excluded_from_peek(hwnd, true);
+            self.mic_toast_hwnd = hwnd;
+        }
+
+        if self.mic_toast_renderer.is_none() {
+            let Ok(r) = FlyoutRenderer::new() else {
+                return;
+            };
+            self.mic_toast_renderer = Some(r);
+        }
+
+        let Some(r) = self.mic_toast_renderer.as_mut() else {
+            return;
+        };
+
+        let w = 236i32;
+        let h = 44i32;
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let work = monitor_work_area(pt.x, pt.y);
+        let x = work.left + (work.right - work.left - w) / 2;
+        let y = work.bottom - h - 22;
+        let bg_buf = vec![0u8; (w * h * 4) as usize];
+
+        let is_dark = cfg.ui_theme != crate::config::UiTheme::Light;
+        r.set_backdrop_luma(if is_dark { 24.0 } else { 220.0 });
+        let pal = r.palette(&cfg);
+        if r.begin_frame(w, h, &bg_buf) {
+            let pill_bg = if is_dark {
+                crate::flyout_canvas::RgbaF::new(0.08, 0.10, 0.14, 0.92)
+            } else {
+                crate::flyout_canvas::RgbaF::new(0.97, 0.98, 1.0, 0.95)
+            };
+            let accent_border = if muted { pal.danger } else { pal.success };
+            r.fill_rounded_rect(1.0, 1.0, (w - 2) as f32, (h - 2) as f32, 14.0, pill_bg);
+            r.stroke_rounded_rect(
+                1.0,
+                1.0,
+                (w - 2) as f32,
+                (h - 2) as f32,
+                14.0,
+                1.35,
+                crate::flyout_canvas::RgbaF::new(
+                    accent_border.r,
+                    accent_border.g,
+                    accent_border.b,
+                    0.75,
+                ),
+            );
+            mic::draw_mic_glyph(r, 26.0, (h as f32) * 0.5, muted, pal.success, pal.danger);
+            r.draw_text(
+                label,
+                46.0,
+                0.0,
+                (w - 58) as f32,
+                h as f32,
+                crate::flyout_canvas::FontKind::BodyBold,
+                crate::flyout_canvas::TextAlign::Left,
+                pal.text,
+            );
+            r.end_and_present(self.mic_toast_hwnd, x, y, 255);
+        }
+
+        unsafe {
+            let _ = ShowWindow(self.mic_toast_hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetTimer(Some(self.flyout_hwnd), TIMER_MIC_TOAST, 1250, None);
+        }
+    }
+
+    fn hide_mic_toast(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.flyout_hwnd), TIMER_MIC_TOAST);
+            if !self.mic_toast_hwnd.is_invalid() {
+                let _ = ShowWindow(self.mic_toast_hwnd, SW_HIDE);
+            }
+        }
+        if let Some(r) = self.mic_toast_renderer.as_mut() {
+            r.release_idle_surface();
+        }
+    }
+
+    fn destroy_mic_toast(&mut self) {
+        self.hide_mic_toast();
+        self.mic_toast_renderer = None;
+        if !self.mic_toast_hwnd.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.mic_toast_hwnd);
+            }
+            self.mic_toast_hwnd = HWND::default();
+        }
+    }
+
     fn open_flyout(&mut self, kind: FlyoutKind) -> DeferredWinOps {
         let mut ops = DeferredWinOps::default();
         let ax = self.shared.anchor_x.load(Ordering::Acquire);
@@ -2014,12 +2194,13 @@ impl UiThreadState {
             }
         }
 
-        let ru = self.cfg().ui_lang == "ru";
+        let cfg_snap = self.cfg();
+        let ru = cfg_snap.ui_lang == "ru";
 
         self.active = match kind {
-            FlyoutKind::Volume => ActiveFlyout::Volume(VolumeState::refresh_new()),
+            FlyoutKind::Volume => ActiveFlyout::Volume(VolumeState::refresh_new(&cfg_snap)),
             FlyoutKind::Mixer => {
-                let st = MixerState::open_fresh(ru);
+                let st = MixerState::open_fresh(&cfg_snap);
                 st.prewarm_icons(&mut self.renderer);
                 ActiveFlyout::Mixer(st)
             }
@@ -2371,8 +2552,10 @@ impl UiThreadState {
         if matches!(&self.active, ActiveFlyout::StartMenu(s) if s.is_scrolling()) {
             return Some(8); // ~125Hz frame-paced layered scroll (zero DWM/CPU saturation)
         }
-        if matches!(&self.active, ActiveFlyout::Mixer(_)) {
-            return Some(33); // ~30 FPS live audio peak meters only while mixer is open
+        if matches!(&self.active, ActiveFlyout::Mixer(_))
+            || matches!(&self.active, ActiveFlyout::Volume(v) if v.mic.available)
+        {
+            return Some(33); // ~30 FPS live audio peak meters only while volume/mixer is open
         }
         if !matches!(self.active, ActiveFlyout::None) {
             return Some(50); // ~20 FPS async Liquid Glass backdrop updates while open
@@ -2478,8 +2661,16 @@ impl UiThreadState {
             }
             return ops;
         }
-        if let ActiveFlyout::Volume(v) = &mut self.active {
-            v.poll_pending_chime();
+        if matches!(self.active, ActiveFlyout::Volume(_)) {
+            let cfg_snap = self.cfg();
+            let mut needs_redraw = false;
+            if let ActiveFlyout::Volume(v) = &mut self.active {
+                v.poll_pending_chime();
+                needs_redraw = v.tick_meters(&cfg_snap);
+            }
+            if needs_redraw {
+                self.redraw_active(255, 0);
+            }
         }
         if let ActiveFlyout::Mixer(m) = &mut self.active {
             m.poll_pending_chime();
@@ -2503,8 +2694,9 @@ impl UiThreadState {
     }
 
     fn layout_active(&mut self, ax: i32, ay: i32) {
+        let cfg_snap = self.cfg();
         let (w, h) = match &self.active {
-            ActiveFlyout::Volume(s) => s.desired_size(),
+            ActiveFlyout::Volume(s) => s.desired_size(&cfg_snap),
             ActiveFlyout::Mixer(s) => s.desired_size(),
             ActiveFlyout::Clock(s) => s.desired_size(),
             ActiveFlyout::Network(s) => s.desired_size(),
@@ -3702,6 +3894,7 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_CMD_CONFIG => {
             let ops = with_ui(|st| {
+                st.sync_mic_hotkey();
                 let cfg = st.cfg();
                 let mut ops = DeferredWinOps::default();
                 let previews_on = !cfg.paused && cfg.flyout_previews;
@@ -3729,6 +3922,8 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_CMD_SHUTDOWN => {
             let ops = with_ui(|st| {
+                st.unregister_mic_hotkey();
+                st.destroy_mic_toast();
                 let mut o = st.close_flyout();
                 let o2 = st.close_preview();
                 if o2.hide_preview.is_some() {
@@ -3739,6 +3934,31 @@ unsafe extern "system" fn flyout_wnd_proc(
             .unwrap_or_default();
             ops.execute();
             unsafe { PostQuitMessage(0); }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if (wparam.0 as i32) == mic::HOTKEY_MIC_MUTE_ID {
+                let _ = with_ui(|st| {
+                    let cfg = st.cfg();
+                    if cfg.paused || !cfg.mic_control_enabled {
+                        return;
+                    }
+                    if let Some(res) = mic::toggle_mic_mute_global(cfg.mic_mute_all) {
+                        match &mut st.active {
+                            ActiveFlyout::Volume(v) => {
+                                v.mic.refresh();
+                                st.redraw_active(255, 0);
+                            }
+                            ActiveFlyout::Mixer(m) => {
+                                m.mic.refresh();
+                                st.redraw_active(255, 0);
+                            }
+                            _ => {}
+                        }
+                        st.show_mic_toast(res.muted, res.affected_count);
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_CMD_HOVER_CHECK => {
@@ -3812,8 +4032,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                 return LRESULT(0);
             }
             let ops = with_ui(|st| match id {
+                TIMER_MIC_TOAST => {
+                    st.hide_mic_toast();
+                    DeferredWinOps::default()
+                }
                 TIMER_LIVE_TICK => {
-                    let ru = st.cfg().ui_lang == "ru";
+                    let cfg_snap = st.cfg();
                     match &mut st.active {
                         ActiveFlyout::Clock(_) => st.redraw_active(255, 0),
                         ActiveFlyout::Network(net) => {
@@ -3830,12 +4054,17 @@ unsafe extern "system" fn flyout_wnd_proc(
                             st.redraw_active(255, 0);
                         }
                         ActiveFlyout::Volume(vol) if vol.drag_target.is_none() => {
-                            vol.refresh();
-                            st.redraw_active(255, 0);
+                            let prev_sz = vol.desired_size(&cfg_snap);
+                            vol.refresh(&cfg_snap);
+                            if vol.desired_size(&cfg_snap) != prev_sz {
+                                st.relayout_and_redraw_active();
+                            } else {
+                                st.redraw_active(255, 0);
+                            }
                         }
                         ActiveFlyout::Mixer(mix) if !mix.is_dragging() => {
                             let prev_sz = mix.desired_size();
-                            mix.refresh(ru);
+                            mix.refresh(&cfg_snap);
                             mix.prewarm_icons(&mut st.renderer);
                             if mix.desired_size() != prev_sz {
                                 st.relayout_and_redraw_active();
@@ -3917,11 +4146,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                 }
                 let w = st.active_rect.right - st.active_rect.left;
                 let h = st.active_rect.bottom - st.active_rect.top;
-                let ru = st.cfg().ui_lang == "ru";
+                let cfg_snap = st.cfg();
+                let ru = cfg_snap.ui_lang == "ru";
                 let mut resized = false;
                 let changed = match &mut st.active {
-                    ActiveFlyout::Volume(s) => s.on_mouse_move(x, y, w),
-                    ActiveFlyout::Mixer(s) => s.on_mouse_move(x, y, w, h),
+                    ActiveFlyout::Volume(s) => s.on_mouse_move(x, y, w, &cfg_snap),
+                    ActiveFlyout::Mixer(s) => s.on_mouse_move(x, y, w, h, &cfg_snap),
                     ActiveFlyout::Clock(s) => {
                         let c = s.on_mouse_move(x, y, w, ru);
                         if s.desired_size().1 != h {
@@ -4009,10 +4239,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let sy = st.active_rect.top + y;
                 let cfg_snap = st.cfg();
                 let ru = cfg_snap.ui_lang == "ru";
-                let mixer_enabled = cfg_snap.flyout_mixer;
                 match &mut st.active {
                     ActiveFlyout::Volume(s) if !right => {
-                        match s.on_mouse_down(x, y, w, h, mixer_enabled) {
+                        match s.on_mouse_down(x, y, w, h, &cfg_snap) {
                             VolumeAction::Redraw => {
                                 if s.drag_target.is_some() {
                                     st.shared.flyout_captured.store(true, Ordering::Release);
@@ -4030,7 +4259,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                             VolumeAction::None => {}
                         }
                     }
-                    ActiveFlyout::Mixer(s) if !right => match s.on_mouse_down(x, y, w, h, ru) {
+                    ActiveFlyout::Mixer(s) if !right => match s.on_mouse_down(x, y, w, h, &cfg_snap) {
                         MixerAction::Redraw => {
                             if s.is_dragging() {
                                 st.shared.flyout_captured.store(true, Ordering::Release);

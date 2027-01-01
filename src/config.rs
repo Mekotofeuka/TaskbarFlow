@@ -113,6 +113,10 @@ pub struct Config {
 
     pub flyout_volume: bool,
     pub flyout_mixer: bool,
+    pub mic_control_enabled: bool,
+    pub mic_mute_all: bool,
+    pub mic_hotkey: String,
+    pub bt_battery_enabled: bool,
     pub flyout_clock: bool,
     pub flyout_network: bool,
     pub flyout_tray_overflow: bool,
@@ -177,6 +181,10 @@ impl Default for Config {
 
             flyout_volume: true,
             flyout_mixer: true,
+            mic_control_enabled: true,
+            mic_mute_all: false,
+            mic_hotkey: String::new(),
+            bt_battery_enabled: true,
             flyout_clock: true,
             flyout_network: true,
             flyout_tray_overflow: true,
@@ -241,6 +249,8 @@ impl Config {
         self.night_light_brightness = self.night_light_brightness.clamp(40, 100);
         self.flyout_rounding = self.flyout_rounding.clamp(0, 32);
         self.flyout_preview_delay_ms = self.flyout_preview_delay_ms.clamp(0, 1000);
+        self.mic_hotkey = crate::flyouts::mic::normalize_hotkey_or_empty(&self.mic_hotkey)
+            .unwrap_or_default();
         if !matches!(
             self.start_apps_view.as_str(),
             "all" | "frequent" | "recent" | "folders" | "shortcuts" | "system"

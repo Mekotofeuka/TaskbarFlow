@@ -43,7 +43,7 @@ enum UiMessage {
     MinimizeWindow,
     ToggleMaximize,
     CloseWindow,
-    ApplyConfig { config: Config },
+    ApplyConfig { config: Box<Config> },
     TogglePause,
     RestartEngine,
     OpenAppFolder,
@@ -336,7 +336,9 @@ pub fn run_ui(config_path: PathBuf) -> anyhow::Result<()> {
                         let (r, g, b) = theme_bg_rgb(dark);
                         win32_api::apply_window_bg_brush(hwnd, r, g, b);
                         win32_api::set_dark_titlebar(hwnd, dark);
-                        if !ipc_tray::send_ipc(&IpcRequest::ApplyConfig { config: config.clone() }) {
+                        if !ipc_tray::send_ipc(&IpcRequest::ApplyConfig {
+                            config: (*config).clone(),
+                        }) {
                             let _ = config.save(&config_path);
                         }
                     }

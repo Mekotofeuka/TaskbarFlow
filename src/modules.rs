@@ -45,6 +45,7 @@ pub fn needs_flyouts(cfg: &Config) -> bool {
     !cfg.paused
         && (cfg.flyout_volume
             || cfg.flyout_mixer
+            || (cfg.mic_control_enabled && !cfg.mic_hotkey.is_empty())
             || cfg.flyout_clock
             || cfg.flyout_network
             || cfg.flyout_tray_overflow
@@ -341,12 +342,17 @@ pub fn describe_modules(cfg: &Config, daemon_running: bool) -> Vec<ModuleStatus>
         ),
         m(
             "mic_and_battery",
-            ModuleStage::Planned,
-            false,
-            false,
-            &[],
-            "Quick microphone mute and Bluetooth device battery indicator (planned)",
-            "Быстрый мьют микрофона и заряд Bluetooth-устройств (в планах)",
+            ModuleStage::Available,
+            cfg.mic_control_enabled || cfg.bt_battery_enabled,
+            active(cfg.mic_control_enabled || cfg.bt_battery_enabled),
+            &[
+                "mic_control_enabled",
+                "mic_mute_all",
+                "mic_hotkey",
+                "bt_battery_enabled",
+            ],
+            "Quick microphone mute/slider/hotkey and Bluetooth & wireless HID battery indicator",
+            "Быстрый мьют микрофона с горячей клавишей и заряд Bluetooth-наушников и мыши",
         ),
         m(
             "media_and_sleep",
@@ -399,6 +405,9 @@ mod tests {
             mirror_tray_to_secondary: false,
             flyout_volume: false,
             flyout_mixer: false,
+            mic_control_enabled: false,
+            mic_hotkey: String::new(),
+            bt_battery_enabled: false,
             flyout_clock: false,
             flyout_network: false,
             flyout_tray_overflow: false,

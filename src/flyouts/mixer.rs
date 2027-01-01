@@ -1,12 +1,15 @@
 use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
+use crate::flyouts::bt_battery::{self, WirelessDeviceBattery};
+use crate::flyouts::mic::{self, MIC_STRIP_H, MicState, MicStripLayout};
 use crate::flyouts::volume::{
-    AudioDevice, device_friendly_name, device_id, draw_slider, draw_speaker_glyph, open_shell_uri,
-    play_volume_feedback, set_default_audio_device, snap_volume_and_mute,
+    AudioDevice, device_container_id, device_friendly_name, device_id, draw_slider,
+    draw_speaker_glyph, open_shell_uri, play_volume_feedback, set_default_audio_device,
+    snap_volume_and_mute,
 };
 use crate::os_compat;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
@@ -63,6 +66,7 @@ pub enum MixerAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MixerDragTarget {
     Master,
+    Mic,
     App(usize),
     Scrollbar { grab_offset: i32 },
 }
@@ -532,6 +536,8 @@ pub struct MixerState {
     master_meter: Option<IAudioMeterInformation>,
     pub devices: Vec<AudioDevice>,
     pub master_devices_open: bool,
+    pub mic: MicState,
+    pub peripherals: Vec<WirelessDeviceBattery>,
     apps: Vec<MixerApp>,
     expanded_route_key: Option<String>,
     policy_available: bool,
@@ -545,7 +551,7 @@ pub struct MixerState {
 }
 
 impl MixerState {
-    pub fn open_fresh(ru: bool) -> Self {
+    pub fn open_fresh(cfg: &Config) -> Self {
         let mut st = Self {
             master_vol: 0.5,
             master_muted: false,
@@ -555,6 +561,8 @@ impl MixerState {
             master_meter: None,
             devices: Vec::new(),
             master_devices_open: false,
+            mic: MicState::default(),
+            peripherals: Vec::new(),
             apps: Vec::new(),
             expanded_route_key: None,
             policy_available: false,
@@ -566,7 +574,7 @@ impl MixerState {
             pending_chime_at: None,
             reset_flash_until: None,
         };
-        st.refresh(ru);
+        st.refresh(cfg);
         st
     }
 
@@ -582,7 +590,8 @@ impl MixerState {
         }
     }
 
-    pub fn refresh(&mut self, ru: bool) {
+    pub fn refresh(&mut self, cfg: &Config) {
+        let ru = cfg.ui_lang == "ru";
         let prev_peaks: HashMap<String, f32> = self
             .apps
             .iter()
@@ -592,8 +601,29 @@ impl MixerState {
         let policy = AudioPolicyConfig::try_open();
         self.policy_available = policy.is_some();
 
-        let (master_vol, master_muted, master_ep, master_meter, devices, mut apps) =
+        let (master_vol, master_muted, master_ep, master_meter, mut devices, mut apps) =
             query_all_endpoints_audio(ru, policy.as_ref(), &locks);
+
+        if cfg.bt_battery_enabled {
+            let snap = bt_battery::query_cached_snapshot(false);
+            let mut audio_cids = HashSet::new();
+            let mut audio_names = Vec::with_capacity(devices.len());
+            for dev in &mut devices {
+                dev.battery_pct = snap.lookup_audio_device(dev.container_id.as_deref(), &dev.name);
+                if let Some(ref cid) = dev.container_id {
+                    audio_cids.insert(cid.clone());
+                }
+                audio_names.push(dev.name.to_ascii_lowercase());
+            }
+            self.peripherals = snap.non_audio_peripherals(&audio_cids, &audio_names);
+        } else {
+            self.peripherals.clear();
+        }
+        if cfg.mic_control_enabled {
+            self.mic.refresh();
+        } else {
+            self.mic = MicState::default();
+        }
 
         for app in &mut apps {
             if let Some(&prev) = prev_peaks.get(&app.key) {
@@ -665,6 +695,10 @@ impl MixerState {
             }
         }
 
+        if self.mic.tick_meter() {
+            changed = true;
+        }
+
         if let Some(until) = self.reset_flash_until
             && Instant::now() >= until
         {
@@ -712,6 +746,17 @@ impl MixerState {
         MASTER_BASE_H + extra
     }
 
+    fn extra_top_height(&self) -> f32 {
+        let mut h = 0.0f32;
+        if self.mic.available {
+            h += MIC_STRIP_H + 8.0;
+        }
+        if !self.peripherals.is_empty() {
+            h += 34.0;
+        }
+        h
+    }
+
     fn route_dropdown_height(&self, app: &MixerApp) -> f32 {
         if self.expanded_route_key.as_deref() == Some(app.key.as_str()) {
             let rows = (1 + self.devices.len().min(6)) as f32;
@@ -736,13 +781,13 @@ impl MixerState {
     }
 
     pub fn desired_size(&self) -> (i32, i32) {
-        let chrome = HEADER_H + self.master_section_height() + 26.0 + FOOTER_H;
+        let chrome = HEADER_H + self.master_section_height() + self.extra_top_height() + 26.0 + FOOTER_H;
         let ideal = (chrome + self.total_content_height()).ceil() as i32;
         (MIXER_W, ideal.clamp(MIXER_MIN_H, MIXER_MAX_H))
     }
 
     fn list_viewport(&self, h: i32) -> (f32, f32) {
-        let top = HEADER_H + self.master_section_height() + 22.0;
+        let top = HEADER_H + self.master_section_height() + self.extra_top_height() + 22.0;
         let bottom = (h as f32) - FOOTER_H - 4.0;
         (top, (bottom - top).max(40.0))
     }
@@ -836,21 +881,26 @@ impl MixerState {
         r.stroke_rounded_rect(14.0, master_y, wf - 28.0, master_h, 12.0, 1.0, pal.border);
 
         // Active default device selector row inside master card
-        let dev_name = self
-            .devices
-            .iter()
-            .find(|d| d.is_default)
+        let active_dev = self.devices.iter().find(|d| d.is_default);
+        let dev_name = active_dev
             .map(|d| d.name.as_str())
             .unwrap_or(if ru { "Устройство не найдено" } else { "No output device" });
         let dev_row_hov = self.hit_rect(18.0, master_y + 4.0, wf - 36.0, 28.0);
         if dev_row_hov {
             r.fill_rounded_rect(18.0, master_y + 4.0, wf - 36.0, 28.0, 8.0, pal.card_hover);
         }
+        let hdr_bat_w = if cfg.bt_battery_enabled
+            && let Some(pct) = active_dev.and_then(|d| d.battery_pct)
+        {
+            bt_battery::draw_battery_badge(r, wf - 46.0, master_y + 18.0, pct, pal) + 8.0
+        } else {
+            0.0
+        };
         r.draw_text(
             dev_name,
             26.0,
             master_y + 4.0,
-            wf - 74.0,
+            (wf - 74.0 - hdr_bat_w).max(60.0),
             28.0,
             FontKind::Sm,
             TextAlign::Left,
@@ -886,11 +936,18 @@ impl MixerState {
                         },
                     );
                 }
+                let dev_bat_w = if cfg.bt_battery_enabled
+                    && let Some(pct) = dev.battery_pct
+                {
+                    bt_battery::draw_battery_badge(r, wf - 28.0, ry + 13.0, pct, pal) + 8.0
+                } else {
+                    0.0
+                };
                 r.draw_text(
                     &dev.name,
                     30.0,
                     ry,
-                    wf - 68.0,
+                    (wf - 68.0 - dev_bat_w).max(60.0),
                     26.0,
                     FontKind::Xs,
                     TextAlign::Left,
@@ -957,6 +1014,36 @@ impl MixerState {
             TextAlign::Right,
             pal.text,
         );
+
+        // Optional microphone + wireless peripherals cards below master
+        let mut extra_y = HEADER_H + self.master_section_height();
+        let mut mic_tip: Option<(f32, f32, String)> = None;
+        if cfg.mic_control_enabled && self.mic.available {
+            let lay = MicStripLayout::compute(14.0, extra_y, wf - 28.0);
+            mic_tip = mic::render_mic_strip(
+                r,
+                &self.mic,
+                &lay,
+                self.hover_x,
+                self.hover_y,
+                self.drag_target == Some(MixerDragTarget::Mic),
+                cfg.mic_mute_all,
+                &cfg.mic_hotkey,
+                pal,
+                ru,
+            );
+            extra_y += MIC_STRIP_H + 8.0;
+        }
+        if cfg.bt_battery_enabled && !self.peripherals.is_empty() {
+            bt_battery::render_peripherals_strip(
+                r,
+                &self.peripherals,
+                14.0,
+                extra_y,
+                wf - 28.0,
+                pal,
+            );
+        }
 
         // Section label above app list
         let (vp_top, vp_h) = self.list_viewport(h);
@@ -1033,35 +1120,9 @@ impl MixerState {
             } else {
                 "Lock volume"
             };
-            let text_w = r
-                .measure_text_x(tip, tip.chars().count(), FontKind::Xs)
-                .max(80.0);
-            let tip_w = (text_w + 18.0).min(wf - 20.0);
-            let tip_h = 24.0;
-            let tip_x = (lx + 12.0 - tip_w * 0.5).clamp(10.0, wf - tip_w - 10.0);
-            let tip_y = if ly - tip_h - 6.0 >= 8.0 {
-                ly - tip_h - 6.0
-            } else {
-                ly + 28.0
-            };
-            let is_dark = pal.text.r > 0.5;
-            let tip_bg = if is_dark {
-                RgbaF::new(0.09, 0.11, 0.15, 0.96)
-            } else {
-                RgbaF::new(0.98, 0.99, 1.0, 0.97)
-            };
-            r.fill_rounded_rect(tip_x, tip_y, tip_w, tip_h, 7.0, tip_bg);
-            r.stroke_rounded_rect(tip_x, tip_y, tip_w, tip_h, 7.0, 1.0, pal.border);
-            r.draw_text(
-                tip,
-                tip_x + 6.0,
-                tip_y,
-                tip_w - 12.0,
-                tip_h,
-                FontKind::Xs,
-                TextAlign::Center,
-                pal.text,
-            );
+            mic::draw_tooltip_pill(r, lx, ly, 24.0, tip, wf, pal);
+        } else if let Some((mx, my, tip)) = mic_tip {
+            mic::draw_tooltip_pill(r, mx, my, 28.0, &tip, wf, pal);
         }
 
         // Scrollbar thumb when content overflows
@@ -1420,7 +1481,7 @@ impl MixerState {
         lock_tip
     }
 
-    pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, h: i32, ru: bool) -> MixerAction {
+    pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, h: i32, cfg: &Config) -> MixerAction {
         let wf = w as f32;
         let hf = h as f32;
         let xf = x as f32;
@@ -1438,7 +1499,7 @@ impl MixerState {
             }
             self.expanded_route_key = None;
             self.reset_flash_until = Some(Instant::now() + Duration::from_millis(1400));
-            self.refresh(ru);
+            self.refresh(cfg);
             return MixerAction::ResizeRedraw;
         }
 
@@ -1459,7 +1520,7 @@ impl MixerState {
                     let id = dev.id.clone();
                     let _ = set_default_audio_device(&id);
                     self.master_devices_open = false;
-                    self.refresh(ru);
+                    self.refresh(cfg);
                     return MixerAction::ResizeRedraw;
                 }
             }
@@ -1483,6 +1544,30 @@ impl MixerState {
             self.apply_master_slider((xf - m_track_x) / m_track_w);
             self.drag_target = Some(MixerDragTarget::Master);
             return MixerAction::Redraw;
+        }
+
+        // Microphone strip
+        if cfg.mic_control_enabled && self.mic.available {
+            let mic_y = HEADER_H + self.master_section_height();
+            let lay = MicStripLayout::compute(14.0, mic_y, wf - 28.0);
+            if yf >= lay.mute_y - 2.0
+                && yf <= lay.mute_y + lay.mute_size + 2.0
+                && xf >= lay.mute_x - 2.0
+                && xf <= lay.mute_x + lay.mute_size + 2.0
+            {
+                self.mic.toggle_mute(cfg.mic_mute_all);
+                return MixerAction::Redraw;
+            }
+            if yf >= lay.y + 18.0
+                && yf <= lay.y + MIC_STRIP_H
+                && xf >= lay.slider_x - 8.0
+                && xf <= lay.slider_x + lay.slider_w + 8.0
+            {
+                self.mic
+                    .apply_slider((xf - lay.slider_x) / lay.slider_w, cfg.mic_mute_all);
+                self.drag_target = Some(MixerDragTarget::Mic);
+                return MixerAction::Redraw;
+            }
         }
 
         // Footer buttons
@@ -1527,7 +1612,7 @@ impl MixerState {
                 let drop_h = self.route_dropdown_height(&self.apps[i]);
                 let total_h = APP_CARD_H + drop_h;
                 if yf >= ay && yf <= ay + total_h && xf >= card_x && xf <= card_x + card_w {
-                    return self.handle_app_card_click(i, xf, yf, card_x, ay, card_w, ru);
+                    return self.handle_app_card_click(i, xf, yf, card_x, ay, card_w, cfg);
                 }
                 ay += total_h + APP_CARD_GAP;
             }
@@ -1545,7 +1630,7 @@ impl MixerState {
         card_x: f32,
         card_y: f32,
         card_w: f32,
-        ru: bool,
+        cfg: &Config,
     ) -> MixerAction {
         let can_route =
             self.policy_available && !self.apps[idx].is_system_sounds && !self.devices.is_empty();
@@ -1628,7 +1713,7 @@ impl MixerState {
                 }
                 self.apps[idx].routed_device_id = None;
                 self.expanded_route_key = None;
-                self.refresh(ru);
+                self.refresh(cfg);
                 return MixerAction::ResizeRedraw;
             } else if row > 0 {
                 let dev_idx = (row - 1) as usize;
@@ -1640,7 +1725,7 @@ impl MixerState {
                     }
                     self.apps[idx].routed_device_id = Some(dev_id);
                     self.expanded_route_key = None;
-                    self.refresh(ru);
+                    self.refresh(cfg);
                     return MixerAction::ResizeRedraw;
                 }
             }
@@ -1649,7 +1734,7 @@ impl MixerState {
         MixerAction::None
     }
 
-    pub fn on_mouse_move(&mut self, x: i32, y: i32, w: i32, h: i32) -> bool {
+    pub fn on_mouse_move(&mut self, x: i32, y: i32, w: i32, h: i32, cfg: &Config) -> bool {
         self.hover_x = x;
         self.hover_y = y;
         let wf = w as f32;
@@ -1659,6 +1744,12 @@ impl MixerState {
                 let m_track_x = 62.0;
                 let m_track_w = wf - 126.0;
                 self.apply_master_slider((xf - m_track_x) / m_track_w);
+                true
+            }
+            Some(MixerDragTarget::Mic) => {
+                let lay = MicStripLayout::compute(14.0, 0.0, wf - 28.0);
+                self.mic
+                    .apply_slider((xf - lay.slider_x) / lay.slider_w, cfg.mic_mute_all);
                 true
             }
             Some(MixerDragTarget::App(idx)) if idx < self.apps.len() => {
@@ -1864,10 +1955,13 @@ fn query_all_endpoints_audio(
                     continue;
                 };
                 let dev_name = device_friendly_name(&dev).unwrap_or_else(|| dev_id_str.clone());
+                let container_id = device_container_id(&dev);
                 devices.push(AudioDevice {
                     is_default: dev_id_str == default_id,
                     id: dev_id_str,
                     name: dev_name,
+                    container_id,
+                    battery_pct: None,
                 });
                 collect_device_sessions(&dev, ru, policy, locks, &mut groups, &mut group_order);
             }

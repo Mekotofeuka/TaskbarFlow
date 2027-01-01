@@ -427,10 +427,58 @@ pub struct MicState {
     pub muted: bool,
     pub peak: f32,
     pub smooth_peak: f32,
+    meter_zone: u8,
+    meter_color: Option<RgbaF>,
     default_endpoint: Option<IAudioEndpointVolume>,
     all_endpoints: Vec<IAudioEndpointVolume>,
     meter: Option<IAudioMeterInformation>,
     monitor: Option<MicMonitor>,
+}
+
+const METER_AMBER: RgbaF = RgbaF::new(0.94, 0.66, 0.12, 1.0);
+
+/// Zone transition with hysteresis so voice peaks hovering around a boundary never flicker.
+/// Zones: 0 = green (normal), 1 = amber (loud), 2 = red (clipping).
+pub fn next_meter_zone(prev: u8, peak: f32) -> u8 {
+    match prev {
+        2 => {
+            if peak < 0.72 {
+                0
+            } else if peak < 0.86 {
+                1
+            } else {
+                2
+            }
+        }
+        1 => {
+            if peak >= 0.94 {
+                2
+            } else if peak < 0.72 {
+                0
+            } else {
+                1
+            }
+        }
+        _ => {
+            if peak >= 0.94 {
+                2
+            } else if peak >= 0.80 {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+pub fn lerp_rgba(a: RgbaF, b: RgbaF, t: f32) -> RgbaF {
+    let f = t.clamp(0.0, 1.0);
+    RgbaF::new(
+        a.r + (b.r - a.r) * f,
+        a.g + (b.g - a.g) * f,
+        a.b + (b.b - a.b) * f,
+        a.a + (b.a - a.a) * f,
+    )
 }
 
 impl MicState {
@@ -499,6 +547,8 @@ impl MicState {
         self.muted = false;
         self.peak = 0.0;
         self.smooth_peak = 0.0;
+        self.meter_zone = 0;
+        self.meter_color = None;
         self.default_endpoint = None;
         self.all_endpoints.clear();
         self.meter = None;
@@ -521,7 +571,11 @@ impl MicState {
         }
     }
 
-    /// Samples live voice peak (~30 Hz while flyout is open; zero work when closed).
+    pub fn is_meter_active(&self) -> bool {
+        self.available && !self.muted && (self.smooth_peak > 0.008 || self.is_listening())
+    }
+
+    /// Samples live voice peak (~30-60 Hz while flyout is open; zero work when closed).
     pub fn tick_meter(&mut self) -> bool {
         if !self.available {
             return false;
@@ -543,12 +597,38 @@ impl MicState {
         };
         let level = linear_peak_to_meter(raw);
         let next = if level > self.smooth_peak {
-            self.smooth_peak + (level - self.smooth_peak) * 0.62
+            self.smooth_peak + (level - self.smooth_peak) * 0.48
         } else {
-            (self.smooth_peak * 0.84).max(level)
+            (self.smooth_peak * 0.87).max(level)
         };
         let next = if next < 0.008 { 0.0 } else { next };
-        if (next - self.smooth_peak).abs() > 0.004 || (level == 0.0 && self.smooth_peak > 0.0) {
+
+        let next_zone = if self.muted || next <= 0.008 {
+            0
+        } else {
+            next_meter_zone(self.meter_zone, next)
+        };
+        let zone_changed = next_zone != self.meter_zone;
+        self.meter_zone = next_zone;
+
+        // Smooth RGB transition so bar color glides rather than blinking at thresholds.
+        let target_col = match next_zone {
+            2 => RgbaF::new(0.95, 0.30, 0.34, 1.0),
+            1 => METER_AMBER,
+            _ => RgbaF::new(0.24, 0.82, 0.48, 1.0),
+        };
+        let prev_col = self.meter_color.unwrap_or(target_col);
+        let blended = lerp_rgba(prev_col, target_col, 0.18);
+        let color_moving = (blended.r - prev_col.r).abs() > 0.004
+            || (blended.g - prev_col.g).abs() > 0.004
+            || (blended.b - prev_col.b).abs() > 0.004;
+        self.meter_color = Some(blended);
+
+        if (next - self.smooth_peak).abs() > 0.003
+            || (level == 0.0 && self.smooth_peak > 0.0)
+            || zone_changed
+            || color_moving
+        {
             self.peak = level;
             self.smooth_peak = next;
             true
@@ -904,13 +984,7 @@ pub fn render_mic_strip(
     );
     let peak_fill = (layout.slider_w * clamped_peak).max(0.0);
     if peak_fill > 1.5 && !mic.muted {
-        let pcol = if clamped_peak >= 0.96 {
-            pal.danger
-        } else if clamped_peak >= 0.82 {
-            RgbaF::new(0.94, 0.66, 0.12, 1.0)
-        } else {
-            pal.success
-        };
+        let pcol = mic.meter_color.unwrap_or(pal.success);
         r.fill_rounded_rect(
             layout.slider_x,
             layout.slider_y + 7.5,
@@ -990,6 +1064,7 @@ pub fn render_mic_strip(
 }
 
 /// Renders a high-contrast floating tooltip pill clamped cleanly inside the flyout window.
+/// Automatically wraps longer explanations onto multiple neat lines.
 pub fn draw_tooltip_pill(
     r: &FlyoutRenderer,
     anchor_x: f32,
@@ -999,16 +1074,25 @@ pub fn draw_tooltip_pill(
     win_w: f32,
     pal: ThemePalette,
 ) {
-    let text_w = r
-        .measure_text_x(text, text.chars().count(), FontKind::Xs)
-        .max(80.0);
-    let tip_w = (text_w + 18.0).min(win_w - 20.0);
-    let tip_h = 24.0;
+    let max_box_w = (win_w - 20.0).max(120.0);
+    let max_inner_w = (max_box_w - 18.0).max(80.0);
+    let lines = wrap_tooltip_lines(r, text, max_inner_w);
+    let mut widest = 80.0f32;
+    for line in &lines {
+        widest = widest.max(r.measure_text_x(line, line.chars().count(), FontKind::Xs));
+    }
+    let tip_w = (widest + 18.0).min(max_box_w);
+    let line_h = 15.0f32;
+    let tip_h = if lines.len() <= 1 {
+        24.0
+    } else {
+        (lines.len() as f32) * line_h + 10.0
+    };
     let tip_x = (anchor_x + anchor_w * 0.5 - tip_w * 0.5).clamp(10.0, win_w - tip_w - 10.0);
     let tip_y = if anchor_y - tip_h - 6.0 >= 8.0 {
         anchor_y - tip_h - 6.0
     } else {
-        anchor_y + 30.0
+        anchor_y + 28.0
     };
     let is_dark = pal.text.r > 0.5;
     let tip_bg = if is_dark {
@@ -1018,16 +1102,70 @@ pub fn draw_tooltip_pill(
     };
     r.fill_rounded_rect(tip_x, tip_y, tip_w, tip_h, 7.0, tip_bg);
     r.stroke_rounded_rect(tip_x, tip_y, tip_w, tip_h, 7.0, 1.0, pal.border);
-    r.draw_text(
-        text,
-        tip_x + 6.0,
-        tip_y,
-        tip_w - 12.0,
-        tip_h,
-        FontKind::Xs,
-        TextAlign::Center,
-        pal.text,
-    );
+    if lines.len() <= 1 {
+        r.draw_text(
+            lines.first().map(String::as_str).unwrap_or(text),
+            tip_x + 6.0,
+            tip_y,
+            tip_w - 12.0,
+            tip_h,
+            FontKind::Xs,
+            TextAlign::Center,
+            pal.text,
+        );
+    } else {
+        let mut ly = tip_y + 5.0;
+        for line in &lines {
+            r.draw_text(
+                line,
+                tip_x + 9.0,
+                ly,
+                tip_w - 18.0,
+                line_h,
+                FontKind::Xs,
+                TextAlign::Left,
+                pal.text,
+            );
+            ly += line_h;
+        }
+    }
+}
+
+fn wrap_tooltip_lines(r: &FlyoutRenderer, text: &str, max_w: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if r.measure_text_x(trimmed, trimmed.chars().count(), FontKind::Xs) <= max_w {
+            out.push(trimmed.to_string());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in trimmed.split_whitespace() {
+            let candidate = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if !cur.is_empty()
+                && r.measure_text_x(&candidate, candidate.chars().count(), FontKind::Xs) > max_w
+            {
+                out.push(cur);
+                cur = word.to_string();
+            } else {
+                cur = candidate;
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    if out.is_empty() {
+        out.push(text.to_string());
+    }
+    out
 }
 
 fn strip_windows_device_index(s: &str) -> &str {
@@ -1202,5 +1340,19 @@ mod tests {
         assert!((normal - 0.76).abs() < 0.02, "normal={normal}");
         assert_eq!(linear_peak_to_meter(1.0), 1.0);
         assert_eq!(linear_peak_to_meter(1.5), 1.0);
+    }
+
+    #[test]
+    fn meter_zone_hysteresis_prevents_boundary_flicker() {
+        assert_eq!(next_meter_zone(0, 0.78), 0);
+        assert_eq!(next_meter_zone(0, 0.81), 1);
+        // Hovering between 0.72 and 0.80 stays in amber instead of bouncing to green.
+        assert_eq!(next_meter_zone(1, 0.75), 1);
+        assert_eq!(next_meter_zone(1, 0.70), 0);
+        // Entering red at >= 0.94 stays red down to 0.86.
+        assert_eq!(next_meter_zone(1, 0.95), 2);
+        assert_eq!(next_meter_zone(2, 0.88), 2);
+        assert_eq!(next_meter_zone(2, 0.84), 1);
+        assert_eq!(next_meter_zone(2, 0.65), 0);
     }
 }

@@ -85,6 +85,7 @@ use windows::core::PCWSTR;
 
 const FLYOUT_CLASS: PCWSTR = windows::core::w!("TaskbarFlow_LiquidFlyout");
 const PREVIEW_CLASS: PCWSTR = windows::core::w!("TaskbarFlow_LiquidPreview");
+const SLEEP_BADGE_CLASS: PCWSTR = windows::core::w!("TaskbarFlow_SleepBadge");
 
 const WM_CMD_OPEN: u32 = WM_APP + 50;
 const WM_CMD_CLOSE: u32 = WM_APP + 51;
@@ -1451,6 +1452,9 @@ struct UiThreadState {
     registered_mic_hotkey: Option<String>,
     mic_toast_hwnd: HWND,
     mic_toast_renderer: Option<FlyoutRenderer>,
+    sleep_badge_hwnd: HWND,
+    sleep_badge_renderer: Option<FlyoutRenderer>,
+    sleep_badge_visible: bool,
 }
 
 fn should_remark_fullscreen(fs_hwnd: HWND, restore_fg: Option<HWND>, current_fg: HWND) -> bool {
@@ -1728,6 +1732,9 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         registered_mic_hotkey: None,
         mic_toast_hwnd: HWND::default(),
         mic_toast_renderer: None,
+        sleep_badge_hwnd: HWND::default(),
+        sleep_badge_renderer: None,
+        sleep_badge_visible: false,
     });
 
     UI_STATE.with(|cell| {
@@ -2178,6 +2185,133 @@ impl UiThreadState {
         }
     }
 
+    fn sync_sleep_badge(&mut self) {
+        let cfg = self.cfg();
+        let snap = sleep_timer::snapshot();
+        if !snap.active || cfg.paused || !cfg.sleep_timer_enabled {
+            self.hide_sleep_badge();
+            return;
+        }
+
+        if self.sleep_badge_hwnd.is_invalid() {
+            let hwnd = unsafe {
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    SLEEP_BADGE_CLASS,
+                    windows::core::w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            if hwnd.is_invalid() {
+                return;
+            }
+            win32_api::set_excluded_from_peek(hwnd, true);
+            self.sleep_badge_hwnd = hwnd;
+        }
+
+        if self.sleep_badge_renderer.is_none() {
+            let Ok(r) = FlyoutRenderer::new() else {
+                return;
+            };
+            self.sleep_badge_renderer = Some(r);
+        }
+        let Some(r) = self.sleep_badge_renderer.as_mut() else {
+            return;
+        };
+
+        let time_str = sleep_timer::format_countdown(snap.remaining_secs);
+        let w = if time_str.len() > 5 { 92i32 } else { 78i32 };
+        let h = 26i32;
+
+        // Anchor directly above the volume tray icon when known, otherwise bottom-right of work area.
+        let vol_anchor = self
+            .shared
+            .hook_rects
+            .try_read()
+            .and_then(|s| (s.volume.len > 0).then_some(s.volume.items[0]));
+        let (x, y) = if let Some(vr) = vol_anchor {
+            let cx = (vr.left + vr.right) / 2;
+            let work = monitor_work_area(cx, vr.top);
+            let px = (cx - w / 2).clamp(work.left + 8, (work.right - w - 8).max(work.left + 8));
+            let py = (work.bottom - h - 6).max(work.top + 8);
+            (px, py)
+        } else {
+            let work = monitor_work_area(0, 0);
+            ((work.right - w - 12).max(work.left + 8), (work.bottom - h - 6).max(work.top + 8))
+        };
+
+        let bg_buf = vec![0u8; (w * h * 4) as usize];
+        let is_dark = cfg.ui_theme != crate::config::UiTheme::Light;
+        r.set_backdrop_luma(if is_dark { 24.0 } else { 220.0 });
+        let pal = r.palette(&cfg);
+        if r.begin_frame(w, h, &bg_buf) {
+            let pill_bg = if is_dark {
+                crate::flyout_canvas::RgbaF::new(0.08, 0.10, 0.15, 0.90)
+            } else {
+                crate::flyout_canvas::RgbaF::new(0.97, 0.98, 1.0, 0.94)
+            };
+            let brd = if snap.fading {
+                crate::flyout_canvas::RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.85)
+            } else {
+                crate::flyout_canvas::RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.45)
+            };
+            r.fill_rounded_rect(1.0, 1.0, (w - 2) as f32, (h - 2) as f32, 12.0, pill_bg);
+            r.stroke_rounded_rect(1.0, 1.0, (w - 2) as f32, (h - 2) as f32, 12.0, 1.2, brd);
+            r.fill_crescent_moon(15.0, (h as f32) * 0.5, 5.5, pal.accent);
+            r.draw_text(
+                &time_str,
+                25.0,
+                0.0,
+                (w - 31) as f32,
+                h as f32,
+                crate::flyout_canvas::FontKind::Xs,
+                crate::flyout_canvas::TextAlign::Center,
+                if snap.fading { pal.accent } else { pal.text },
+            );
+            r.end_and_present(self.sleep_badge_hwnd, x, y, 255);
+        }
+
+        if !self.sleep_badge_visible {
+            unsafe {
+                let _ = ShowWindow(self.sleep_badge_hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.sleep_badge_visible = true;
+        }
+    }
+
+    fn hide_sleep_badge(&mut self) {
+        if self.sleep_badge_visible && !self.sleep_badge_hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.sleep_badge_hwnd, SW_HIDE);
+            }
+        }
+        self.sleep_badge_visible = false;
+        if let Some(r) = self.sleep_badge_renderer.as_mut() {
+            r.release_idle_surface();
+        }
+    }
+
+    fn destroy_sleep_badge(&mut self) {
+        self.hide_sleep_badge();
+        self.sleep_badge_renderer = None;
+        if !self.sleep_badge_hwnd.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.sleep_badge_hwnd);
+            }
+            self.sleep_badge_hwnd = HWND::default();
+        }
+    }
+
     fn open_flyout(&mut self, kind: FlyoutKind) -> DeferredWinOps {
         let mut ops = DeferredWinOps::default();
         let ax = self.shared.anchor_x.load(Ordering::Acquire);
@@ -2232,7 +2366,8 @@ impl UiThreadState {
                 WM_CMD_MEDIA_READY,
             )),
             FlyoutKind::Mixer => {
-                let st = MixerState::open_fresh(&cfg_snap);
+                let mut st = MixerState::open_fresh(&cfg_snap);
+                st.set_work_area_height(target_work.bottom - target_work.top);
                 st.prewarm_icons(&mut self.renderer);
                 ActiveFlyout::Mixer(st)
             }
@@ -2564,7 +2699,9 @@ impl UiThreadState {
 
     fn sync_caret_timer(&mut self, ops: &mut DeferredWinOps) {
         let want = matches!(&self.active, ActiveFlyout::StartMenu(s) if s.wants_caret_timer())
-            || matches!(&self.active, ActiveFlyout::Clock(s) if s.wants_caret_timer());
+            || matches!(&self.active, ActiveFlyout::Clock(s) if s.wants_caret_timer())
+            || matches!(&self.active, ActiveFlyout::Volume(s) if s.wants_caret_timer())
+            || matches!(&self.active, ActiveFlyout::Mixer(s) if s.wants_caret_timer());
         if want && !self.caret_timer_active {
             self.caret_timer_active = true;
             ops.start_caret_timer = Some(self.flyout_hwnd);
@@ -2581,13 +2718,21 @@ impl UiThreadState {
         if matches!(&self.active, ActiveFlyout::StartMenu(s) if s.middle_scroll_dir().is_some()) {
             return Some(6); // ~144-166Hz smooth middle-mouse autoscroll
         }
-        if matches!(&self.active, ActiveFlyout::StartMenu(s) if s.is_scrolling()) {
-            return Some(8); // ~125Hz frame-paced layered scroll (zero DWM/CPU saturation)
+        if matches!(&self.active, ActiveFlyout::StartMenu(s) if s.is_scrolling())
+            || matches!(&self.active, ActiveFlyout::Volume(v) if v.is_animating())
+            || matches!(&self.active, ActiveFlyout::Mixer(m) if m.is_animating())
+        {
+            return Some(8); // ~125Hz frame-paced layered scroll & smooth dropdown resize
+        }
+        if matches!(&self.active, ActiveFlyout::Mixer(m) if m.is_meter_active())
+            || matches!(&self.active, ActiveFlyout::Volume(v) if v.mic.is_meter_active())
+        {
+            return Some(16); // ~60 FPS silky-smooth live voice/audio meters while active
         }
         if matches!(&self.active, ActiveFlyout::Mixer(_))
             || matches!(&self.active, ActiveFlyout::Volume(v) if v.mic.available)
         {
-            return Some(33); // ~30 FPS live audio peak meters only while volume/mixer is open
+            return Some(33); // ~30 FPS idle meter polling only while volume/mixer is open
         }
         if !matches!(self.active, ActiveFlyout::None) {
             return Some(50); // ~20 FPS async Liquid Glass backdrop updates while open
@@ -2695,18 +2840,40 @@ impl UiThreadState {
         }
         if matches!(self.active, ActiveFlyout::Volume(_)) {
             let cfg_snap = self.cfg();
-            let mut needs_redraw = false;
+            let mut anim_changed = false;
+            let mut anim_finished = false;
+            let mut meter_changed = false;
             if let ActiveFlyout::Volume(v) = &mut self.active {
+                let (ac, af) = v.tick_anim();
+                anim_changed = ac;
+                anim_finished = af;
                 v.poll_pending_chime();
-                needs_redraw = v.tick_meters(&cfg_snap);
+                meter_changed = v.tick_meters(&cfg_snap);
             }
-            if needs_redraw {
+            if anim_changed {
+                self.relayout_and_redraw_active_smooth(anim_finished);
+                return ops;
+            }
+            if meter_changed {
                 self.redraw_active(255, 0);
             }
         }
-        if let ActiveFlyout::Mixer(m) = &mut self.active {
-            m.poll_pending_chime();
-            if m.tick_meters() {
+        if matches!(self.active, ActiveFlyout::Mixer(_)) {
+            let mut anim_changed = false;
+            let mut anim_finished = false;
+            let mut meter_changed = false;
+            if let ActiveFlyout::Mixer(m) = &mut self.active {
+                let (ac, af) = m.tick_anim();
+                anim_changed = ac;
+                anim_finished = af;
+                m.poll_pending_chime();
+                meter_changed = m.tick_meters();
+            }
+            if anim_changed {
+                self.relayout_and_redraw_active_smooth(anim_finished);
+                return ops;
+            }
+            if meter_changed {
                 self.redraw_active(255, 0);
             }
         }
@@ -3238,6 +3405,20 @@ impl UiThreadState {
         self.prepare_instant_active_bg(matches!(self.active, ActiveFlyout::StartMenu(_)));
         self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
         self.request_backdrop(SLOT_FLYOUT, true);
+        self.redraw_active(255, 0);
+    }
+
+    /// Lightweight frame-paced resize for smooth 120 FPS dropdown expand/collapse animations:
+    /// avoids hammering DWM backdrop capture mid-flight, issuing one crisp refresh on settle.
+    fn relayout_and_redraw_active_smooth(&mut self, request_final_backdrop: bool) {
+        let ax = self.shared.anchor_x.load(Ordering::Acquire);
+        let ay = self.shared.anchor_y.load(Ordering::Acquire);
+        self.layout_active(ax, ay);
+        self.prepare_instant_active_bg(false);
+        if request_final_backdrop {
+            self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
+            self.request_backdrop(SLOT_FLYOUT, true);
+        }
         self.redraw_active(255, 0);
     }
 
@@ -3952,6 +4133,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                 if !cfg.sleep_timer_enabled || cfg.paused {
                     sleep_timer::cancel();
                 }
+                st.sync_sleep_badge();
                 if !previews_on {
                     ops = st.close_preview();
                 }
@@ -3975,6 +4157,7 @@ unsafe extern "system" fn flyout_wnd_proc(
             let ops = with_ui(|st| {
                 st.unregister_mic_hotkey();
                 st.destroy_mic_toast();
+                st.destroy_sleep_badge();
                 let mut o = st.close_flyout();
                 let o2 = st.close_preview();
                 if o2.hide_preview.is_some() {
@@ -4055,6 +4238,8 @@ unsafe extern "system" fn flyout_wnd_proc(
                             | ActiveFlyout::Language(_)
                             | ActiveFlyout::ContextMenu(_)
                     ) || matches!(&st.active, ActiveFlyout::Clock(c) if c.is_editing_reminder())
+                        || matches!(&st.active, ActiveFlyout::Volume(v) if v.is_editing())
+                        || matches!(&st.active, ActiveFlyout::Mixer(m) if m.is_editing())
                 })
                 .unwrap_or(false);
                 if needs_focus {
@@ -4080,6 +4265,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                     st.maybe_prewarm_start_icons();
                     st.maybe_check_due_reminders();
                     st.maybe_trim_idle_memory();
+                    if sleep_ticked || st.sleep_badge_visible {
+                        st.sync_sleep_badge();
+                    }
                     if sleep_ticked
                         && matches!(st.active, ActiveFlyout::Mixer(_) | ActiveFlyout::Volume(_))
                     {
@@ -4110,7 +4298,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                             }
                             st.redraw_active(255, 0);
                         }
-                        ActiveFlyout::Volume(vol) if vol.drag_target.is_none() => {
+                        ActiveFlyout::Volume(vol)
+                            if vol.drag_target.is_none()
+                                && !vol.is_editing()
+                                && !vol.is_animating() =>
+                        {
                             let prev_sz = vol.desired_size(&cfg_snap);
                             vol.refresh(&cfg_snap);
                             if vol.desired_size(&cfg_snap) != prev_sz {
@@ -4119,7 +4311,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 st.redraw_active(255, 0);
                             }
                         }
-                        ActiveFlyout::Mixer(mix) if !mix.is_dragging() => {
+                        ActiveFlyout::Mixer(mix)
+                            if !mix.is_dragging()
+                                && !mix.is_editing()
+                                && !mix.is_animating() =>
+                        {
                             let prev_sz = mix.desired_size();
                             mix.refresh(&cfg_snap);
                             mix.prewarm_icons(&mut st.renderer);
@@ -4149,10 +4345,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                     DeferredWinOps::default()
                 }
                 TIMER_CARET_BLINK => {
-                    if let ActiveFlyout::StartMenu(s) = &st.active
-                        && s.wants_caret_timer()
-                        && st.anim_start.is_none()
-                    {
+                    let wants_blink = matches!(&st.active, ActiveFlyout::StartMenu(s) if s.wants_caret_timer())
+                        || matches!(&st.active, ActiveFlyout::Clock(s) if s.wants_caret_timer())
+                        || matches!(&st.active, ActiveFlyout::Volume(s) if s.wants_caret_timer())
+                        || matches!(&st.active, ActiveFlyout::Mixer(s) if s.wants_caret_timer());
+                    if wants_blink && st.anim_start.is_none() {
                         st.redraw_active(255, 0);
                     }
                     DeferredWinOps::default()
@@ -4304,10 +4501,13 @@ unsafe extern "system" fn flyout_wnd_proc(
                                     st.shared.flyout_captured.store(true, Ordering::Release);
                                     ops.set_capture = Some(hwnd);
                                 }
+                                st.sync_caret_timer(&mut ops);
                                 st.redraw_active(255, 0);
                             }
-                            VolumeAction::ResizeRedraw => {
-                                st.relayout_and_redraw_active();
+                            VolumeAction::FocusRedraw => {
+                                ops.focus_hwnd = Some(hwnd);
+                                st.sync_caret_timer(&mut ops);
+                                st.redraw_active(255, 0);
                             }
                             VolumeAction::OpenMixer => {
                                 return st.open_flyout(FlyoutKind::Mixer);
@@ -4322,10 +4522,19 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 st.shared.flyout_captured.store(true, Ordering::Release);
                                 ops.set_capture = Some(hwnd);
                             }
+                            st.sync_caret_timer(&mut ops);
+                            st.sync_sleep_badge();
+                            st.redraw_active(255, 0);
+                        }
+                        MixerAction::FocusRedraw => {
+                            ops.focus_hwnd = Some(hwnd);
+                            st.sync_caret_timer(&mut ops);
                             st.redraw_active(255, 0);
                         }
                         MixerAction::ResizeRedraw => {
                             s.prewarm_icons(&mut st.renderer);
+                            st.sync_caret_timer(&mut ops);
+                            st.sync_sleep_badge();
                             st.relayout_and_redraw_active();
                         }
                         MixerAction::OpenVolume => {
@@ -4671,6 +4880,7 @@ unsafe extern "system" fn flyout_wnd_proc(
             let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
             let ops = with_ui(|st| {
                 let w = st.active_rect.right - st.active_rect.left;
+                let cfg_snap = st.cfg();
                 if vk == VK_ESCAPE {
                     if let ActiveFlyout::StartMenu(s) = &mut st.active {
                         if s.close_context_menu() {
@@ -4699,11 +4909,20 @@ unsafe extern "system" fn flyout_wnd_proc(
                             st.relayout_and_redraw_active();
                             return ops;
                         }
+                    } else if let ActiveFlyout::Volume(s) = &mut st.active
+                        && s.cancel_rename()
+                    {
+                        let mut ops = DeferredWinOps::default();
+                        st.sync_caret_timer(&mut ops);
+                        st.redraw_active(255, 0);
+                        return ops;
                     } else if let ActiveFlyout::Mixer(s) = &mut st.active
                         && s.close_dropdowns()
                     {
-                        st.relayout_and_redraw_active();
-                        return DeferredWinOps::default();
+                        let mut ops = DeferredWinOps::default();
+                        st.sync_caret_timer(&mut ops);
+                        st.redraw_active(255, 0);
+                        return ops;
                     } else if let ActiveFlyout::Network(s) = &mut st.active
                         && s.close_context_menu()
                     {
@@ -4787,6 +5006,23 @@ unsafe extern "system" fn flyout_wnd_proc(
                         }
                         return ops;
                     }
+                } else if let ActiveFlyout::Volume(s) = &mut st.active {
+                    let act = s.on_key_down(vk.0, ctrl, shift, &cfg_snap);
+                    if !matches!(act, VolumeAction::None) {
+                        let mut ops = DeferredWinOps::default();
+                        st.sync_caret_timer(&mut ops);
+                        st.redraw_active(255, 0);
+                        return ops;
+                    }
+                } else if let ActiveFlyout::Mixer(s) = &mut st.active {
+                    let act = s.on_key_down(vk.0, ctrl, shift, &cfg_snap);
+                    if !matches!(act, MixerAction::None) {
+                        let mut ops = DeferredWinOps::default();
+                        st.sync_caret_timer(&mut ops);
+                        st.sync_sleep_badge();
+                        st.redraw_active(255, 0);
+                        return ops;
+                    }
                 } else if let ActiveFlyout::Language(s) = &mut st.active {
                     if (vk == VK_UP && s.move_selection(-1)) || (vk == VK_DOWN && s.move_selection(1)) {
                         st.redraw_active(255, 0);
@@ -4852,6 +5088,14 @@ unsafe extern "system" fn flyout_wnd_proc(
                         st.sync_caret_timer(&mut ops);
                         st.redraw_active(255, 0);
                     } else if let ActiveFlyout::Clock(s) = &mut st.active
+                        && s.on_char(ch)
+                    {
+                        st.redraw_active(255, 0);
+                    } else if let ActiveFlyout::Volume(s) = &mut st.active
+                        && s.on_char(ch)
+                    {
+                        st.redraw_active(255, 0);
+                    } else if let ActiveFlyout::Mixer(s) = &mut st.active
                         && s.on_char(ch)
                     {
                         st.redraw_active(255, 0);
@@ -6001,7 +6245,46 @@ fn register_flyout_classes() {
             ..Default::default()
         };
         let _ = RegisterClassW(&wc2);
+        let wc3 = WNDCLASSW {
+            lpfnWndProc: Some(sleep_badge_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: arrow,
+            lpszClassName: SLEEP_BADGE_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc3);
     }
+}
+
+unsafe extern "system" fn sleep_badge_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_LBUTTONDOWN {
+        let _ = with_ui(|st| {
+            let mut rc = RECT::default();
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc) }.is_ok() {
+                st.shared
+                    .anchor_x
+                    .store((rc.left + rc.right) / 2, Ordering::Release);
+                st.shared.anchor_y.store(rc.bottom, Ordering::Release);
+            }
+            if !st.flyout_hwnd.is_invalid() {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(st.flyout_hwnd),
+                        WM_CMD_OPEN,
+                        WPARAM(FlyoutKind::Mixer as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 fn create_hidden_owner_window() -> HWND {

@@ -4,39 +4,140 @@ use crate::flyouts::bt_battery::{self, WirelessDeviceBattery};
 use crate::flyouts::media::{self, MEDIA_STRIP_H, MediaStripLayout, MediaWatcher};
 use crate::flyouts::mic::{self, MIC_STRIP_H, MicState, MicStripLayout};
 use crate::flyouts::sleep_timer;
-use windows::Win32::Foundation::HWND;
+use crate::flyouts::text_input::{TextInputState, get_clipboard_text, set_clipboard_text};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{HWND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole,
     eMultimedia, eRender,
 };
-use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
+    CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ, STGM_READWRITE,
 };
-use windows::Win32::Foundation::PROPERTYKEY;
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, PWSTR};
 
 const FLYOUT_W: i32 = 344;
+pub(crate) const DROPDOWN_ANIM_SECS: f32 = 0.17;
+pub(crate) const WHEEL_CHIME_DEBOUNCE_MS: u64 = 520;
+
+const PKEY_DEVICE_DESC: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xA45C254E_DF1C_4EFD_8020_67D146A850E0),
+    pid: 2,
+};
 
 const PKEY_DEVICE_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x8C7ED206_3F8A_4827_B3AB_AE9E1FAEFC6C),
     pid: 2,
 };
 
+#[inline]
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - c).powi(3)
+}
+
 #[derive(Debug, Clone)]
 pub struct AudioDevice {
     pub id: String,
     pub name: String,
+    pub desc: String,
     pub is_default: bool,
     pub container_id: Option<String>,
     pub battery_pct: Option<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DeviceRenameState {
+    pub dev_id: String,
+    pub input: TextInputState,
+    pub error: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineKeyOutcome {
+    Ignored,
+    Redraw,
+    Confirm,
+    Cancel,
+}
+
+pub(crate) fn handle_inline_text_key(
+    input: &mut TextInputState,
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+) -> InlineKeyOutcome {
+    match vk {
+        0x0D => InlineKeyOutcome::Confirm, // VK_RETURN
+        0x1B => InlineKeyOutcome::Cancel,  // VK_ESCAPE
+        0x08 => {
+            // VK_BACK
+            input.backspace(ctrl);
+            InlineKeyOutcome::Redraw
+        }
+        0x2E => {
+            // VK_DELETE
+            input.delete(ctrl);
+            InlineKeyOutcome::Redraw
+        }
+        0x25 => {
+            // VK_LEFT
+            input.move_left(shift, ctrl);
+            InlineKeyOutcome::Redraw
+        }
+        0x27 => {
+            // VK_RIGHT
+            input.move_right(shift, ctrl);
+            InlineKeyOutcome::Redraw
+        }
+        0x24 => {
+            // VK_HOME
+            input.move_home(shift);
+            InlineKeyOutcome::Redraw
+        }
+        0x23 => {
+            // VK_END
+            input.move_end(shift);
+            InlineKeyOutcome::Redraw
+        }
+        0x41 if ctrl => {
+            // Ctrl+A
+            input.select_all();
+            InlineKeyOutcome::Redraw
+        }
+        0x43 if ctrl => {
+            // Ctrl+C
+            let sel = input.selected_text();
+            if !sel.is_empty() {
+                set_clipboard_text(sel);
+            }
+            InlineKeyOutcome::Redraw
+        }
+        0x58 if ctrl => {
+            // Ctrl+X
+            let sel = input.selected_text().to_string();
+            if !sel.is_empty() {
+                set_clipboard_text(&sel);
+                input.delete_selection();
+            }
+            InlineKeyOutcome::Redraw
+        }
+        0x56 if ctrl => {
+            // Ctrl+V
+            if let Some(clip) = get_clipboard_text() {
+                input.insert_str(&clip);
+            }
+            InlineKeyOutcome::Redraw
+        }
+        _ => InlineKeyOutcome::Ignored,
+    }
 }
 
 pub struct VolumeState {
@@ -44,6 +145,10 @@ pub struct VolumeState {
     pub master_muted: bool,
     pub devices: Vec<AudioDevice>,
     pub devices_expanded: bool,
+    devices_anim: f32,
+    devices_anim_from: f32,
+    devices_anim_start: Option<Instant>,
+    renaming: Option<DeviceRenameState>,
     pub mic: MicState,
     pub peripherals: Vec<WirelessDeviceBattery>,
     pub media: Option<MediaWatcher>,
@@ -71,6 +176,10 @@ impl VolumeState {
             master_muted: false,
             devices: Vec::new(),
             devices_expanded: false,
+            devices_anim: 0.0,
+            devices_anim_from: 0.0,
+            devices_anim_start: None,
+            renaming: None,
             mic: MicState::default(),
             peripherals: Vec::new(),
             media,
@@ -119,6 +228,125 @@ impl VolumeState {
         self.devices = devices;
     }
 
+    pub fn is_editing(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    pub fn wants_caret_timer(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.devices_anim_start.is_some()
+    }
+
+    fn set_devices_expanded(&mut self, expanded: bool) {
+        if self.devices_expanded == expanded {
+            return;
+        }
+        self.devices_expanded = expanded;
+        if !expanded {
+            self.renaming = None;
+        }
+        self.devices_anim_from = self.devices_anim;
+        self.devices_anim_start = Some(Instant::now());
+    }
+
+    /// Advances smooth dropdown expand/collapse animation. Returns `(changed, finished)`.
+    pub fn tick_anim(&mut self) -> (bool, bool) {
+        let Some(start) = self.devices_anim_start else {
+            return (false, false);
+        };
+        let target = if self.devices_expanded { 1.0 } else { 0.0 };
+        let t = (start.elapsed().as_secs_f32() / DROPDOWN_ANIM_SECS).clamp(0.0, 1.0);
+        let ease = ease_out_cubic(t);
+        self.devices_anim = self.devices_anim_from + (target - self.devices_anim_from) * ease;
+        if t >= 1.0 {
+            self.devices_anim = target;
+            self.devices_anim_start = None;
+            (true, true)
+        } else {
+            (true, false)
+        }
+    }
+
+    fn current_dropdown_height(&self) -> f32 {
+        if self.devices_anim <= 0.005 || self.devices.is_empty() {
+            return 0.0;
+        }
+        let full = (self.devices.len().min(5) as f32) * 34.0 + 10.0;
+        full * self.devices_anim.clamp(0.0, 1.0)
+    }
+
+    pub fn cancel_rename(&mut self) -> bool {
+        if self.renaming.take().is_some() {
+            true
+        } else if self.devices_expanded {
+            self.set_devices_expanded(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_key_down(&mut self, vk: u16, ctrl: bool, shift: bool, cfg: &Config) -> VolumeAction {
+        let Some(ref mut ren) = self.renaming else {
+            return VolumeAction::None;
+        };
+        match handle_inline_text_key(&mut ren.input, vk, ctrl, shift) {
+            InlineKeyOutcome::Ignored => VolumeAction::None,
+            InlineKeyOutcome::Redraw => {
+                ren.error = false;
+                VolumeAction::Redraw
+            }
+            InlineKeyOutcome::Cancel => {
+                self.renaming = None;
+                VolumeAction::Redraw
+            }
+            InlineKeyOutcome::Confirm => self.commit_rename(cfg),
+        }
+    }
+
+    pub fn on_char(&mut self, ch: char) -> bool {
+        let Some(ref mut ren) = self.renaming else {
+            return false;
+        };
+        if ch.is_control() {
+            return false;
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        if ren.input.insert_str(s) {
+            ren.error = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn commit_rename(&mut self, cfg: &Config) -> VolumeAction {
+        let Some(ref mut ren) = self.renaming else {
+            return VolumeAction::None;
+        };
+        let trimmed = ren.input.text.trim().to_string();
+        if trimmed.is_empty() {
+            ren.error = true;
+            return VolumeAction::Redraw;
+        }
+        let dev_id = ren.dev_id.clone();
+        if rename_audio_device_in_windows(&dev_id, &trimmed) {
+            self.renaming = None;
+            invalidate_audio_cache();
+            self.refresh(cfg);
+            VolumeAction::Redraw
+        } else {
+            if let Some(ref mut ren) = self.renaming {
+                ren.error = true;
+            }
+            VolumeAction::Redraw
+        }
+    }
+
     pub fn tick_meters(&mut self, cfg: &Config) -> bool {
         if cfg.mic_control_enabled && self.mic.available {
             self.mic.tick_meter()
@@ -129,9 +357,7 @@ impl VolumeState {
 
     pub fn desired_size(&self, cfg: &Config) -> (i32, i32) {
         let mut h = 116; // Header + master slider card
-        if self.devices_expanded {
-            h += (self.devices.len().min(5) as i32) * 34 + 10;
-        }
+        h += self.current_dropdown_height().round() as i32;
         if cfg.mic_control_enabled && self.mic.available {
             h += (MIC_STRIP_H as i32) + 8;
         }
@@ -194,11 +420,93 @@ impl VolumeState {
         r.draw_text(chev, wf - 44.0, 12.0, 24.0, 34.0, FontKind::Xs, TextAlign::Center, pal.muted);
 
         let mut y = 56.0f32;
+        let mut extra_tip: Option<(f32, f32, f32, String)> = None;
 
-        // Optional output devices dropdown
-        if self.devices_expanded {
+        // Animated output devices dropdown with inline Windows rename
+        let drop_h = self.current_dropdown_height();
+        if drop_h > 1.0 {
+            r.push_clip(14.0, y, wf - 28.0, drop_h);
             for (idx, dev) in self.devices.iter().take(5).enumerate() {
                 let ry = y + (idx as f32) * 34.0;
+                if let Some(ref ren) = self.renaming
+                    && ren.dev_id == dev.id
+                {
+                    let is_dark = pal.text.r > 0.5;
+                    let field_bg = if is_dark {
+                        RgbaF::new(0.05, 0.07, 0.11, 0.80)
+                    } else {
+                        RgbaF::new(1.0, 1.0, 1.0, 0.92)
+                    };
+                    let btn_sz = 22.0;
+                    let cancel_x = wf - 22.0 - btn_sz;
+                    let ok_x = cancel_x - 4.0 - btn_sz;
+                    let in_x = 18.0;
+                    let in_w = (ok_x - in_x - 5.0).max(80.0);
+                    r.fill_rounded_rect(in_x, ry + 1.0, in_w, 28.0, 7.0, field_bg);
+                    r.stroke_rounded_rect(
+                        in_x,
+                        ry + 1.0,
+                        in_w,
+                        28.0,
+                        7.0,
+                        1.15,
+                        if ren.error { pal.danger } else { pal.accent },
+                    );
+                    let tx = in_x + 7.0;
+                    let tw = (in_w - 14.0).max(24.0);
+                    r.push_clip(in_x + 2.0, ry + 1.0, in_w - 4.0, 28.0);
+                    if let Some((s, e)) = ren.input.selection_range() {
+                        let x1 = r.measure_text_x(&ren.input.text, s, FontKind::Sm);
+                        let x2 = r.measure_text_x(&ren.input.text, e, FontKind::Sm);
+                        r.fill_rounded_rect(
+                            tx + x1,
+                            ry + 5.0,
+                            (x2 - x1).max(2.0),
+                            20.0,
+                            2.0,
+                            pal.accent_soft,
+                        );
+                    }
+                    r.draw_text(&ren.input.text, tx, ry + 1.0, tw, 28.0, FontKind::Sm, TextAlign::Left, pal.text);
+                    if ren.input.is_caret_visible() {
+                        let cx = tx + r.measure_text_x(&ren.input.text, ren.input.caret, FontKind::Sm).min(tw);
+                        r.draw_line(cx, ry + 6.0, cx, ry + 24.0, 1.3, pal.accent);
+                    }
+                    r.pop_clip();
+
+                    let ok_hov = self.hit_rect(ok_x, ry + 4.0, btn_sz, btn_sz);
+                    r.fill_rounded_rect(
+                        ok_x,
+                        ry + 4.0,
+                        btn_sz,
+                        btn_sz,
+                        6.0,
+                        if ok_hov {
+                            RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.30)
+                        } else {
+                            pal.accent_soft
+                        },
+                    );
+                    draw_check_glyph(r, ok_x + btn_sz * 0.5, ry + 15.0, pal.accent);
+
+                    let c_hov = self.hit_rect(cancel_x, ry + 4.0, btn_sz, btn_sz);
+                    r.fill_rounded_rect(
+                        cancel_x,
+                        ry + 4.0,
+                        btn_sz,
+                        btn_sz,
+                        6.0,
+                        if c_hov { pal.card_hover } else { pal.track_bg },
+                    );
+                    draw_cross_glyph(
+                        r,
+                        cancel_x + btn_sz * 0.5,
+                        ry + 15.0,
+                        if c_hov { pal.text } else { pal.muted },
+                    );
+                    continue;
+                }
+
                 let hov = self.hit_rect(18.0, ry, wf - 36.0, 30.0);
                 let bg = if dev.is_default {
                     pal.accent_soft
@@ -227,18 +535,49 @@ impl VolumeState {
                 } else {
                     0.0
                 };
+                let pen_sz = 22.0;
+                let pen_x = wf - 24.0 - dev_bat_w - pen_sz;
+                let pen_y = ry + 4.0;
+                let pen_hov = self.hit_rect(pen_x, pen_y, pen_sz, pen_sz);
+                if pen_hov {
+                    r.fill_rounded_rect(pen_x, pen_y, pen_sz, pen_sz, 6.0, pal.accent_soft);
+                    extra_tip = Some((
+                        pen_x,
+                        pen_y,
+                        pen_sz,
+                        if ru {
+                            "Переименовать устройство в Windows"
+                        } else {
+                            "Rename device in Windows"
+                        }
+                        .to_string(),
+                    ));
+                }
+                draw_pencil_glyph(
+                    r,
+                    pen_x + pen_sz * 0.5,
+                    pen_y + pen_sz * 0.5,
+                    if pen_hov {
+                        pal.accent
+                    } else if hov {
+                        pal.text
+                    } else {
+                        RgbaF::new(pal.muted.r, pal.muted.g, pal.muted.b, 0.72)
+                    },
+                );
                 r.draw_text(
                     &dev.name,
                     40.0,
                     ry,
-                    (wf - 66.0 - dev_bat_w).max(60.0),
+                    (pen_x - 44.0).max(50.0),
                     30.0,
                     if dev.is_default || hov { FontKind::BodyBold } else { FontKind::Sm },
                     TextAlign::Left,
                     pal.text,
                 );
             }
-            y += (self.devices.len().min(5) as f32) * 34.0 + 10.0;
+            r.pop_clip();
+            y += drop_h;
         }
 
         // Master volume row: mute icon + smooth slider + percentage
@@ -339,33 +678,48 @@ impl VolumeState {
                 r.stroke_rounded_rect(mix_x, fy, btn_w, 28.0, 8.0, 1.0, pal.border);
             }
             let sleep_snap = sleep_timer::snapshot();
-            let mix_lbl = if sleep_snap.active {
-                format!(
-                    "{} · {}",
-                    if ru { "Микшер" } else { "Mixer" },
-                    sleep_timer::format_countdown(sleep_snap.remaining_secs)
-                )
-            } else if ru {
-                "Микшер громкости".to_string()
-            } else {
-                "Volume mixer".to_string()
-            };
-            r.draw_text(
-                &mix_lbl,
-                mix_x + 8.0,
-                fy,
-                btn_w - 16.0,
-                28.0,
-                FontKind::Sm,
-                TextAlign::Left,
-                if sleep_snap.active {
-                    pal.accent
-                } else if mix_hov {
-                    pal.text
+            if sleep_snap.active {
+                let countdown = sleep_timer::format_countdown(sleep_snap.remaining_secs);
+                r.fill_crescent_moon(mix_x + 15.0, fy + 14.0, 5.8, pal.accent);
+                let sleep_lbl = if ru {
+                    format!("Сон {countdown}")
                 } else {
-                    pal.muted
-                },
-            );
+                    format!("Sleep {countdown}")
+                };
+                r.draw_text(
+                    &sleep_lbl,
+                    mix_x + 26.0,
+                    fy,
+                    btn_w - 32.0,
+                    28.0,
+                    FontKind::Sm,
+                    TextAlign::Left,
+                    pal.accent,
+                );
+                if mix_hov {
+                    extra_tip = Some((
+                        mix_x,
+                        fy,
+                        btn_w,
+                        if ru {
+                            format!("Таймер сна: осталось {countdown} — нажмите, чтобы открыть микшер")
+                        } else {
+                            format!("Sleep timer: {countdown} left — click to open mixer")
+                        },
+                    ));
+                }
+            } else {
+                r.draw_text(
+                    if ru { "Микшер громкости" } else { "Volume mixer" },
+                    mix_x + 8.0,
+                    fy,
+                    btn_w - 16.0,
+                    28.0,
+                    FontKind::Sm,
+                    TextAlign::Left,
+                    if mix_hov { pal.text } else { pal.muted },
+                );
+            }
 
             let set_hov = self.hit_rect(set_x, fy, btn_w, 28.0);
             if set_hov {
@@ -400,7 +754,9 @@ impl VolumeState {
             );
         }
 
-        if let Some((tx, ty, tip)) = mic_tip {
+        if let Some((tx, ty, tw, tip)) = extra_tip {
+            mic::draw_tooltip_pill(r, tx, ty, tw, &tip, wf, pal);
+        } else if let Some((tx, ty, tip)) = mic_tip {
             mic::draw_tooltip_pill(r, tx, ty, 28.0, &tip, wf, pal);
         } else if let Some((tx, ty, tw, tip)) = media_tip {
             mic::draw_tooltip_pill(r, tx, ty, tw, &tip, wf, pal);
@@ -412,26 +768,65 @@ impl VolumeState {
         let xf = x as f32;
         let yf = y as f32;
 
-        // Device header toggle
+        // Device header toggle (smooth animation)
         if (12.0..=46.0).contains(&yf) && xf >= 14.0 && xf <= wf - 14.0 {
-            self.devices_expanded = !self.devices_expanded;
-            return VolumeAction::ResizeRedraw;
+            self.set_devices_expanded(!self.devices_expanded);
+            return VolumeAction::Redraw;
         }
 
         let mut cy = 56.0f32;
-        if self.devices_expanded {
-            for (idx, dev) in self.devices.iter().take(5).enumerate() {
-                let ry = cy + (idx as f32) * 34.0;
-                if yf >= ry && yf <= ry + 30.0 && xf >= 18.0 && xf <= wf - 18.0 {
-                    let id = dev.id.clone();
-                    let _ = set_default_audio_device(&id);
-                    invalidate_audio_cache();
-                    self.devices_expanded = false;
-                    self.refresh(cfg);
-                    return VolumeAction::ResizeRedraw;
+        let drop_h = self.current_dropdown_height();
+        if drop_h > 1.0 {
+            if self.devices_expanded && yf >= cy && yf <= cy + drop_h {
+                for (idx, dev) in self.devices.iter().take(5).enumerate() {
+                    let ry = cy + (idx as f32) * 34.0;
+                    if yf >= ry && yf <= ry + 30.0 && xf >= 18.0 && xf <= wf - 18.0 {
+                        if let Some(ref ren) = self.renaming
+                            && ren.dev_id == dev.id
+                        {
+                            let btn_sz = 22.0;
+                            let cancel_x = wf - 22.0 - btn_sz;
+                            let ok_x = cancel_x - 4.0 - btn_sz;
+                            if xf >= ok_x && xf <= ok_x + btn_sz {
+                                return self.commit_rename(cfg);
+                            }
+                            if xf >= cancel_x && xf <= cancel_x + btn_sz {
+                                self.renaming = None;
+                                return VolumeAction::Redraw;
+                            }
+                            return VolumeAction::FocusRedraw;
+                        }
+
+                        // Pencil icon triggers inline Windows rename
+                        let dev_bat_w = if cfg.bt_battery_enabled && dev.battery_pct.is_some() {
+                            42.0
+                        } else {
+                            0.0
+                        };
+                        let pen_sz = 22.0;
+                        let pen_x = wf - 24.0 - dev_bat_w - pen_sz;
+                        if xf >= pen_x - 2.0 && xf <= pen_x + pen_sz + 2.0 {
+                            let mut ti = TextInputState::new();
+                            ti.insert_str(&dev.desc);
+                            ti.select_all();
+                            self.renaming = Some(DeviceRenameState {
+                                dev_id: dev.id.clone(),
+                                input: ti,
+                                error: false,
+                            });
+                            return VolumeAction::FocusRedraw;
+                        }
+
+                        let id = dev.id.clone();
+                        let _ = set_default_audio_device(&id);
+                        invalidate_audio_cache();
+                        self.set_devices_expanded(false);
+                        self.refresh(cfg);
+                        return VolumeAction::Redraw;
+                    }
                 }
             }
-            cy += (self.devices.len().min(5) as f32) * 34.0 + 10.0;
+            cy += drop_h;
         }
 
         // Master mute button
@@ -556,7 +951,10 @@ impl VolumeState {
         if self.master_muted || new_pct <= 0 {
             self.pending_chime_at = None;
         } else if new_pct != prev_pct {
-            self.pending_chime_at = Some((Instant::now() + Duration::from_millis(240), new_pct));
+            self.pending_chime_at = Some((
+                Instant::now() + Duration::from_millis(WHEEL_CHIME_DEBOUNCE_MS),
+                new_pct,
+            ));
         }
     }
 
@@ -641,9 +1039,34 @@ pub(crate) fn play_volume_feedback(vol_pct: i32, force: bool) {
 pub enum VolumeAction {
     None,
     Redraw,
-    ResizeRedraw,
+    FocusRedraw,
     OpenMixer,
     Close,
+}
+
+pub(crate) fn draw_pencil_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, color: RgbaF) {
+    // Clean diagonal pencil silhouette: barrel + nib tip
+    r.draw_line(cx - 4.2, cy + 4.2, cx + 3.4, cy - 3.4, 1.6, color);
+    r.draw_line(cx - 1.8, cy + 1.8, cx + 1.0, cy - 1.0, 2.2, color);
+    r.draw_line(cx + 2.0, cy - 4.8, cx + 4.8, cy - 2.0, 1.4, color);
+    r.draw_line(cx - 4.6, cy + 4.6, cx - 2.4, cy + 4.4, 1.3, color);
+    r.draw_line(cx - 4.6, cy + 4.6, cx - 4.4, cy + 2.4, 1.3, color);
+}
+
+pub(crate) fn draw_check_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, color: RgbaF) {
+    r.draw_line(cx - 4.5, cy + 0.3, cx - 1.2, cy + 3.6, 1.7, color);
+    r.draw_line(cx - 1.2, cy + 3.6, cx + 4.8, cy - 3.4, 1.7, color);
+}
+
+pub(crate) fn draw_cross_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, color: RgbaF) {
+    r.draw_line(cx - 3.6, cy - 3.6, cx + 3.6, cy + 3.6, 1.6, color);
+    r.draw_line(cx + 3.6, cy - 3.6, cx - 3.6, cy + 3.6, 1.6, color);
+}
+
+pub(crate) fn draw_info_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, color: RgbaF) {
+    r.stroke_circle(cx, cy, 6.2, 1.15, color);
+    r.fill_circle(cx, cy - 2.6, 0.95, color);
+    r.draw_line(cx, cy - 0.5, cx, cy + 3.2, 1.35, color);
 }
 
 pub(crate) fn draw_slider(
@@ -760,11 +1183,13 @@ fn query_audio_state() -> (f32, bool, Vec<AudioDevice>) {
                     && let Some(id) = device_id(&dev)
                 {
                     let name = device_friendly_name(&dev).unwrap_or_else(|| id.clone());
+                    let desc = device_desc_name(&dev).unwrap_or_else(|| fallback_device_desc(&name));
                     let container_id = device_container_id(&dev);
                     let is_default = id == default_id;
                     devices.push(AudioDevice {
                         id,
                         name,
+                        desc,
                         is_default,
                         container_id,
                         battery_pct: None,
@@ -794,6 +1219,55 @@ pub(crate) unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
         CoTaskMemFree(Some(pw.0 as *const c_void));
     }
     s
+}
+
+pub(crate) unsafe fn device_desc_name(dev: &IMMDevice) -> Option<String> {
+    let store = unsafe { dev.OpenPropertyStore(STGM_READ).ok()? };
+    let pv = unsafe { store.GetValue(&PKEY_DEVICE_DESC).ok()? };
+    let pw = unsafe { PropVariantToStringAlloc(&pv).ok()? };
+    let s = unsafe { pw.to_string().ok() };
+    unsafe {
+        CoTaskMemFree(Some(pw.0 as *const c_void));
+    }
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+pub(crate) fn fallback_device_desc(friendly: &str) -> String {
+    let trimmed = friendly.trim();
+    if let Some(idx) = trimmed.find(" (")
+        && idx >= 2
+    {
+        return trimmed[..idx].trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Renames an audio endpoint directly in Windows via `IMMDevice::OpenPropertyStore(STGM_READWRITE)`
+/// and `PKEY_Device_DeviceDesc` (same mechanism as `mmsys.cpl`; no admin rights required).
+pub(crate) fn rename_audio_device_in_windows(dev_id: &str, new_name: &str) -> bool {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() || dev_id.trim().is_empty() {
+        return false;
+    }
+    let wide_id: Vec<u16> = dev_id.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let Ok(enm) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(dev) = enm.GetDevice(PCWSTR(wide_id.as_ptr())) else {
+            return false;
+        };
+        let Ok(store) = dev.OpenPropertyStore(STGM_READWRITE) else {
+            return false;
+        };
+        let pv = PROPVARIANT::from(trimmed);
+        if store.SetValue(&PKEY_DEVICE_DESC, &pv).is_err() {
+            return false;
+        }
+        store.Commit().is_ok()
+    }
 }
 
 pub(crate) unsafe fn device_container_id(dev: &IMMDevice) -> Option<String> {
@@ -950,6 +1424,10 @@ mod tests {
             master_muted: false,
             devices: Vec::new(),
             devices_expanded: false,
+            devices_anim: 0.0,
+            devices_anim_from: 0.0,
+            devices_anim_start: None,
+            renaming: None,
             mic: MicState::default(),
             peripherals: Vec::new(),
             media: None,

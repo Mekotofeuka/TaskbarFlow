@@ -2,10 +2,13 @@ use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
 use crate::flyouts::bt_battery::{self, WirelessDeviceBattery};
 use crate::flyouts::mic::{self, MIC_STRIP_H, MicState, MicStripLayout};
+use crate::flyouts::text_input::TextInputState;
 use crate::flyouts::volume::{
-    AudioDevice, device_container_id, device_friendly_name, device_id, draw_slider,
-    draw_speaker_glyph, open_shell_uri, play_volume_feedback, set_default_audio_device,
-    snap_volume_and_mute,
+    AudioDevice, DROPDOWN_ANIM_SECS, DeviceRenameState, InlineKeyOutcome, WHEEL_CHIME_DEBOUNCE_MS,
+    device_container_id, device_desc_name, device_friendly_name, device_id, draw_check_glyph,
+    draw_cross_glyph, draw_pencil_glyph, draw_slider, draw_speaker_glyph, ease_out_cubic,
+    fallback_device_desc, handle_inline_text_key, open_shell_uri, play_volume_feedback,
+    rename_audio_device_in_windows, set_default_audio_device, snap_volume_and_mute,
 };
 use crate::os_compat;
 use serde::{Deserialize, Serialize};
@@ -33,7 +36,7 @@ use windows::core::{GUID, HRESULT, Interface, PWSTR};
 
 const MIXER_W: i32 = 412;
 const MIXER_MIN_H: i32 = 248;
-const MIXER_MAX_H: i32 = 576;
+const MIXER_MAX_H: i32 = 600;
 const HEADER_H: f32 = 48.0;
 const MASTER_BASE_H: f32 = 86.0;
 const FOOTER_H: f32 = 42.0;
@@ -58,6 +61,7 @@ const LOCK_ENFORCE_INTERVAL_MS: u64 = 3_000;
 pub enum MixerAction {
     None,
     Redraw,
+    FocusRedraw,
     ResizeRedraw,
     OpenVolume,
     Close,
@@ -536,17 +540,28 @@ pub struct MixerState {
     master_meter: Option<IAudioMeterInformation>,
     pub devices: Vec<AudioDevice>,
     pub master_devices_open: bool,
+    master_dev_anim: f32,
+    master_dev_anim_from: f32,
+    master_dev_anim_start: Option<Instant>,
+    renaming: Option<DeviceRenameState>,
     pub mic: MicState,
     pub peripherals: Vec<WirelessDeviceBattery>,
     sleep_enabled: bool,
+    sleep_custom_input: Option<TextInputState>,
+    sleep_custom_error: bool,
     apps: Vec<MixerApp>,
     expanded_route_key: Option<String>,
+    route_anim_key: Option<String>,
+    route_anim: f32,
+    route_anim_from: f32,
+    route_anim_start: Option<Instant>,
     policy_available: bool,
     pub drag_target: Option<MixerDragTarget>,
     pub hover_x: i32,
     pub hover_y: i32,
     scroll_y: f32,
     max_scroll: f32,
+    work_max_h: i32,
     pending_chime_at: Option<(Instant, i32)>,
     reset_flash_until: Option<Instant>,
 }
@@ -562,17 +577,28 @@ impl MixerState {
             master_meter: None,
             devices: Vec::new(),
             master_devices_open: false,
+            master_dev_anim: 0.0,
+            master_dev_anim_from: 0.0,
+            master_dev_anim_start: None,
+            renaming: None,
             mic: MicState::default(),
             peripherals: Vec::new(),
             sleep_enabled: cfg.sleep_timer_enabled,
+            sleep_custom_input: None,
+            sleep_custom_error: false,
             apps: Vec::new(),
             expanded_route_key: None,
+            route_anim_key: None,
+            route_anim: 0.0,
+            route_anim_from: 0.0,
+            route_anim_start: None,
             policy_available: false,
             drag_target: None,
             hover_x: -1,
             hover_y: -1,
             scroll_y: 0.0,
             max_scroll: 0.0,
+            work_max_h: MIXER_MAX_H,
             pending_chime_at: None,
             reset_flash_until: None,
         };
@@ -729,10 +755,115 @@ impl MixerState {
         self.drag_target.is_some()
     }
 
+    pub fn is_editing(&self) -> bool {
+        self.renaming.is_some() || self.sleep_custom_input.is_some()
+    }
+
+    pub fn wants_caret_timer(&self) -> bool {
+        self.is_editing()
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.master_dev_anim_start.is_some() || self.route_anim_start.is_some()
+    }
+
+    pub fn is_meter_active(&self) -> bool {
+        self.master_smooth_peak > 0.008
+            || self.mic.is_meter_active()
+            || self.apps.iter().any(|a| a.smooth_peak > 0.008)
+    }
+
+    pub fn set_work_area_height(&mut self, work_h: i32) {
+        let capped = ((work_h * 72) / 100).clamp(320, MIXER_MAX_H);
+        if capped != self.work_max_h {
+            self.work_max_h = capped;
+            self.recompute_scroll_bounds();
+        }
+    }
+
+    fn set_master_devices_open(&mut self, open: bool) {
+        if self.master_devices_open == open {
+            return;
+        }
+        self.master_devices_open = open;
+        if !open {
+            self.renaming = None;
+        }
+        self.master_dev_anim_from = self.master_dev_anim;
+        self.master_dev_anim_start = Some(Instant::now());
+    }
+
+    fn set_expanded_route(&mut self, next_key: Option<String>) {
+        if self.expanded_route_key == next_key {
+            return;
+        }
+        if let Some(ref k) = next_key {
+            self.route_anim_key = Some(k.clone());
+            self.route_anim_from = if self.expanded_route_key.is_some() {
+                0.0
+            } else {
+                self.route_anim
+            };
+        } else {
+            self.route_anim_from = self.route_anim;
+        }
+        self.expanded_route_key = next_key;
+        self.route_anim_start = Some(Instant::now());
+    }
+
+    /// Advances smooth dropdown expand/collapse animations. Returns `(changed, finished)`.
+    pub fn tick_anim(&mut self) -> (bool, bool) {
+        let mut changed = false;
+        let mut any_finished = false;
+        if let Some(start) = self.master_dev_anim_start {
+            let target = if self.master_devices_open { 1.0 } else { 0.0 };
+            let t = (start.elapsed().as_secs_f32() / DROPDOWN_ANIM_SECS).clamp(0.0, 1.0);
+            self.master_dev_anim =
+                self.master_dev_anim_from + (target - self.master_dev_anim_from) * ease_out_cubic(t);
+            changed = true;
+            if t >= 1.0 {
+                self.master_dev_anim = target;
+                self.master_dev_anim_start = None;
+                any_finished = true;
+            }
+        }
+        if let Some(start) = self.route_anim_start {
+            let target = if self.expanded_route_key.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            let t = (start.elapsed().as_secs_f32() / DROPDOWN_ANIM_SECS).clamp(0.0, 1.0);
+            self.route_anim =
+                self.route_anim_from + (target - self.route_anim_from) * ease_out_cubic(t);
+            changed = true;
+            if t >= 1.0 {
+                self.route_anim = target;
+                self.route_anim_start = None;
+                if self.expanded_route_key.is_none() {
+                    self.route_anim_key = None;
+                }
+                any_finished = true;
+            }
+        }
+        if changed {
+            self.recompute_scroll_bounds();
+        }
+        let still_running = self.is_animating();
+        (changed, any_finished && !still_running)
+    }
+
     pub fn close_dropdowns(&mut self) -> bool {
+        if self.renaming.take().is_some() {
+            return true;
+        }
+        if self.sleep_custom_input.take().is_some() {
+            self.sleep_custom_error = false;
+            return true;
+        }
         if self.master_devices_open || self.expanded_route_key.is_some() {
-            self.master_devices_open = false;
-            self.expanded_route_key = None;
+            self.set_master_devices_open(false);
+            self.set_expanded_route(None);
             self.recompute_scroll_bounds();
             true
         } else {
@@ -740,13 +871,109 @@ impl MixerState {
         }
     }
 
-    fn master_section_height(&self) -> f32 {
-        let extra = if self.master_devices_open {
-            (self.devices.len().min(6) as f32) * 30.0 + 10.0
-        } else {
-            0.0
+    pub fn on_key_down(&mut self, vk: u16, ctrl: bool, shift: bool, cfg: &Config) -> MixerAction {
+        if let Some(ref mut ren) = self.renaming {
+            return match handle_inline_text_key(&mut ren.input, vk, ctrl, shift) {
+                InlineKeyOutcome::Ignored => MixerAction::None,
+                InlineKeyOutcome::Redraw => {
+                    ren.error = false;
+                    MixerAction::Redraw
+                }
+                InlineKeyOutcome::Cancel => {
+                    self.renaming = None;
+                    MixerAction::Redraw
+                }
+                InlineKeyOutcome::Confirm => self.commit_rename(cfg),
+            };
+        }
+        if let Some(ref mut ti) = self.sleep_custom_input {
+            return match handle_inline_text_key(ti, vk, ctrl, shift) {
+                InlineKeyOutcome::Ignored => MixerAction::None,
+                InlineKeyOutcome::Redraw => {
+                    self.sleep_custom_error = false;
+                    MixerAction::Redraw
+                }
+                InlineKeyOutcome::Cancel => {
+                    self.sleep_custom_input = None;
+                    self.sleep_custom_error = false;
+                    MixerAction::Redraw
+                }
+                InlineKeyOutcome::Confirm => self.commit_custom_sleep(cfg),
+            };
+        }
+        MixerAction::None
+    }
+
+    pub fn on_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        if let Some(ref mut ren) = self.renaming {
+            if ren.input.insert_str(s) {
+                ren.error = false;
+                return true;
+            }
+            return false;
+        }
+        if let Some(ref mut ti) = self.sleep_custom_input {
+            if ti.insert_str(s) {
+                self.sleep_custom_error = false;
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
+    fn commit_rename(&mut self, cfg: &Config) -> MixerAction {
+        let Some(ref mut ren) = self.renaming else {
+            return MixerAction::None;
         };
-        MASTER_BASE_H + extra
+        let trimmed = ren.input.text.trim().to_string();
+        if trimmed.is_empty() {
+            ren.error = true;
+            return MixerAction::Redraw;
+        }
+        let dev_id = ren.dev_id.clone();
+        if rename_audio_device_in_windows(&dev_id, &trimmed) {
+            self.renaming = None;
+            self.refresh(cfg);
+            MixerAction::Redraw
+        } else {
+            if let Some(ref mut ren) = self.renaming {
+                ren.error = true;
+            }
+            MixerAction::Redraw
+        }
+    }
+
+    fn commit_custom_sleep(&mut self, cfg: &Config) -> MixerAction {
+        let Some(ref ti) = self.sleep_custom_input else {
+            return MixerAction::None;
+        };
+        if let Some(secs) = crate::flyouts::sleep_timer::parse_duration_secs(&ti.text) {
+            crate::flyouts::sleep_timer::start_secs(secs, cfg);
+            self.sleep_custom_input = None;
+            self.sleep_custom_error = false;
+            MixerAction::Redraw
+        } else {
+            self.sleep_custom_error = true;
+            MixerAction::Redraw
+        }
+    }
+
+    fn current_master_drop_height(&self) -> f32 {
+        if self.master_dev_anim <= 0.005 || self.devices.is_empty() {
+            return 0.0;
+        }
+        let full = (self.devices.len().min(6) as f32) * 30.0 + 10.0;
+        full * self.master_dev_anim.clamp(0.0, 1.0)
+    }
+
+    fn master_section_height(&self) -> f32 {
+        MASTER_BASE_H + self.current_master_drop_height()
     }
 
     fn extra_top_height(&self) -> f32 {
@@ -764,9 +991,12 @@ impl MixerState {
     }
 
     fn route_dropdown_height(&self, app: &MixerApp) -> f32 {
-        if self.expanded_route_key.as_deref() == Some(app.key.as_str()) {
+        let matches_key = self.expanded_route_key.as_deref() == Some(app.key.as_str())
+            || (self.route_anim > 0.005 && self.route_anim_key.as_deref() == Some(app.key.as_str()));
+        if matches_key && self.route_anim > 0.005 {
             let rows = (1 + self.devices.len().min(6)) as f32;
-            rows * DROPDOWN_ROW_H + DROPDOWN_PAD * 2.0 + 4.0
+            let full = rows * DROPDOWN_ROW_H + DROPDOWN_PAD * 2.0 + 4.0;
+            full * self.route_anim.clamp(0.0, 1.0)
         } else {
             0.0
         }
@@ -789,7 +1019,7 @@ impl MixerState {
     pub fn desired_size(&self) -> (i32, i32) {
         let chrome = HEADER_H + self.master_section_height() + self.extra_top_height() + 26.0 + FOOTER_H;
         let ideal = (chrome + self.total_content_height()).ceil() as i32;
-        (MIXER_W, ideal.clamp(MIXER_MIN_H, MIXER_MAX_H))
+        (MIXER_W, ideal.clamp(MIXER_MIN_H, self.work_max_h))
     }
 
     fn list_viewport(&self, h: i32) -> (f32, f32) {
@@ -924,9 +1154,91 @@ impl MixerState {
         );
 
         let mut cy = master_y + 34.0;
-        if self.master_devices_open {
+        let mut rename_tip: Option<(f32, f32, f32, String)> = None;
+        let master_drop_h = self.current_master_drop_height();
+        if master_drop_h > 1.0 {
+            r.push_clip(18.0, cy, wf - 36.0, master_drop_h);
             for (idx, dev) in self.devices.iter().take(6).enumerate() {
                 let ry = cy + (idx as f32) * 30.0;
+                if let Some(ref ren) = self.renaming
+                    && ren.dev_id == dev.id
+                {
+                    let is_dark = pal.text.r > 0.5;
+                    let field_bg = if is_dark {
+                        RgbaF::new(0.05, 0.07, 0.11, 0.80)
+                    } else {
+                        RgbaF::new(1.0, 1.0, 1.0, 0.92)
+                    };
+                    let btn_sz = 20.0;
+                    let cancel_x = wf - 24.0 - btn_sz;
+                    let ok_x = cancel_x - 4.0 - btn_sz;
+                    let in_x = 22.0;
+                    let in_w = (ok_x - in_x - 5.0).max(80.0);
+                    r.fill_rounded_rect(in_x, ry + 1.0, in_w, 24.0, 6.0, field_bg);
+                    r.stroke_rounded_rect(
+                        in_x,
+                        ry + 1.0,
+                        in_w,
+                        24.0,
+                        6.0,
+                        1.1,
+                        if ren.error { pal.danger } else { pal.accent },
+                    );
+                    let tx = in_x + 6.0;
+                    let tw = (in_w - 12.0).max(24.0);
+                    r.push_clip(in_x + 2.0, ry + 1.0, in_w - 4.0, 24.0);
+                    if let Some((s, e)) = ren.input.selection_range() {
+                        let x1 = r.measure_text_x(&ren.input.text, s, FontKind::Xs);
+                        let x2 = r.measure_text_x(&ren.input.text, e, FontKind::Xs);
+                        r.fill_rounded_rect(
+                            tx + x1,
+                            ry + 4.0,
+                            (x2 - x1).max(2.0),
+                            18.0,
+                            2.0,
+                            pal.accent_soft,
+                        );
+                    }
+                    r.draw_text(&ren.input.text, tx, ry + 1.0, tw, 24.0, FontKind::Xs, TextAlign::Left, pal.text);
+                    if ren.input.is_caret_visible() {
+                        let cx = tx + r.measure_text_x(&ren.input.text, ren.input.caret, FontKind::Xs).min(tw);
+                        r.draw_line(cx, ry + 5.0, cx, ry + 21.0, 1.3, pal.accent);
+                    }
+                    r.pop_clip();
+
+                    let ok_hov = self.hit_rect(ok_x, ry + 3.0, btn_sz, btn_sz);
+                    r.fill_rounded_rect(
+                        ok_x,
+                        ry + 3.0,
+                        btn_sz,
+                        btn_sz,
+                        5.0,
+                        if ok_hov {
+                            RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.30)
+                        } else {
+                            pal.accent_soft
+                        },
+                    );
+                    draw_check_glyph(r, ok_x + btn_sz * 0.5, ry + 13.0, pal.accent);
+
+                    let c_hov = self.hit_rect(cancel_x, ry + 3.0, btn_sz, btn_sz);
+                    r.fill_rounded_rect(
+                        cancel_x,
+                        ry + 3.0,
+                        btn_sz,
+                        btn_sz,
+                        5.0,
+                        if c_hov { pal.card_hover } else { pal.track_bg },
+                    );
+                    draw_cross_glyph(
+                        r,
+                        cancel_x + btn_sz * 0.5,
+                        ry + 13.0,
+                        if c_hov { pal.text } else { pal.muted },
+                    );
+                    continue;
+                }
+
                 let hov = self.hit_rect(22.0, ry, wf - 44.0, 26.0);
                 if dev.is_default || hov {
                     r.fill_rounded_rect(
@@ -949,18 +1261,49 @@ impl MixerState {
                 } else {
                     0.0
                 };
+                let pen_sz = 20.0;
+                let pen_x = wf - 26.0 - dev_bat_w - pen_sz;
+                let pen_y = ry + 3.0;
+                let pen_hov = self.hit_rect(pen_x, pen_y, pen_sz, pen_sz);
+                if pen_hov {
+                    r.fill_rounded_rect(pen_x, pen_y, pen_sz, pen_sz, 5.0, pal.accent_soft);
+                    rename_tip = Some((
+                        pen_x,
+                        pen_y,
+                        pen_sz,
+                        if ru {
+                            "Переименовать устройство в Windows"
+                        } else {
+                            "Rename device in Windows"
+                        }
+                        .to_string(),
+                    ));
+                }
+                draw_pencil_glyph(
+                    r,
+                    pen_x + pen_sz * 0.5,
+                    pen_y + pen_sz * 0.5,
+                    if pen_hov {
+                        pal.accent
+                    } else if hov {
+                        pal.text
+                    } else {
+                        RgbaF::new(pal.muted.r, pal.muted.g, pal.muted.b, 0.72)
+                    },
+                );
                 r.draw_text(
                     &dev.name,
                     30.0,
                     ry,
-                    (wf - 68.0 - dev_bat_w).max(60.0),
+                    (pen_x - 34.0).max(50.0),
                     26.0,
                     FontKind::Xs,
                     TextAlign::Left,
                     if dev.is_default { pal.text } else { pal.muted },
                 );
             }
-            cy += (self.devices.len().min(6) as f32) * 30.0 + 10.0;
+            r.pop_clip();
+            cy += master_drop_h;
         }
 
         // Master mute + slider + live meter + percent
@@ -1061,7 +1404,9 @@ impl MixerState {
                 &lay,
                 self.hover_x,
                 self.hover_y,
-                cfg.sleep_timer_pause_media,
+                cfg,
+                self.sleep_custom_input.as_ref(),
+                self.sleep_custom_error,
                 pal,
                 ru,
             );
@@ -1130,7 +1475,9 @@ impl MixerState {
         }
         r.pop_clip();
 
-        if let Some((lx, ly, locked)) = lock_tooltip {
+        if let Some((rx, ry, rw, tip)) = rename_tip {
+            mic::draw_tooltip_pill(r, rx, ry, rw, &tip, wf, pal);
+        } else if let Some((lx, ly, locked)) = lock_tooltip {
             let tip = if locked {
                 if ru {
                     "Громкость зафиксирована"
@@ -1438,8 +1785,10 @@ impl MixerState {
             pal.muted,
         );
 
-        // Inline device dropdown for this app when expanded
-        if self.expanded_route_key.as_deref() == Some(app.key.as_str()) {
+        // Inline device dropdown for this app when expanded (smoothly clipped)
+        let route_drop_h = self.route_dropdown_height(app);
+        if route_drop_h > 1.0 {
+            r.push_clip(x, y + APP_CARD_H, w, route_drop_h);
             let mut dy = y + APP_CARD_H + 2.0;
             r.draw_line(x + 10.0, dy - 2.0, x + w - 10.0, dy - 2.0, 1.0, pal.divider);
             dy += DROPDOWN_PAD - 2.0;
@@ -1501,6 +1850,7 @@ impl MixerState {
                 );
                 dy += DROPDOWN_ROW_H;
             }
+            r.pop_clip();
         }
         lock_tip
     }
@@ -1527,28 +1877,69 @@ impl MixerState {
             return MixerAction::ResizeRedraw;
         }
 
-        // Master device header toggle
+        // Master device header toggle (smooth animation)
         let master_y = HEADER_H;
         if xf >= 18.0 && xf <= wf - 18.0 && yf >= master_y + 4.0 && yf <= master_y + 32.0 {
-            self.master_devices_open = !self.master_devices_open;
-            self.expanded_route_key = None;
+            let next_open = !self.master_devices_open;
+            self.set_master_devices_open(next_open);
+            self.set_expanded_route(None);
             self.recompute_scroll_bounds();
-            return MixerAction::ResizeRedraw;
+            return MixerAction::Redraw;
         }
 
         let mut cy = master_y + 34.0;
-        if self.master_devices_open {
-            for (idx, dev) in self.devices.iter().take(6).enumerate() {
-                let ry = cy + (idx as f32) * 30.0;
-                if yf >= ry && yf <= ry + 26.0 && xf >= 22.0 && xf <= wf - 22.0 {
-                    let id = dev.id.clone();
-                    let _ = set_default_audio_device(&id);
-                    self.master_devices_open = false;
-                    self.refresh(cfg);
-                    return MixerAction::ResizeRedraw;
+        let master_drop_h = self.current_master_drop_height();
+        if master_drop_h > 1.0 {
+            if self.master_devices_open && yf >= cy && yf <= cy + master_drop_h {
+                for (idx, dev) in self.devices.iter().take(6).enumerate() {
+                    let ry = cy + (idx as f32) * 30.0;
+                    if yf >= ry && yf <= ry + 26.0 && xf >= 22.0 && xf <= wf - 22.0 {
+                        if let Some(ref ren) = self.renaming
+                            && ren.dev_id == dev.id
+                        {
+                            let btn_sz = 20.0;
+                            let cancel_x = wf - 24.0 - btn_sz;
+                            let ok_x = cancel_x - 4.0 - btn_sz;
+                            if xf >= ok_x && xf <= ok_x + btn_sz {
+                                return self.commit_rename(cfg);
+                            }
+                            if xf >= cancel_x && xf <= cancel_x + btn_sz {
+                                self.renaming = None;
+                                return MixerAction::Redraw;
+                            }
+                            return MixerAction::FocusRedraw;
+                        }
+
+                        let dev_bat_w = if cfg.bt_battery_enabled && dev.battery_pct.is_some() {
+                            42.0
+                        } else {
+                            0.0
+                        };
+                        let pen_sz = 20.0;
+                        let pen_x = wf - 26.0 - dev_bat_w - pen_sz;
+                        if xf >= pen_x - 2.0 && xf <= pen_x + pen_sz + 2.0 {
+                            let mut ti = TextInputState::new();
+                            ti.insert_str(&dev.desc);
+                            ti.select_all();
+                            self.sleep_custom_input = None;
+                            self.sleep_custom_error = false;
+                            self.renaming = Some(DeviceRenameState {
+                                dev_id: dev.id.clone(),
+                                input: ti,
+                                error: false,
+                            });
+                            return MixerAction::FocusRedraw;
+                        }
+
+                        let id = dev.id.clone();
+                        let _ = set_default_audio_device(&id);
+                        self.set_master_devices_open(false);
+                        self.refresh(cfg);
+                        return MixerAction::Redraw;
+                    }
                 }
             }
-            cy += (self.devices.len().min(6) as f32) * 30.0 + 10.0;
+            cy += master_drop_h;
         }
 
         // Master mute button
@@ -1603,10 +1994,31 @@ impl MixerState {
         }
         if cfg.sleep_timer_enabled {
             let lay = crate::flyouts::sleep_timer::SleepCardLayout::compute(14.0, extra_y, wf - 28.0);
-            if let Some(act) = lay.hit_test(xf, yf, crate::flyouts::sleep_timer::is_active()) {
+            if let Some(act) = lay.hit_test(
+                xf,
+                yf,
+                crate::flyouts::sleep_timer::is_active(),
+                self.sleep_custom_input.is_some(),
+            ) {
                 match act {
                     crate::flyouts::sleep_timer::SleepCardAction::StartMinutes(m) => {
                         crate::flyouts::sleep_timer::start(m, cfg);
+                    }
+                    crate::flyouts::sleep_timer::SleepCardAction::OpenCustom => {
+                        self.renaming = None;
+                        self.sleep_custom_input = Some(TextInputState::new());
+                        self.sleep_custom_error = false;
+                        return MixerAction::FocusRedraw;
+                    }
+                    crate::flyouts::sleep_timer::SleepCardAction::FocusCustomInput => {
+                        return MixerAction::FocusRedraw;
+                    }
+                    crate::flyouts::sleep_timer::SleepCardAction::ConfirmCustom => {
+                        return self.commit_custom_sleep(cfg);
+                    }
+                    crate::flyouts::sleep_timer::SleepCardAction::CancelCustom => {
+                        self.sleep_custom_input = None;
+                        self.sleep_custom_error = false;
                     }
                     crate::flyouts::sleep_timer::SleepCardAction::ExtendMinutes(m) => {
                         crate::flyouts::sleep_timer::extend(m);
@@ -1705,7 +2117,7 @@ impl MixerState {
             return MixerAction::Redraw;
         }
 
-        // Top row: Output device dropdown button
+        // Top row: Output device dropdown button (smooth animation)
         if can_route
             && yf >= card_y + 4.0
             && yf <= card_y + 34.0
@@ -1714,13 +2126,13 @@ impl MixerState {
         {
             let key = self.apps[idx].key.clone();
             if self.expanded_route_key.as_deref() == Some(key.as_str()) {
-                self.expanded_route_key = None;
+                self.set_expanded_route(None);
             } else {
-                self.expanded_route_key = Some(key);
-                self.master_devices_open = false;
+                self.set_expanded_route(Some(key));
+                self.set_master_devices_open(false);
             }
             self.recompute_scroll_bounds();
-            return MixerAction::ResizeRedraw;
+            return MixerAction::Redraw;
         }
 
         // Bottom row: App mute button
@@ -1848,8 +2260,10 @@ impl MixerState {
             if self.master_muted || new_pct <= 0 {
                 self.pending_chime_at = None;
             } else if new_pct != prev_pct {
-                self.pending_chime_at =
-                    Some((Instant::now() + Duration::from_millis(240), new_pct));
+                self.pending_chime_at = Some((
+                    Instant::now() + Duration::from_millis(WHEEL_CHIME_DEBOUNCE_MS),
+                    new_pct,
+                ));
             }
             return true;
         }
@@ -1919,10 +2333,20 @@ impl MixerState {
 
 fn smooth_peak(prev: f32, raw: f32) -> f32 {
     if raw >= prev {
-        prev + (raw - prev) * 0.55
+        prev + (raw - prev) * 0.46
     } else {
-        let decayed = prev * 0.82;
+        let decayed = prev * 0.87;
         if decayed < 0.006 { 0.0 } else { decayed }
+    }
+}
+
+pub(crate) fn app_sort_bucket(is_system_sounds: bool, is_active: bool) -> u8 {
+    if is_system_sounds {
+        0
+    } else if is_active {
+        1
+    } else {
+        2
     }
 }
 
@@ -2005,11 +2429,14 @@ fn query_all_endpoints_audio(
                     continue;
                 };
                 let dev_name = device_friendly_name(&dev).unwrap_or_else(|| dev_id_str.clone());
+                let dev_desc =
+                    device_desc_name(&dev).unwrap_or_else(|| fallback_device_desc(&dev_name));
                 let container_id = device_container_id(&dev);
                 devices.push(AudioDevice {
                     is_default: dev_id_str == default_id,
                     id: dev_id_str,
                     name: dev_name,
+                    desc: dev_desc,
                     container_id,
                     battery_pct: None,
                 });
@@ -2022,19 +2449,10 @@ fn query_all_endpoints_audio(
             .filter_map(|k| groups.remove(&k))
             .collect();
 
-        // Active apps first, then System Sounds, then idle apps (alphabetically within each bucket).
+        // System Sounds ALWAYS pinned at index 0, then active apps, then idle apps (alphabetical).
         apps.sort_by(|a, b| {
-            let bucket = |x: &MixerApp| {
-                if x.is_system_sounds {
-                    1u8
-                } else if x.is_active {
-                    0u8
-                } else {
-                    2u8
-                }
-            };
-            bucket(a)
-                .cmp(&bucket(b))
+            app_sort_bucket(a.is_system_sounds, a.is_active)
+                .cmp(&app_sort_bucket(b.is_system_sounds, b.is_active))
                 .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
         });
 
@@ -2284,10 +2702,13 @@ fn draw_peak_bar(r: &FlyoutRenderer, x: f32, y: f32, w: f32, peak: f32, pal: The
     );
     let fill = (w * clamped).max(0.0);
     if fill > 1.0 {
-        let col = if clamped > 0.85 {
-            pal.danger
+        // Smooth blend from accent to danger between 0.78..0.94 so bars never snap abruptly.
+        let base = RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.88);
+        let col = if clamped <= 0.78 {
+            base
         } else {
-            RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.88)
+            let blend = ((clamped - 0.78) / 0.16).clamp(0.0, 1.0);
+            mic::lerp_rgba(base, pal.danger, blend)
         };
         r.fill_rounded_rect(x, y, fill, 2.0, 1.0, col);
     }
@@ -2385,5 +2806,71 @@ mod tests {
             "Headphones"
         );
         assert_eq!(short_device_label("Speakers"), "Speakers");
+    }
+
+    #[test]
+    fn system_sounds_always_pins_to_top_above_active_apps() {
+        assert!(app_sort_bucket(true, false) < app_sort_bucket(false, true));
+        assert!(app_sort_bucket(true, true) < app_sort_bucket(false, true));
+        assert!(app_sort_bucket(false, true) < app_sort_bucket(false, false));
+    }
+
+    #[test]
+    fn mixer_clamps_height_and_enables_scroll_for_many_apps() {
+        let mut st = MixerState {
+            master_vol: 0.5,
+            master_muted: false,
+            master_peak: 0.0,
+            master_smooth_peak: 0.0,
+            master_endpoint: None,
+            master_meter: None,
+            devices: Vec::new(),
+            master_devices_open: false,
+            master_dev_anim: 0.0,
+            master_dev_anim_from: 0.0,
+            master_dev_anim_start: None,
+            renaming: None,
+            mic: MicState::default(),
+            peripherals: Vec::new(),
+            sleep_enabled: true,
+            sleep_custom_input: None,
+            sleep_custom_error: false,
+            apps: (0..12)
+                .map(|i| MixerApp {
+                    key: format!("app{i}"),
+                    is_system_sounds: i == 0,
+                    display_name: format!("App {i}"),
+                    exe_path: String::new(),
+                    pids: vec![i as u32 + 10],
+                    volume: 0.8,
+                    muted: false,
+                    peak: 0.0,
+                    smooth_peak: 0.0,
+                    is_active: i % 2 == 0,
+                    locked: false,
+                    routed_device_id: None,
+                    volumes: Vec::new(),
+                    meters: Vec::new(),
+                })
+                .collect(),
+            expanded_route_key: None,
+            route_anim_key: None,
+            route_anim: 0.0,
+            route_anim_from: 0.0,
+            route_anim_start: None,
+            policy_available: false,
+            drag_target: None,
+            hover_x: -1,
+            hover_y: -1,
+            scroll_y: 0.0,
+            max_scroll: 0.0,
+            work_max_h: MIXER_MAX_H,
+            pending_chime_at: None,
+            reset_flash_until: None,
+        };
+        st.recompute_scroll_bounds();
+        let (_, h) = st.desired_size();
+        assert!(h <= MIXER_MAX_H);
+        assert!(st.max_scroll > 200.0);
     }
 }

@@ -3,6 +3,7 @@ use crate::engine::EngineSender;
 use crate::flyouts::FlyoutHandle;
 use crate::hook_bridge::{HookBridge, HookDiagnostics};
 use crate::liquid_glass::LiquidGlassManager;
+use crate::mini_monitor::MiniMonitorHandle;
 use crate::tray_mirror::TrayMirrorHandle;
 use serde::{Deserialize, Serialize};
 
@@ -61,11 +62,18 @@ pub fn needs_explorer_hook(cfg: &Config) -> bool {
     !cfg.paused && (needs_styling(cfg) || cfg.flyout_previews || cfg.flyout_tray_overflow)
 }
 
+pub fn needs_mini_monitor(cfg: &Config) -> bool {
+    !cfg.paused
+        && cfg.mini_monitor_mode != "off"
+        && (cfg.mini_monitor_show_net || cfg.mini_monitor_show_cpu || cfg.mini_monitor_show_ram)
+}
+
 /// Manages live optional subsystems with strict zero-overhead teardown when disabled:
 /// a disabled module owns zero background threads, zero OS hooks, and zero overlay windows.
 pub struct ModuleRuntime {
     pub glass: LiquidGlassManager,
     pub tray_mirror: Option<TrayMirrorHandle>,
+    pub mini_monitor: Option<MiniMonitorHandle>,
     pub flyouts: Option<FlyoutHandle>,
     pub hook: Option<HookBridge>,
 }
@@ -75,6 +83,7 @@ impl ModuleRuntime {
         let mut rt = Self {
             glass: LiquidGlassManager::new(),
             tray_mirror: None,
+            mini_monitor: None,
             flyouts: None,
             hook: None,
         };
@@ -90,6 +99,16 @@ impl ModuleRuntime {
             }
         } else if let Some(mirror) = self.tray_mirror.take() {
             mirror.shutdown();
+        }
+
+        if needs_mini_monitor(cfg) {
+            if let Some(mon) = &self.mini_monitor {
+                mon.update_config(cfg.clone());
+            } else {
+                self.mini_monitor = Some(MiniMonitorHandle::spawn(cfg.clone()));
+            }
+        } else if let Some(mon) = self.mini_monitor.take() {
+            mon.shutdown();
         }
 
         if needs_flyouts(cfg) {
@@ -153,18 +172,47 @@ impl ModuleRuntime {
         if let Some(f) = &self.flyouts {
             f.set_session_locked(locked);
         }
+        if let Some(mon) = &self.mini_monitor {
+            mon.set_session_locked(locked);
+        }
         if locked && let Some(m) = &mut self.tray_mirror {
             m.clear_all();
         }
     }
 
     pub fn open_flyout_by_name(&self, kind: &str) -> bool {
+        let key = kind.trim().to_ascii_lowercase();
+        if matches!(key.as_str(), "mini_monitor" | "monitor" | "stats") {
+            if let Some(f) = &self.flyouts {
+                let _ = f.open_by_name("close");
+            }
+            return self
+                .mini_monitor
+                .as_ref()
+                .is_some_and(MiniMonitorHandle::open_card);
+        }
+        if key == "close" {
+            let mut closed = false;
+            if let Some(mon) = &self.mini_monitor {
+                closed |= mon.close_card();
+            }
+            if let Some(f) = &self.flyouts {
+                closed |= f.open_by_name("close");
+            }
+            return closed;
+        }
+        if let Some(mon) = &self.mini_monitor {
+            let _ = mon.close_card();
+        }
         self.flyouts
             .as_ref()
             .is_some_and(|f| f.open_by_name(kind))
     }
 
     pub fn shutdown_all(&mut self) {
+        if let Some(mon) = self.mini_monitor.take() {
+            mon.shutdown();
+        }
         if let Some(f) = self.flyouts.take() {
             f.shutdown();
         }
@@ -407,12 +455,20 @@ pub fn describe_modules(cfg: &Config, daemon_running: bool) -> Vec<ModuleStatus>
         ),
         m(
             "mini_monitor",
-            ModuleStage::Planned,
-            false,
-            false,
-            &[],
-            "Compact taskbar Network/CPU/RAM monitor widget (planned)",
-            "Мини-монитор сети, процессора и памяти на панели задач (в планах)",
+            ModuleStage::Available,
+            cfg.mini_monitor_mode != "off"
+                && (cfg.mini_monitor_show_net
+                    || cfg.mini_monitor_show_cpu
+                    || cfg.mini_monitor_show_ram),
+            daemon_running && needs_mini_monitor(cfg),
+            &[
+                "mini_monitor_mode",
+                "mini_monitor_show_net",
+                "mini_monitor_show_cpu",
+                "mini_monitor_show_ram",
+            ],
+            "Compact taskbar Network/CPU/RAM monitor strip with Liquid Glass detail card (0 threads when off)",
+            "Мини-монитор сети, процессора и памяти на панели задач со стеклянной карточкой подробностей (0 потоков при выключении)",
         ),
         m(
             "smart_autohide",
@@ -453,12 +509,14 @@ mod tests {
             flyout_language: false,
             flyout_start: false,
             flyout_previews: false,
+            mini_monitor_mode: "off".to_string(),
             ..Default::default()
         };
 
         assert!(!needs_styling(&cfg));
         assert!(!needs_liquid_glass(&cfg));
         assert!(!needs_tray_mirror(&cfg));
+        assert!(!needs_mini_monitor(&cfg));
         assert!(!needs_flyouts(&cfg));
         assert!(!needs_explorer_hook(&cfg));
     }
@@ -468,6 +526,7 @@ mod tests {
         let cfg = Config {
             taskbar_style: TaskbarStyleMode::LiquidGlass,
             mirror_tray_to_secondary: true,
+            mini_monitor_mode: "all".to_string(),
             paused: true,
             ..Default::default()
         };
@@ -475,6 +534,7 @@ mod tests {
         assert!(!needs_styling(&cfg));
         assert!(!needs_liquid_glass(&cfg));
         assert!(!needs_tray_mirror(&cfg));
+        assert!(!needs_mini_monitor(&cfg));
         assert!(!needs_flyouts(&cfg));
         assert!(!needs_explorer_hook(&cfg));
     }

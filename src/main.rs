@@ -10,6 +10,7 @@ mod flyouts;
 mod hook_bridge;
 mod ipc_tray;
 mod liquid_glass;
+mod mini_monitor;
 mod modules;
 mod os_compat;
 mod scheduler;

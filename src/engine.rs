@@ -2,6 +2,7 @@ use crate::config::{Config, EngineTelemetry, MonitorTelemetry, TaskbarStyleMode}
 use crate::easings;
 use crate::hook_bridge::TaskbarPolicySpec;
 use crate::liquid_glass::{GlassPill, GlassUpdate, LiquidGlassManager};
+use crate::mini_monitor::MiniMonitorTarget;
 use crate::modules::ModuleRuntime;
 use crate::os_compat::{self, OsProfile};
 use crate::scheduler::AutostartStatus;
@@ -714,6 +715,7 @@ fn sync_all(
         .map(|(_, r)| (r.right - r.left).max(0))
         .unwrap_or(0);
     let mut mirror_targets: Vec<MirrorTarget> = Vec::new();
+    let mut mini_targets: Vec<MiniMonitorTarget> = Vec::new();
 
     // Pre-compute effective styles & publish to Explorer hook ONLY when changed or forced.
     let mut policy_specs = Vec::with_capacity(taskbars.len());
@@ -1021,10 +1023,111 @@ fn sync_all(
                 occluded: tb.fullscreen_covered,
             });
         }
+
+        if modules.mini_monitor.is_some()
+            && !cfg.paused
+            && tb.orientation == Orientation::Horizontal
+            && matches_mini_monitor_mode(&cfg.mini_monitor_mode, tb.is_primary)
+            && let Some((dst_rect, fits)) = compute_mini_monitor_rect(
+                tb,
+                cfg,
+                tray_rect,
+                parent_rect,
+                render_pos,
+                tb.icons_start_offset,
+                render_span,
+                primary_notify,
+            )
+        {
+            mini_targets.push(MiniMonitorTarget {
+                tray_id,
+                is_primary: tb.is_primary,
+                dst_rect,
+                occluded: tb.fullscreen_covered || tb.is_fullscreen || autohidden || !fits,
+            });
+        }
     }
     if let Some(mirror) = &mut modules.tray_mirror {
         mirror.sync_targets(mirror_targets);
     }
+    if let Some(mon) = &mut modules.mini_monitor {
+        mon.sync_targets(mini_targets);
+    }
+}
+
+fn matches_mini_monitor_mode(mode: &str, is_primary: bool) -> bool {
+    match mode {
+        "all" => true,
+        "primary" => is_primary,
+        "secondary" => !is_primary,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_mini_monitor_rect(
+    tb: &TaskbarState,
+    cfg: &Config,
+    tray_rect: RECT,
+    parent_rect: RECT,
+    render_pos: i32,
+    icons_start_offset: i32,
+    render_span: i32,
+    primary_notify: Option<(HWND, RECT)>,
+) -> Option<(RECT, bool)> {
+    let tray_w = tray_rect.right - tray_rect.left;
+    let tray_h = tray_rect.bottom - tray_rect.top;
+    if tray_w < 120 || tray_h < 20 {
+        return None;
+    }
+    let strip_w = crate::mini_monitor::compute_strip_width(cfg, tray_h);
+    if strip_w <= 0 {
+        return None;
+    }
+    let right_anchor = if tb.is_primary {
+        if !cfg.hide_primary_tray
+            && let Some((_, nr)) = primary_notify
+            && nr.left > tray_rect.left
+            && nr.left < tray_rect.right
+        {
+            nr.left
+        } else {
+            tray_rect.right - 4
+        }
+    } else if !cfg.hide_secondary_tray
+        && cfg.mirror_tray_to_secondary
+        && let Some((_, src_rect)) = primary_notify
+    {
+        let src_w = (src_rect.right - src_rect.left).min(tray_w / 2).max(16);
+        (tray_rect.right - src_w).max(tray_rect.left)
+    } else if !cfg.hide_secondary_tray
+        && let Some(clk) = win32_api::find_child_by_class(tb.tray_hwnd, "ClockButton")
+        && let Some(cr) = win32_api::get_window_rect(clk)
+        && cr.left > tray_rect.left
+        && cr.left < tray_rect.right
+    {
+        cr.left
+    } else {
+        tray_rect.right - 4
+    };
+
+    let right = (right_anchor - 6).min(tray_rect.right - 4);
+    let left = right - strip_w;
+    let icons_right = if render_span > 0 {
+        parent_rect.left + render_pos + icons_start_offset + render_span
+    } else {
+        tray_rect.left + 48
+    };
+    let fits = left >= icons_right + 8 && left >= tray_rect.left + 48;
+    Some((
+        RECT {
+            left,
+            top: tray_rect.top,
+            right,
+            bottom: tray_rect.bottom,
+        },
+        fits,
+    ))
 }
 
 fn primary_tray_notify_info(taskbars: &HashMap<u64, TaskbarState>) -> Option<(HWND, RECT)> {
@@ -1605,25 +1708,54 @@ fn compute_glass_pills(
     };
     if show_tray_pill {
         let edge_x = if for_glass && horizontal { 1 } else { 0 };
-        if !tb.is_primary && cfg.mirror_tray_to_secondary && horizontal && primary_tray_w > 0 {
+        let tray_left_rel = if !tb.is_primary && cfg.mirror_tray_to_secondary && horizontal && primary_tray_w > 0 {
             let mirror_w = primary_tray_w.min(tray_w / 2);
+            let x1 = (tray_w - mirror_w).max(edge_x);
             pills.push(GlassPill {
-                x1: (tray_w - mirror_w).max(edge_x),
+                x1,
                 y1: inset_y,
                 x2: (tray_w - edge_x).max(1),
                 y2: (tray_h - inset_y).max(1),
                 radius,
             });
+            Some(x1)
         } else {
             let tray_cls = if tb.is_primary { "TrayNotifyWnd" } else { "ClockButton" };
             if let Some(t_hwnd) = win32_api::find_child_by_class(tb.tray_hwnd, tray_cls)
                 && let Some(r) = win32_api::get_window_rect(t_hwnd)
             {
+                let x1 = (r.left - tray_rect.left).max(edge_x);
                 pills.push(GlassPill {
-                    x1: (r.left - tray_rect.left).max(edge_x),
+                    x1,
                     y1: (r.top - tray_rect.top).max(inset_y),
                     x2: (r.right - tray_rect.left).min(tray_w - edge_x),
                     y2: (r.bottom - tray_rect.top).min(tray_h - inset_y),
+                    radius,
+                });
+                Some(x1)
+            } else {
+                None
+            }
+        };
+
+        if horizontal
+            && crate::modules::needs_mini_monitor(cfg)
+            && matches_mini_monitor_mode(&cfg.mini_monitor_mode, tb.is_primary)
+        {
+            let strip_w = crate::mini_monitor::compute_strip_width(cfg, tray_h);
+            let right_rel = tray_left_rel.unwrap_or(tray_w - edge_x) - 6;
+            let left_rel = right_rel - strip_w;
+            let icons_right_rel = if icons_span > 0 {
+                parent_offset + pos + icons_start_offset + icons_span
+            } else {
+                48
+            };
+            if strip_w > 0 && left_rel >= icons_right_rel + 8 && left_rel >= 48 {
+                pills.push(GlassPill {
+                    x1: left_rel.max(edge_x),
+                    y1: inset_y,
+                    x2: right_rel.min(tray_w - edge_x),
+                    y2: (tray_h - inset_y).max(1),
                     radius,
                 });
             }

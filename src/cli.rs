@@ -46,6 +46,7 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
             | "--displays"
             | "--set-brightness"
             | "--keep-awake"
+            | "--mini-monitor"
     );
     if !is_cli {
         return None;
@@ -93,6 +94,7 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
         "--displays" => handle_displays_info(config_path, wants_json),
         "--set-brightness" => handle_set_brightness(args, wants_json),
         "--keep-awake" => handle_keep_awake(args, wants_json),
+        "--mini-monitor" => handle_mini_monitor_info(config_path, wants_json),
         _ => 0,
     };
 
@@ -123,10 +125,11 @@ HEADLESS / AI AUTOMATION COMMANDS (no mouse or screenshots needed):
   TaskbarFlow.exe --get [key] [--json]       Read one setting or the entire config.toml
   TaskbarFlow.exe --set k=v [k2=v2] [--json] Validate, save config.toml, and apply live to daemon
   TaskbarFlow.exe --recheck-os [--json]      Re-detect Windows 10/11 version and refresh os_profile.json
-  TaskbarFlow.exe --open-flyout <kind>       Open/close flyout (volume|mixer|displays|clock|network|start|language|tray_overflow|close)
+  TaskbarFlow.exe --open-flyout <kind>       Open/close flyout (volume|mixer|displays|mini_monitor|clock|network|start|language|tray_overflow|close)
   TaskbarFlow.exe --displays [--json]        List monitors, hardware brightness, Night Light & Keep Screen On
   TaskbarFlow.exe --set-brightness <N|1=N>   Set monitor brightness (0..100 for all, or 1=50 for monitor #1)
   TaskbarFlow.exe --keep-awake <spec>        Keep screen on: off | 30m | 1h | 2h | on (indefinite)
+  TaskbarFlow.exe --mini-monitor [--json]    Read live Network/CPU/RAM metrics and mini-monitor settings
   TaskbarFlow.exe --version [--json]         Print TaskbarFlow version and cached OS info
   TaskbarFlow.exe --help                     Show this help message
 
@@ -389,6 +392,19 @@ pub fn config_schema() -> Vec<ConfigFieldSpec> {
         spec("displays_wheel_step", "u8", "display_brightness", json!(d.displays_wheel_step), Some(1), Some(25), None,
             "Brightness step per mouse wheel notch over the Displays icon (1..25)",
             "Шаг яркости за щелчок колёсика над иконкой «Экраны» (1..25)"),
+        spec("mini_monitor_mode", "enum", "mini_monitor", json!(d.mini_monitor_mode), None, None,
+            Some(vec!["off", "primary", "secondary", "all"]),
+            "Where to show the taskbar Network/CPU/RAM mini-monitor (off by default = 0 threads)",
+            "На каких мониторах показывать мини-монитор сети/CPU/RAM (выкл по умолчанию = 0 потоков)"),
+        spec("mini_monitor_show_net", "bool", "mini_monitor", json!(d.mini_monitor_show_net), None, None, None,
+            "Show live download/upload network speed in mini-monitor (VPN/virtual adapters filtered)",
+            "Показывать скорость сети (скачивание/отдача) в мини-мониторе без удвоения через VPN"),
+        spec("mini_monitor_show_cpu", "bool", "mini_monitor", json!(d.mini_monitor_show_cpu), None, None, None,
+            "Show CPU utilization percentage in mini-monitor",
+            "Показывать загрузку процессора (CPU) в мини-мониторе"),
+        spec("mini_monitor_show_ram", "bool", "mini_monitor", json!(d.mini_monitor_show_ram), None, None, None,
+            "Show RAM utilization percentage in mini-monitor",
+            "Показывать загрузку оперативной памяти (RAM) в мини-мониторе"),
         spec("mic_control_enabled", "bool", "mic_and_battery", json!(d.mic_control_enabled), None, None, None,
             "Show microphone mute, slider, and live voice meter in Volume & Mixer flyouts",
             "Показывать кнопку мьюта, ползунок и уровень микрофона в окне звука и микшере"),
@@ -824,6 +840,16 @@ pub fn apply_single_setting(cfg: &mut Config, key: &str, raw: &str) -> Result<()
             }
             cfg.start_apps_sort = v;
         }
+        "mini_monitor_mode" => {
+            let v = raw.to_ascii_lowercase();
+            if !matches!(v.as_str(), "off" | "primary" | "secondary" | "all") {
+                return Err("allowed values: off, primary, secondary, all".to_string());
+            }
+            cfg.mini_monitor_mode = v;
+        }
+        "mini_monitor_show_net" => cfg.mini_monitor_show_net = parse_bool(raw)?,
+        "mini_monitor_show_cpu" => cfg.mini_monitor_show_cpu = parse_bool(raw)?,
+        "mini_monitor_show_ram" => cfg.mini_monitor_show_ram = parse_bool(raw)?,
         _ => {
             return Err(format!(
                 "unknown setting '{key}'. Run TaskbarFlow.exe --schema --json to list valid keys"
@@ -973,6 +999,45 @@ fn handle_keep_awake(args: &[String], wants_json: bool) -> i32 {
     if delivered { 0 } else { 1 }
 }
 
+fn handle_mini_monitor_info(config_path: &Path, wants_json: bool) -> i32 {
+    let cfg = Config::load_or_default(config_path);
+    let snap = crate::mini_monitor::probe_once_for_cli();
+    if wants_json {
+        print_json(&json!({
+            "ok": true,
+            "mode": cfg.mini_monitor_mode,
+            "show_net": cfg.mini_monitor_show_net,
+            "show_cpu": cfg.mini_monitor_show_cpu,
+            "show_ram": cfg.mini_monitor_show_ram,
+            "metrics": snap,
+        }));
+    } else {
+        let ru = cfg.ui_lang == "ru";
+        println!(
+            "Mini-Monitor: mode={} (net={}, cpu={}, ram={})",
+            cfg.mini_monitor_mode,
+            cfg.mini_monitor_show_net,
+            cfg.mini_monitor_show_cpu,
+            cfg.mini_monitor_show_ram
+        );
+        println!(
+            "  Net: down={}  up={}  adapter={}",
+            crate::mini_monitor::format_rate(snap.down_bps, false, ru),
+            crate::mini_monitor::format_rate(snap.up_bps, false, ru),
+            snap.adapter_name
+        );
+        println!(
+            "  CPU: {:.0}% ({} cores, {})",
+            snap.cpu_pct, snap.logical_cores, snap.cpu_name
+        );
+        println!(
+            "  RAM: {}% ({:.1} / {:.1} GB used)",
+            snap.ram_pct, snap.ram_used_gb, snap.ram_total_gb
+        );
+    }
+    0
+}
+
 fn parse_u8_range(raw: &str, min: u8, max: u8) -> Result<u8, String> {
     let v: u8 = raw
         .parse()
@@ -1090,6 +1155,10 @@ mod tests {
 
         apply_single_setting(&mut cfg, "mirror_tray_to_secondary", "on").unwrap();
         assert!(cfg.mirror_tray_to_secondary);
+
+        apply_single_setting(&mut cfg, "mini_monitor_mode", "all").unwrap();
+        assert_eq!(cfg.mini_monitor_mode, "all");
+        assert!(apply_single_setting(&mut cfg, "mini_monitor_mode", "third").is_err());
 
         apply_single_setting(&mut cfg, "skip_resolutions", "1920, 2560").unwrap();
         assert_eq!(cfg.skip_resolutions, vec![1920, 2560]);

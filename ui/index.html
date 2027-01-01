@@ -1698,6 +1698,43 @@
                 <label class="switch"><input type="checkbox" id="middleClickClosePreview" /><span class="switch-track"></span></label>
               </div>
             </div>
+            <div class="card">
+              <div class="card-title" data-i18n="mini_mon_card_title"></div>
+              <div class="card-desc" data-i18n="mini_mon_card_desc"></div>
+              <div class="row" style="flex-wrap:wrap">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="mini_mon_mode_label"></span>
+                  <span class="row-hint" data-i18n="mini_mon_mode_hint"></span>
+                </div>
+                <div class="fps-pills" id="miniMonModePills" role="group">
+                  <button class="fps-pill active" data-mini-mode="off" type="button" data-i18n="mini_mon_off"></button>
+                  <button class="fps-pill" data-mini-mode="primary" type="button" data-i18n="mini_mon_primary"></button>
+                  <button class="fps-pill" data-mini-mode="secondary" type="button" data-i18n="mini_mon_secondary"></button>
+                  <button class="fps-pill" data-mini-mode="all" type="button" data-i18n="mini_mon_all"></button>
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="mini_mon_net_label"></span>
+                  <span class="row-hint" data-i18n="mini_mon_net_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="miniMonShowNet" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="mini_mon_cpu_label"></span>
+                  <span class="row-hint" data-i18n="mini_mon_cpu_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="miniMonShowCpu" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="mini_mon_ram_label"></span>
+                  <span class="row-hint" data-i18n="mini_mon_ram_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="miniMonShowRam" /><span class="switch-track"></span></label>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -2026,6 +2063,13 @@ const I18N = {
     flyout_mixer_label: 'Свой микшер громкости', flyout_mixer_hint: 'Отдельный микшер с выбором наушников/колонок на программу и фиксацией уровня',
     flyout_displays_label: 'Шторка «Экраны» и яркость', flyout_displays_hint: 'Значок-солнышко в трее: аппаратная яркость мониторов, Ночной свет, режим экранов и «Не гасить экран»',
     displays_link_label: 'Связать яркость всех мониторов', displays_link_hint: 'Ползунок двигает все экраны сразу с сохранением разницы между ними',
+    mini_mon_card_title: 'Мини-монитор на панели задач',
+    mini_mon_card_desc: 'Компактная скорость сети, процессор и память слева от трея со стеклянной карточкой при наведении. При выключении: 0% нагрузки и 0 потоков',
+    mini_mon_mode_label: 'Где показывать', mini_mon_mode_hint: 'По двойному клику открывается Диспетчер задач; в полноэкранных играх скрывается сам',
+    mini_mon_off: 'Выкл', mini_mon_primary: 'Только 1-й', mini_mon_secondary: 'Только 2-й', mini_mon_all: 'Все экраны',
+    mini_mon_net_label: 'Скорость сети (↓ / ↑)', mini_mon_net_hint: 'Скачивание и отдача в КБ/с и МБ/с без удвоения при VPN',
+    mini_mon_cpu_label: 'Процессор (CPU)', mini_mon_cpu_hint: 'Общая загрузка процессора с подсветкой при перегрузе',
+    mini_mon_ram_label: 'Память (RAM)', mini_mon_ram_hint: 'Занятая оперативная память в процентах',
     mic_ctrl_label: 'Микрофон в окне звука', mic_ctrl_hint: 'Быстрый мьют, ползунок и живой индикатор голоса в окне звука и микшере',
     mic_mute_all_label: 'Глушить все микрофоны сразу', mic_mute_all_hint: 'Выключает сразу все подключённые микрофоны вместо только основного',
     bt_battery_label: 'Заряд Bluetooth-устройств', bt_battery_hint: 'Показывает заряд Bluetooth-наушников, мыши и стандартных беспроводных устройств',
@@ -2175,6 +2219,13 @@ const I18N = {
     flyout_mixer_label: 'Custom volume mixer', flyout_mixer_hint: 'Per-app volume mixer with output device routing, live meters, and volume lock',
     flyout_displays_label: 'Displays & brightness flyout', flyout_displays_hint: 'Sun icon in tray: hardware monitor brightness, Night Light, multi-screen mode, and Keep Screen On',
     displays_link_label: 'Link all monitors brightness', displays_link_hint: 'Adjusts every display together while preserving relative differences',
+    mini_mon_card_title: 'Taskbar Mini-Monitor',
+    mini_mon_card_desc: 'Compact live Network, CPU & RAM strip beside the tray with a Liquid Glass detail card on hover. Zero threads and 0% load when off',
+    mini_mon_mode_label: 'Display on', mini_mon_mode_hint: 'Double-click opens Task Manager; automatically pauses during fullscreen games',
+    mini_mon_off: 'Off', mini_mon_primary: 'Primary only', mini_mon_secondary: 'Secondary only', mini_mon_all: 'All screens',
+    mini_mon_net_label: 'Network speed (↓ / ↑)', mini_mon_net_hint: 'Live download and upload without double-counting VPN tunnels',
+    mini_mon_cpu_label: 'Processor (CPU)', mini_mon_cpu_hint: 'Overall CPU utilization with high-load highlight',
+    mini_mon_ram_label: 'Memory (RAM)', mini_mon_ram_hint: 'Used system memory percentage',
     mic_ctrl_label: 'Microphone in sound flyouts', mic_ctrl_hint: 'Quick mute, slider, and live voice level inside Volume and Mixer',
     mic_mute_all_label: 'Mute all microphones together', mic_mute_all_hint: 'Mutes every active microphone at once instead of only the default device',
     bt_battery_label: 'Bluetooth device battery', bt_battery_hint: 'Shows battery level for Bluetooth headphones, mice, and standard HID devices',
@@ -2542,6 +2593,16 @@ function syncWheelPills() {
   const step = Number(cfg.wheel_volume_step || 2);
   document.querySelectorAll('#wheelStepPills .fps-pill').forEach(b => {
     const on = Number(b.dataset.wheelStep) === step;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+function syncMiniMonitorPills() {
+  if (!cfg) return;
+  const mode = String(cfg.mini_monitor_mode || 'off');
+  document.querySelectorAll('#miniMonModePills .fps-pill').forEach(b => {
+    const on = b.dataset.miniMode === mode;
     b.classList.toggle('active', on);
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
@@ -3798,6 +3859,9 @@ function hydrateControls() {
   setChk('flyoutPreviews', cfg.flyout_previews ?? true);
   setChk('middleClickMuteVolume', cfg.middle_click_mute_volume ?? true);
   setChk('middleClickClosePreview', cfg.middle_click_close_preview ?? true);
+  setChk('miniMonShowNet', cfg.mini_monitor_show_net ?? true);
+  setChk('miniMonShowCpu', cfg.mini_monitor_show_cpu ?? true);
+  setChk('miniMonShowRam', cfg.mini_monitor_show_ram ?? true);
   setVal('flyoutRounding', cfg.flyout_rounding ?? 18);
   setVal('flyoutPreviewDelay', cfg.flyout_preview_delay_ms ?? 140);
 
@@ -3806,6 +3870,7 @@ function hydrateControls() {
   syncGlassCardVisibility();
   syncGlassFpsPills();
   syncWheelPills();
+  syncMiniMonitorPills();
   renderCurveGraph();
   renderPreview();
 }
@@ -4109,6 +4174,18 @@ function bindEvents() {
     });
   });
   bindPillArrowNav(document.getElementById('wheelStepPills'), '.fps-pill');
+  document.querySelectorAll('#miniMonModePills .fps-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!cfg) return;
+      cfg.mini_monitor_mode = String(btn.dataset.miniMode || 'off');
+      syncMiniMonitorPills();
+      pushConfigDebounced();
+    });
+  });
+  bindPillArrowNav(document.getElementById('miniMonModePills'), '.fps-pill');
+  bindCheck('miniMonShowNet', 'mini_monitor_show_net');
+  bindCheck('miniMonShowCpu', 'mini_monitor_show_cpu');
+  bindCheck('miniMonShowRam', 'mini_monitor_show_ram');
 
   // Interactive custom curve editor
   bindCurveEditor();

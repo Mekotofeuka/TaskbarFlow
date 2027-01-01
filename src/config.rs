@@ -139,6 +139,11 @@ pub struct Config {
     pub flyout_preview_delay_ms: u32,
     pub start_apps_view: String,
     pub start_apps_sort: String,
+
+    pub mini_monitor_mode: String,
+    pub mini_monitor_show_net: bool,
+    pub mini_monitor_show_cpu: bool,
+    pub mini_monitor_show_ram: bool,
 }
 
 impl Default for Config {
@@ -219,6 +224,11 @@ impl Default for Config {
             flyout_preview_delay_ms: 140,
             start_apps_view: "all".to_string(),
             start_apps_sort: "az".to_string(),
+
+            mini_monitor_mode: "off".to_string(),
+            mini_monitor_show_net: true,
+            mini_monitor_show_cpu: true,
+            mini_monitor_show_ram: true,
         }
     }
 }
@@ -291,6 +301,19 @@ impl Config {
         }
         if !matches!(self.start_apps_sort.as_str(), "az" | "za" | "freq") {
             self.start_apps_sort = "az".to_string();
+        }
+        if !matches!(
+            self.mini_monitor_mode.as_str(),
+            "off" | "primary" | "secondary" | "all"
+        ) {
+            self.mini_monitor_mode = "off".to_string();
+        }
+        if self.mini_monitor_mode != "off"
+            && !self.mini_monitor_show_net
+            && !self.mini_monitor_show_cpu
+            && !self.mini_monitor_show_ram
+        {
+            self.mini_monitor_show_net = true;
         }
         if self.ui_lang != "ru" && self.ui_lang != "en" {
             self.ui_lang = default_ui_lang();

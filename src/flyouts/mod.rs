@@ -103,6 +103,9 @@ const CTX_TAG_CLOCK: usize = 1;
 const CTX_TAG_NETWORK: usize = 2;
 const CTX_TAG_TRAY_ICON: usize = 3;
 const CTX_TAG_TASKBAR_AUTO: usize = 4;
+const CTX_TAG_VOLUME: usize = 5;
+const CTX_TAG_LANGUAGE: usize = 6;
+const CTX_TAG_OVERFLOW_BTN: usize = 7;
 
 const TB_BUTTONCOUNT: u32 = 0x0418;
 const TB_GETBUTTON: u32 = 0x0417;
@@ -484,6 +487,8 @@ enum ContextMenuRequest {
     EmptyTaskbar { sx: i32, sy: i32 },
     AppButton { label: String, sx: i32, sy: i32 },
     Network { sx: i32, sy: i32 },
+    Volume { sx: i32, sy: i32 },
+    Language { sx: i32, sy: i32 },
     Clock { sx: i32, sy: i32 },
     TrayIcon { src_x: i32, src_y: i32, sx: i32, sy: i32 },
     OverflowIcon {
@@ -976,10 +981,13 @@ pub fn try_open_context_menu_from_mirror(
     let req = match kind {
         "clock" => ContextMenuRequest::Clock { sx, sy },
         "network" => ContextMenuRequest::Network { sx, sy },
+        "volume" => ContextMenuRequest::Volume { sx, sy },
+        "language" => ContextMenuRequest::Language { sx, sy },
+        "overflow_btn" => ContextMenuRequest::EmptyTaskbar { sx, sy },
         "tray_icon" => {
             if let Some(info) = tray_overflow::read_visible_tray_icon_at(src_x, src_y) {
                 match classify_tray_tooltip(&info.tooltip) {
-                    Some(FlyoutKind::Volume) => return false,
+                    Some(FlyoutKind::Volume) => ContextMenuRequest::Volume { sx, sy },
                     Some(FlyoutKind::Network) => ContextMenuRequest::Network { sx, sy },
                     _ => ContextMenuRequest::TrayIcon {
                         src_x,
@@ -2063,15 +2071,30 @@ impl UiThreadState {
                 let menu = context_menu::build_network_menu(ru, &self.renderer);
                 self.open_context_menu_state(menu, sx, sy)
             }
+            ContextMenuRequest::Volume { sx, sy } => {
+                let menu = context_menu::build_volume_menu(ru, &self.renderer);
+                self.open_context_menu_state(menu, sx, sy)
+            }
+            ContextMenuRequest::Language { sx, sy } => {
+                let menu = context_menu::build_language_menu(ru, &self.renderer);
+                self.open_context_menu_state(menu, sx, sy)
+            }
             ContextMenuRequest::Clock { sx, sy } => {
                 let menu = context_menu::build_clock_menu(ru, &self.renderer);
                 self.open_context_menu_state(menu, sx, sy)
             }
             ContextMenuRequest::TrayIcon { src_x, src_y, sx, sy } => {
                 if let Some(info) = tray_overflow::read_visible_tray_icon_at(src_x, src_y) {
-                    if classify_tray_tooltip(&info.tooltip) == Some(FlyoutKind::Network) {
-                        let menu = context_menu::build_network_menu(ru, &self.renderer);
-                        return self.open_context_menu_state(menu, sx, sy);
+                    match classify_tray_tooltip(&info.tooltip) {
+                        Some(FlyoutKind::Network) => {
+                            let menu = context_menu::build_network_menu(ru, &self.renderer);
+                            return self.open_context_menu_state(menu, sx, sy);
+                        }
+                        Some(FlyoutKind::Volume) => {
+                            let menu = context_menu::build_volume_menu(ru, &self.renderer);
+                            return self.open_context_menu_state(menu, sx, sy);
+                        }
+                        _ => {}
                     }
                     let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
                     if !shift {
@@ -3402,6 +3425,32 @@ unsafe extern "system" fn flyout_wnd_proc(
                             Some(ContextMenuRequest::Network { sx, sy })
                         }
                     }
+                    CTX_TAG_VOLUME => {
+                        let sx = st.shared.ctx_x.load(Ordering::Acquire);
+                        let sy = st.shared.ctx_y.load(Ordering::Acquire);
+                        if let Some(info) = tray_overflow::read_visible_tray_icon_at(sx, sy)
+                            && classify_tray_tooltip(&info.tooltip) != Some(FlyoutKind::Volume)
+                            && (!info.tooltip.is_empty() || info.callback_msg != 0)
+                        {
+                            st.shared.request_rects_refresh();
+                            Some(ContextMenuRequest::TrayIcon {
+                                src_x: sx,
+                                src_y: sy,
+                                sx,
+                                sy,
+                            })
+                        } else {
+                            Some(ContextMenuRequest::Volume { sx, sy })
+                        }
+                    }
+                    CTX_TAG_LANGUAGE => Some(ContextMenuRequest::Language {
+                        sx: st.shared.ctx_x.load(Ordering::Acquire),
+                        sy: st.shared.ctx_y.load(Ordering::Acquire),
+                    }),
+                    CTX_TAG_OVERFLOW_BTN => Some(ContextMenuRequest::EmptyTaskbar {
+                        sx: st.shared.ctx_x.load(Ordering::Acquire),
+                        sy: st.shared.ctx_y.load(Ordering::Acquire),
+                    }),
                     CTX_TAG_TRAY_ICON => {
                         let sx = st.shared.ctx_x.load(Ordering::Acquire);
                         let sy = st.shared.ctx_y.load(Ordering::Acquire);
@@ -3726,7 +3775,8 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = unpack_xy(lparam);
-            let _ = with_ui(|st| {
+            let mut native_drag: Option<(isize, u32, i32, i32)> = None;
+            let ops = with_ui(|st| {
                 if !st.flyout_tracking_mouse {
                     st.flyout_tracking_mouse = true;
                     track_mouse_leave(hwnd);
@@ -3746,19 +3796,44 @@ unsafe extern "system" fn flyout_wnd_proc(
                     }
                     ActiveFlyout::Network(s) => { s.on_mouse_move(x, y); true }
                     ActiveFlyout::TrayOverflow(s) => {
-                        s.on_mouse_move(x, y, st.active_rect.left + x, st.active_rect.top + y)
+                        let c = s.on_mouse_move(
+                            x,
+                            y,
+                            st.active_rect.left + x,
+                            st.active_rect.top + y,
+                        );
+                        native_drag = s.take_pending_native_drag();
+                        c
                     }
                     ActiveFlyout::StartMenu(s) => s.on_mouse_move(x, y, w, Some(&st.renderer)),
                     ActiveFlyout::Language(s) => { s.on_mouse_move(x, y); true }
                     ActiveFlyout::ContextMenu(s) => s.on_mouse_move(x, y),
                     ActiveFlyout::None => false,
                 };
+                if native_drag.is_some() {
+                    st.shared.flyout_captured.store(false, Ordering::Release);
+                    let mut close_ops = st.close_flyout();
+                    close_ops.release_capture = true;
+                    st.shared.request_rects_refresh();
+                    return close_ops;
+                }
                 if resized {
                     st.relayout_and_redraw_active();
                 } else if changed && st.anim_start.is_none() {
                     st.redraw_active(255, 0);
                 }
-            });
+                DeferredWinOps::default()
+            })
+            .unwrap_or_default();
+            ops.execute();
+            if let Some((owner_raw, uid, sx, sy)) = native_drag {
+                tray_overflow::handoff_native_overflow_drag(
+                    HWND(owner_raw as *mut c_void),
+                    uid,
+                    sx,
+                    sy,
+                );
+            }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -4201,6 +4276,30 @@ unsafe extern "system" fn flyout_wnd_proc(
                         && ((vk == VK_UP && s.move_selection(-1)) || (vk == VK_DOWN && s.move_selection(1)))
                     {
                         st.redraw_active(255, 0);
+                    } else if s.has_context_menu()
+                        && let Some(act) = s.handle_context_menu_key(vk.0)
+                    {
+                        if let Some(launched) = s.take_launched_path() {
+                            st.search_index.record_launch(&launched);
+                        }
+                        match act {
+                            StartAction::TileOp | StartAction::ReleaseTileOp => {
+                                s.apply_pending_tile_op(&st.search_index);
+                                s.prewarm_icons(&mut st.renderer);
+                                let mut ops = DeferredWinOps::default();
+                                st.sync_caret_timer(&mut ops);
+                                st.redraw_active(255, 0);
+                                return ops;
+                            }
+                            StartAction::Close => return st.close_flyout(),
+                            StartAction::Redraw => {
+                                let mut ops = DeferredWinOps::default();
+                                st.sync_caret_timer(&mut ops);
+                                st.redraw_active(255, 0);
+                                return ops;
+                            }
+                            _ => return DeferredWinOps::default(),
+                        }
                     } else if vk == VK_RETURN && !s.is_renaming_folder() {
                         if s.launch_selected(ctrl) {
                             if let Some(launched) = s.take_launched_path() {
@@ -4917,6 +5016,19 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 TRAY_DRAG_START_Y.store(pt.y, Ordering::Release);
                 TRAY_DRAG_ACTIVE.store(true, Ordering::Release);
             }
+            // Immediately hide any hover tooltip/preview on right-click over taskbar/tray so it never
+            // floats over either our Liquid Glass menu or a Shift+Right-click native Windows menu.
+            if msg_u32 == WM_RBUTTONDOWN && (in_taskbar || snap.notify.contains(pt)) {
+                shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+                if preview_open {
+                    let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                    if !hwnd.is_invalid() {
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_CMD_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+            }
             // Right-click on taskbar surface (without Shift) -> unified Liquid Glass context menu.
             // Shift+Right-click always passes through to native Windows menus.
             if msg_u32 == WM_RBUTTONDOWN && !shift_held && !paused {
@@ -4924,12 +5036,14 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     Some(CTX_TAG_CLOCK)
                 } else if snap.network.contains(pt) {
                     Some(CTX_TAG_NETWORK)
+                } else if snap.volume.contains(pt) {
+                    Some(CTX_TAG_VOLUME)
+                } else if snap.language.contains(pt) {
+                    Some(CTX_TAG_LANGUAGE)
+                } else if snap.chevron.contains(pt) {
+                    Some(CTX_TAG_OVERFLOW_BTN)
                 } else if snap.notify.contains(pt) {
-                    if snap.volume.contains(pt) || snap.chevron.contains(pt) || snap.language.contains(pt) {
-                        None
-                    } else {
-                        Some(CTX_TAG_TRAY_ICON)
-                    }
+                    Some(CTX_TAG_TRAY_ICON)
                 } else if snap.start.contains(pt) {
                     None
                 } else if in_taskbar {

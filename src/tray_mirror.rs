@@ -2380,6 +2380,12 @@ fn forward_click(
                 "TrayClockWClass" => {
                     crate::flyouts::try_open_context_menu_from_mirror("clock", src_x, src_y, click_x, click_y)
                 }
+                "TrayInputIndicatorWClass" => {
+                    crate::flyouts::try_open_context_menu_from_mirror("language", src_x, src_y, click_x, click_y)
+                }
+                "Button" => {
+                    crate::flyouts::try_open_context_menu_from_mirror("overflow_btn", src_x, src_y, click_x, click_y)
+                }
                 "ToolbarWindow32" => {
                     crate::flyouts::try_open_context_menu_from_mirror("tray_icon", src_x, src_y, click_x, click_y)
                 }

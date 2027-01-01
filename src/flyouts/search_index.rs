@@ -1000,32 +1000,108 @@ impl SearchIndex {
         })
     }
 
-    pub fn pin_app(&self, mut tile: PinnedTile) -> bool {
+    pub fn pin_app(&self, tile: PinnedTile) -> bool {
+        self.pin_app_at(tile, None, false, "Папка").0
+    }
+
+    /// Pins an app onto the Start Screen at an optional slot, optionally merging into a folder.
+    /// Returns `(changed, opened_folder_id)`. Never creates duplicate pinned tiles.
+    pub fn pin_app_at(
+        &self,
+        mut tile: PinnedTile,
+        dst_idx: Option<usize>,
+        merge_into_folder: bool,
+        default_folder_name: &str,
+    ) -> (bool, Option<String>) {
         let needle = normalize_path_key(&tile.target);
         if needle.is_empty() {
-            return false;
+            return (false, None);
         }
         tile.name = clean_tile_display_name(&tile.name);
+
+        let mut opened_folder: Option<String> = None;
         let snapshot = if let Ok(mut g) = self.tile_items.write() {
-            let exists = g.iter().any(|item| match item {
+            let existing_root = g.iter().position(|item| match item {
                 StartTileItem::App(t) => normalize_path_key(&t.target) == needle,
+                StartTileItem::Folder { .. } => false,
+            });
+            let existing_in_folder = g.iter().any(|item| match item {
                 StartTileItem::Folder { items, .. } => {
                     items.iter().any(|t| normalize_path_key(&t.target) == needle)
                 }
+                StartTileItem::App(_) => false,
             });
-            if exists {
-                return false;
+
+            if let Some(dst) = dst_idx
+                && dst < g.len()
+            {
+                if existing_root == Some(dst) {
+                    return (false, None);
+                }
+                if merge_into_folder {
+                    let adj_dst = if let Some(prev) = existing_root {
+                        g.remove(prev);
+                        if prev < dst { dst - 1 } else { dst }
+                    } else {
+                        for item in g.iter_mut() {
+                            if let StartTileItem::Folder { items, .. } = item {
+                                items.retain(|t| normalize_path_key(&t.target) != needle);
+                            }
+                        }
+                        dst
+                    };
+                    if adj_dst < g.len() {
+                        let fid = match &mut g[adj_dst] {
+                            StartTileItem::Folder { id, items, .. } => {
+                                if !items.iter().any(|t| normalize_path_key(&t.target) == needle) {
+                                    items.push(tile);
+                                }
+                                id.clone()
+                            }
+                            StartTileItem::App(dst_tile) => {
+                                let dst_clone = dst_tile.clone();
+                                let seq = NEXT_FOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
+                                let id = format!("folder_{}_{}", now_unix_secs(), seq);
+                                g[adj_dst] = StartTileItem::Folder {
+                                    id: id.clone(),
+                                    name: default_folder_name.to_string(),
+                                    items: vec![dst_clone, tile],
+                                };
+                                id
+                            }
+                        };
+                        opened_folder = Some(fid);
+                        Some(g.clone())
+                    } else {
+                        None
+                    }
+                } else if let Some(prev) = existing_root {
+                    let item = g.remove(prev);
+                    let pos = dst.min(g.len());
+                    g.insert(pos, item);
+                    Some(g.clone())
+                } else if !existing_in_folder {
+                    let pos = dst.min(g.len());
+                    g.insert(pos, StartTileItem::App(tile));
+                    Some(g.clone())
+                } else {
+                    None
+                }
+            } else if existing_root.is_none() && !existing_in_folder {
+                g.push(StartTileItem::App(tile));
+                Some(g.clone())
+            } else {
+                None
             }
-            g.push(StartTileItem::App(tile));
-            Some(g.clone())
         } else {
             None
         };
+
         if let Some(snap) = snapshot {
             self.persist_layout_snapshot(snap);
-            true
+            (true, opened_folder)
         } else {
-            false
+            (false, None)
         }
     }
 
@@ -4261,6 +4337,99 @@ pub fn launch_shell_target_with_args(
         });
 }
 
+/// Resolves a native icon source file for Control Panel / MMC / System32 entries
+/// (e.g. `powercfg.cpl` for Power Options so the green battery+plug icon is rendered).
+pub fn control_panel_icon_source(path: &str) -> String {
+    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    control_panel_icon_source_with_windir(path, &win_dir)
+}
+
+fn control_panel_icon_source_with_windir(path: &str, win_dir: &str) -> String {
+    let trimmed = path.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    for token in trimmed.split_whitespace() {
+        let clean = token
+            .split(',')
+            .next()
+            .unwrap_or(token)
+            .trim_matches(|c| c == '"' || c == ';');
+        let clean_low = clean.to_ascii_lowercase();
+        if clean_low.ends_with(".cpl") {
+            if clean.contains(['\\', '/']) {
+                return clean.to_string();
+            }
+            return format!(r"{win_dir}\System32\{clean}");
+        }
+    }
+
+    if lower.contains("microsoft.poweroptions") {
+        return format!(r"{win_dir}\System32\powercfg.cpl");
+    }
+    if lower.contains("microsoft.networkandsharingcenter") {
+        return format!(r"{win_dir}\System32\ncpa.cpl");
+    }
+    if lower.contains("microsoft.credentialmanager") {
+        return format!(r"{win_dir}\System32\credwiz.exe");
+    }
+    if lower.starts_with("control.exe ") {
+        return format!(r"{win_dir}\System32\control.exe");
+    }
+    if !trimmed.contains(['\\', '/'])
+        && (lower.ends_with(".msc") || lower.ends_with(".cpl") || lower.ends_with(".exe"))
+    {
+        return format!(r"{win_dir}\System32\{trimmed}");
+    }
+    trimmed.to_string()
+}
+
+fn read_active_power_scheme_guid() -> Option<String> {
+    use windows::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, REG_SZ, REG_VALUE_TYPE, RegQueryValueExW,
+    };
+    let guard = reg_open_read(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes",
+    )?;
+    let val_name: Vec<u16> = "ActivePowerScheme"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut reg_type = REG_VALUE_TYPE(0);
+    let mut buf = [0u16; 128];
+    let mut bytes = (buf.len() * 2) as u32;
+    let res = unsafe {
+        RegQueryValueExW(
+            guard.0,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut bytes),
+        )
+    };
+    if res.is_err() || reg_type != REG_SZ || bytes < 2 {
+        return None;
+    }
+    let wchar_len = (bytes as usize / 2).min(buf.len());
+    let guid = String::from_utf16_lossy(&buf[..wchar_len])
+        .trim_matches(|c| c == '\0' || c == ' ')
+        .to_string();
+    (!guid.is_empty()).then_some(guid)
+}
+
+fn resolve_control_panel_args(rest: &str) -> String {
+    let trimmed = rest.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("/name microsoft.poweroptions /page pageplansettings")
+        && !trimmed.contains(',')
+        && let Some(guid) = read_active_power_scheme_guid()
+    {
+        return format!("{trimmed},,{guid}");
+    }
+    trimmed.to_string()
+}
+
 fn launch_shell_target_sync(
     trimmed: &str,
     args: Option<&str>,
@@ -4284,7 +4453,8 @@ fn launch_shell_target_sync(
             .or_else(|| trimmed.strip_prefix("CONTROL.EXE "))
         {
             let control = format!(r"{win_dir}\System32\control.exe");
-            shell_execute_detached(&control, Some(rest.trim()), None, verb);
+            let resolved_args = resolve_control_panel_args(rest);
+            shell_execute_detached(&control, Some(&resolved_args), None, verb);
             return;
         }
         if !trimmed.contains(['\\', '/'])
@@ -5007,5 +5177,120 @@ mod tests {
         assert_eq!(sub, r"SYSTEM\CurrentControlSet\Control\Session Manager\Power");
         let reg_res = idx.query_filtered_on_drive("", SearchFilter::Registry, SearchSort::Relevance, None, 20);
         assert!(!reg_res.is_empty() && reg_res.iter().all(|e| e.kind == EntryKind::Registry));
+    }
+
+    #[test]
+    fn control_panel_icon_source_resolves_native_cpl_and_system32() {
+        let win = r"C:\Windows";
+        assert_eq!(
+            control_panel_icon_source_with_windir("powercfg.cpl", win),
+            r"C:\Windows\System32\powercfg.cpl"
+        );
+        assert_eq!(
+            control_panel_icon_source_with_windir(
+                "control.exe /name Microsoft.PowerOptions /page pagePlanSettings",
+                win
+            ),
+            r"C:\Windows\System32\powercfg.cpl"
+        );
+        assert_eq!(
+            control_panel_icon_source_with_windir(
+                "control.exe /name Microsoft.NetworkAndSharingCenter",
+                win
+            ),
+            r"C:\Windows\System32\ncpa.cpl"
+        );
+        assert_eq!(
+            control_panel_icon_source_with_windir(
+                "control.exe /name Microsoft.CredentialManager",
+                win
+            ),
+            r"C:\Windows\System32\credwiz.exe"
+        );
+        assert_eq!(
+            control_panel_icon_source_with_windir("control.exe mmsys.cpl,,1", win),
+            r"C:\Windows\System32\mmsys.cpl"
+        );
+        assert_eq!(
+            control_panel_icon_source_with_windir("control.exe /name Microsoft.Display", win),
+            r"C:\Windows\System32\control.exe"
+        );
+        assert_eq!(
+            control_panel_icon_source_with_windir("devmgmt.msc", win),
+            r"C:\Windows\System32\devmgmt.msc"
+        );
+        assert_eq!(
+            control_panel_icon_source_with_windir("taskmgr.exe", win),
+            r"C:\Windows\System32\taskmgr.exe"
+        );
+        assert_eq!(
+            control_panel_icon_source_with_windir(r"D:\Custom\my.cpl", win),
+            r"D:\Custom\my.cpl"
+        );
+        assert_eq!(
+            control_panel_icon_source_with_windir("ms-settings:sound", win),
+            "ms-settings:sound"
+        );
+    }
+
+    #[test]
+    fn pin_app_at_inserts_moves_merges_and_prevents_duplicates() {
+        let idx = test_index(vec![], vec![]);
+        let mk = |name: &str, exe: &str| PinnedTile {
+            name: name.to_string(),
+            target: format!(r"C:\Apps\{exe}.exe"),
+            icon_path: format!(r"C:\Apps\{exe}.exe"),
+            is_uri: false,
+        };
+        let a = mk("App A", "A");
+        let b = mk("App B", "B");
+        let c = mk("App C", "C");
+        let d = mk("App D", "D");
+
+        // Append at end and reject duplicate.
+        assert_eq!(idx.pin_app_at(a.clone(), None, false, "Папка"), (true, None));
+        assert_eq!(idx.pin_app_at(a.clone(), None, false, "Папка"), (false, None));
+
+        // Insert new app at index 0 -> [B, A].
+        assert_eq!(idx.pin_app_at(b.clone(), Some(0), false, "Папка"), (true, None));
+        let items = idx.tile_items();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], StartTileItem::App(t) if t.name == "App B"));
+        assert!(matches!(&items[1], StartTileItem::App(t) if t.name == "App A"));
+
+        // Reorder existing root tile A to index 0 -> [A, B]; same slot is no-op.
+        assert_eq!(idx.pin_app_at(a.clone(), Some(0), false, "Папка"), (true, None));
+        assert_eq!(idx.pin_app_at(a.clone(), Some(0), false, "Папка"), (false, None));
+        let items = idx.tile_items();
+        assert!(matches!(&items[0], StartTileItem::App(t) if t.name == "App A"));
+
+        // Merge C onto tile B (index 1) -> creates folder [B, C].
+        let (changed, fid) = idx.pin_app_at(c.clone(), Some(1), true, "Работа");
+        assert!(changed);
+        let fid = fid.expect("folder created");
+        // Merge D into existing folder at index 1 -> same folder [B, C, D].
+        let (changed2, fid2) = idx.pin_app_at(d.clone(), Some(1), true, "Работа");
+        assert!(changed2);
+        assert_eq!(fid2.as_deref(), Some(fid.as_str()));
+
+        // Already inside a folder -> inserting at root is rejected.
+        assert_eq!(idx.pin_app_at(c.clone(), Some(0), false, "Папка"), (false, None));
+
+        // Merging C onto root tile A (index 0) moves C out of old folder into new folder [A, C].
+        let (changed3, fid3) = idx.pin_app_at(c.clone(), Some(0), true, "Новое");
+        assert!(changed3);
+        assert!(fid3.is_some());
+        let items = idx.tile_items();
+        match &items[0] {
+            StartTileItem::Folder { items: f0, .. } => assert_eq!(f0.len(), 2),
+            other => panic!("expected new folder at 0, got {other:?}"),
+        }
+        match &items[1] {
+            StartTileItem::Folder { items: f1, .. } => {
+                assert_eq!(f1.len(), 2);
+                assert!(f1.iter().all(|t| t.name != "App C"));
+            }
+            other => panic!("expected old folder at 1 without C, got {other:?}"),
+        }
     }
 }

@@ -20,10 +20,12 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::{TB_BUTTONCOUNT, TB_GETBUTTON, TB_GETBUTTONTEXTW, TB_GETITEMRECT};
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, CopyIcon, DestroyIcon, EnumChildWindows, FindWindowW,
-    GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetWindowThreadProcessId, HICON, PostMessageW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CONTEXTMENU, WM_GETICON, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    ASFW_ANY, AllowSetForegroundWindow, BM_CLICK, CopyIcon, DestroyIcon, EnumChildWindows,
+    FindWindowW, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetCursorPos, GetWindowRect,
+    GetWindowThreadProcessId, HICON, HWND_TOPMOST, IsWindowVisible, PostMessageW,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOSIZE, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowPos, WM_CONTEXTMENU, WM_GETICON, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows::core::{BOOL, GUID, HRESULT, Interface, PCWSTR, PWSTR};
 
@@ -96,6 +98,7 @@ pub struct TrayOverflowState {
     pub drag_start_sx: i32,
     pub drag_start_sy: i32,
     pub drag_active: bool,
+    pending_native_drag: Option<(isize, u32, i32, i32)>,
 }
 
 impl TrayOverflowState {
@@ -107,7 +110,12 @@ impl TrayOverflowState {
             drag_start_sx: 0,
             drag_start_sy: 0,
             drag_active: false,
+            pending_native_drag: None,
         }
+    }
+
+    pub fn take_pending_native_drag(&mut self) -> Option<(isize, u32, i32, i32)> {
+        self.pending_native_drag.take()
     }
 
     pub fn refresh_live(&mut self) -> bool {
@@ -245,35 +253,40 @@ impl TrayOverflowState {
         }
 
         let tip = if self.drag_active {
-            if ru {
-                "Отпустите на трее, чтобы показать"
+            Some(if ru {
+                "Отпустите над панелью задач, чтобы закрепить в трее"
             } else {
-                "Drop on taskbar tray to show"
-            }
+                "Drop on taskbar to pin to tray"
+            })
         } else {
             self.hover_idx
                 .and_then(|i| self.icons.get(i))
                 .map(|ic| ic.tooltip.as_str())
                 .filter(|t| !t.is_empty())
-                .unwrap_or(if ru { "Перетащите значок на панель задач" } else { "Drag icon to taskbar tray" })
         };
-        r.draw_text(
-            tip,
-            10.0,
-            (h - FOOTER_H - 4) as f32,
-            (w - 20) as f32,
-            FOOTER_H as f32,
-            FontKind::Xs,
-            TextAlign::Center,
-            if self.drag_active { pal.accent } else { pal.muted },
-        );
+        if let Some(tip_text) = tip {
+            r.draw_text(
+                tip_text,
+                10.0,
+                (h - FOOTER_H - 4) as f32,
+                (w - 20) as f32,
+                FOOTER_H as f32,
+                FontKind::Xs,
+                TextAlign::Center,
+                if self.drag_active { pal.accent } else { pal.muted },
+            );
+        }
     }
 
     pub fn on_mouse_move(&mut self, lx: i32, ly: i32, sx: i32, sy: i32) -> bool {
-        if self.drag_idx.is_some() {
+        if let Some(di) = self.drag_idx {
             let moved_far = (sx - self.drag_start_sx).abs() > 7 || (sy - self.drag_start_sy).abs() > 7;
             if moved_far && !self.drag_active {
                 self.drag_active = true;
+                if let Some(icon) = self.icons.get(di) {
+                    self.pending_native_drag =
+                        Some((icon.owner_hwnd.0 as isize, icon.uid, sx, sy));
+                }
                 return true;
             }
         }
@@ -703,7 +716,10 @@ struct CapturedNotifyItem {
     flags_a: u32,
     index_b: u32,
     callback_msg: u32,
+    reserved_d: u32,
+    reserved_e: u32,
     notification_id: String,
+    reserved_f: u32,
 }
 
 #[repr(C)]
@@ -782,7 +798,10 @@ unsafe extern "system" fn cb_notify(
                 flags_a: it.flags_a,
                 index_b: it.index_b,
                 callback_msg: it.callback_msg,
+                reserved_d: it.reserved_d,
+                reserved_e: it.reserved_e,
                 notification_id,
+                reserved_f: it.reserved_f,
             });
         }
     }
@@ -803,15 +822,218 @@ static CB_VTBL: INotificationCbVtbl = INotificationCbVtbl {
     notify: cb_notify,
 };
 
-/// Promotes (`promote = true`) or hides into `^` (`promote = false`) a specific Windows 10 tray icon
-/// via `ITrayNotifyWin8::SetPreference`. On Windows 10 22H2+ where Explorer restricts external
-/// `SetPreference` callers to `SystemSettings.exe`, gracefully opens `ms-settings:taskbar`.
+/// Hands off an in-progress user mouse drag from our Liquid Glass overflow popup directly to
+/// Windows Explorer's native `NotifyIconOverflowWindow` without moving the user's cursor.
+/// Positions the native overflow popup so the target icon sits under `(cur_sx, cur_sy)` and posts
+/// `WM_LBUTTONDOWN` while the physical left button is already held, letting Explorer run its own
+/// native OLE drag-and-drop onto the visible taskbar tray (bypassing the Win10 22H2 UWP package
+/// restriction on `ITrayNotifyWin8::SetPreference` cleanly and safely).
+pub fn handoff_native_overflow_drag(owner_hwnd: HWND, uid: u32, cur_sx: i32, cur_sy: i32) -> bool {
+    if owner_hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let Ok(tray) = FindWindowW(windows::core::w!("Shell_TrayWnd"), PCWSTR::null()) else {
+            return false;
+        };
+        let Some(notify) = win32_api::find_child_by_class(tray, "TrayNotifyWnd") else {
+            return false;
+        };
+        let Some(chevron) = win32_api::find_child_by_class(notify, "Button") else {
+            return false;
+        };
+        let Ok(overflow) =
+            FindWindowW(windows::core::w!("NotifyIconOverflowWindow"), PCWSTR::null())
+        else {
+            return false;
+        };
+        let Some(tb) = win32_api::find_child_by_class(overflow, "ToolbarWindow32") else {
+            return false;
+        };
+
+        if !IsWindowVisible(overflow).as_bool() {
+            let _ = SendMessageTimeoutW(
+                chevron,
+                BM_CLICK,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                250,
+                None,
+            );
+            for _ in 0..10 {
+                if IsWindowVisible(overflow).as_bool() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        }
+        if !IsWindowVisible(overflow).as_bool() {
+            return false;
+        }
+
+        let Some((item_cx, item_cy)) = find_toolbar_item_center(tb, owner_hwnd, uid) else {
+            return false;
+        };
+        let mut screen_center = POINT {
+            x: item_cx,
+            y: item_cy,
+        };
+        if !ClientToScreen(tb, &mut screen_center).as_bool() {
+            return false;
+        }
+        let mut ov_rc = RECT::default();
+        if GetWindowRect(overflow, &mut ov_rc).is_err() {
+            return false;
+        }
+        let mut live_pt = POINT { x: cur_sx, y: cur_sy };
+        let _ = GetCursorPos(&mut live_pt);
+        let new_x = ov_rc.left + (live_pt.x - screen_center.x);
+        let new_y = ov_rc.top + (live_pt.y - screen_center.y);
+        let _ = SetWindowPos(
+            overflow,
+            Some(HWND_TOPMOST),
+            new_x,
+            new_y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(overflow, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let _ = SetForegroundWindow(overflow);
+
+        const MK_LBUTTON: usize = 0x0001;
+        let lp = (((item_cy as u16) as u32) << 16) | ((item_cx as u16) as u32);
+        let _ = PostMessageW(Some(tb), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), LPARAM(lp as isize));
+        true
+    }
+}
+
+fn find_toolbar_item_center(tb: HWND, target_owner: HWND, target_uid: u32) -> Option<(i32, i32)> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(tb, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let mut count_res = 0usize;
+        if SendMessageTimeoutW(
+            tb,
+            TB_BUTTONCOUNT,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            250,
+            Some(&mut count_res),
+        )
+        .0 == 0
+            || count_res == 0
+        {
+            return None;
+        }
+        let count = count_res.min(64);
+        let proc_h = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, false, pid).ok()?;
+        let remote = VirtualAllocEx(proc_h, None, 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if remote.is_null() {
+            let _ = CloseHandle(proc_h);
+            return None;
+        }
+
+        let mut center = None;
+        for i in 0..count {
+            let mut ok_btn = 0usize;
+            if SendMessageTimeoutW(
+                tb,
+                TB_GETBUTTON,
+                WPARAM(i),
+                LPARAM(remote as isize),
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut ok_btn),
+            )
+            .0 == 0
+                || ok_btn == 0
+            {
+                continue;
+            }
+            let mut btn = TbButton64::default();
+            if ReadProcessMemory(
+                proc_h,
+                remote,
+                (&mut btn as *mut TbButton64) as *mut c_void,
+                std::mem::size_of::<TbButton64>(),
+                None,
+            )
+            .is_err()
+                || (btn.fs_state & 0x08) != 0
+                || btn.dw_data == 0
+            {
+                continue;
+            }
+            let mut td = TrayData64::default();
+            if ReadProcessMemory(
+                proc_h,
+                btn.dw_data as *const c_void,
+                (&mut td as *mut TrayData64) as *mut c_void,
+                std::mem::size_of::<TrayData64>(),
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let owner = HWND(td.hwnd as usize as *mut c_void);
+            if owner != target_owner || td.uid != target_uid {
+                continue;
+            }
+            let mut ok_rc = 0usize;
+            if SendMessageTimeoutW(
+                tb,
+                TB_GETITEMRECT,
+                WPARAM(i),
+                LPARAM(remote as isize),
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut ok_rc),
+            )
+            .0 != 0
+                && ok_rc != 0
+            {
+                let mut rc = RECT::default();
+                if ReadProcessMemory(
+                    proc_h,
+                    remote,
+                    (&mut rc as *mut RECT) as *mut c_void,
+                    std::mem::size_of::<RECT>(),
+                    None,
+                )
+                .is_ok()
+                    && rc.right > rc.left
+                    && rc.bottom > rc.top
+                {
+                    center = Some(((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2));
+                    break;
+                }
+            }
+        }
+
+        let _ = VirtualFreeEx(proc_h, remote, 0, MEM_RELEASE);
+        let _ = CloseHandle(proc_h);
+        center
+    }
+}
+
+/// Promotes (`promote = true`) or hides into `^` (`promote = false`) a specific tray icon
+/// via `ITrayNotifyWin8::SetPreference` where supported by Explorer (never opens Settings on failure).
 pub fn set_tray_icon_promoted_async(owner_hwnd: HWND, uid: u32, exe_path: String, promote: bool) {
     let raw_hwnd = owner_hwnd.0 as isize;
     std::thread::spawn(move || {
-        if !set_tray_icon_promoted_sync(HWND(raw_hwnd as *mut c_void), uid, &exe_path, promote) {
-            crate::flyouts::search_index::launch_shell_target("ms-settings:taskbar", true);
-        }
+        let _ = set_tray_icon_promoted_sync(HWND(raw_hwnd as *mut c_void), uid, &exe_path, promote);
     });
 }
 
@@ -869,15 +1091,15 @@ pub fn set_tray_icon_promoted_sync(
                     flags_a: cap.flags_a,
                     index_b: cap.index_b,
                     callback_msg: cap.callback_msg,
-                    reserved_d: 0,
-                    reserved_e: 0,
+                    reserved_d: cap.reserved_d,
+                    reserved_e: cap.reserved_e,
                     _pad1: 0,
                     notification_id: if nid_w.is_empty() {
                         PWSTR::null()
                     } else {
                         PWSTR(nid_w.as_mut_ptr())
                     },
-                    reserved_f: 0,
+                    reserved_f: cap.reserved_f,
                     _pad2: 0,
                 };
                 (vtbl.set_preference)(raw_tn, &item)

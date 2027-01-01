@@ -86,8 +86,17 @@ fn middle_scroll_speed_px_s(dy: f32) -> f32 {
 }
 
 #[derive(Debug, Clone)]
+enum DragSource {
+    Tile(usize),
+    App {
+        entry: Box<SearchEntry>,
+        tile: PinnedTile,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct TileDragState {
-    src_idx: usize,
+    source: DragSource,
     start_x: f32,
     start_y: f32,
     cur_x: f32,
@@ -95,12 +104,19 @@ struct TileDragState {
     active: bool,
     hover_target_idx: Option<usize>,
     hover_merge: bool,
+    hover_append: bool,
     last_tick: Instant,
 }
 
 #[derive(Debug, Clone)]
 enum PendingTileOp {
     PinApp(PinnedTile),
+    PinAppAt {
+        tile: PinnedTile,
+        dst_idx: Option<usize>,
+        merge_into_folder: bool,
+        default_folder_name: String,
+    },
     UnpinApp(String),
     CreateFolder {
         name: String,
@@ -151,6 +167,15 @@ enum ContextAction {
     RemoveFromFolder(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextAnchor {
+    None,
+    App(usize),
+    Tile(usize),
+    Result(usize),
+    FolderTile(usize),
+}
+
 #[derive(Debug, Clone)]
 struct StartContextMenu {
     x: f32,
@@ -163,6 +188,9 @@ struct StartContextMenu {
     items: Vec<ContextAction>,
     folders: Vec<(String, String)>,
     submenu_open: bool,
+    anchor: ContextAnchor,
+    selected_idx: Option<usize>,
+    submenu_selected_idx: Option<usize>,
 }
 
 impl StartContextMenu {
@@ -178,6 +206,7 @@ impl StartContextMenu {
         pinned: bool,
         in_tile_folder_id: Option<String>,
         folders: Vec<(String, String)>,
+        anchor: ContextAnchor,
     ) -> Self {
         let is_uwp = target.to_ascii_lowercase().starts_with("shell:");
         let mut items = vec![ContextAction::Open];
@@ -215,10 +244,19 @@ impl StartContextMenu {
             items,
             folders,
             submenu_open: false,
+            anchor,
+            selected_idx: None,
+            submenu_selected_idx: None,
         }
     }
 
-    fn for_tile_folder(x: f32, y: f32, folder_id: String, folder_name: String) -> Self {
+    fn for_tile_folder(
+        x: f32,
+        y: f32,
+        folder_id: String,
+        folder_name: String,
+        anchor: ContextAnchor,
+    ) -> Self {
         let items = vec![
             ContextAction::OpenFolder(folder_id.clone()),
             ContextAction::RenameFolder(folder_id.clone()),
@@ -236,6 +274,9 @@ impl StartContextMenu {
             items,
             folders: Vec::new(),
             submenu_open: false,
+            anchor,
+            selected_idx: None,
+            submenu_selected_idx: None,
         }
     }
 
@@ -251,6 +292,9 @@ impl StartContextMenu {
             items: vec![ContextAction::CreateEmptyFolder],
             folders: Vec::new(),
             submenu_open: false,
+            anchor: ContextAnchor::None,
+            selected_idx: None,
+            submenu_selected_idx: None,
         }
     }
 
@@ -457,6 +501,20 @@ impl StartMenuState {
         match op {
             PendingTileOp::PinApp(tile) => {
                 index.pin_app(tile);
+            }
+            PendingTileOp::PinAppAt {
+                tile,
+                dst_idx,
+                merge_into_folder,
+                default_folder_name,
+            } => {
+                let (_, opened_fid) =
+                    index.pin_app_at(tile, dst_idx, merge_into_folder, &default_folder_name);
+                self.refresh_tiles(index);
+                if let Some(fid) = opened_fid {
+                    self.open_folder_id = Some(fid);
+                }
+                return true;
             }
             PendingTileOp::UnpinApp(target) => {
                 index.unpin_app(&target);
@@ -735,22 +793,57 @@ impl StartMenuState {
         if self.rail_expanded { 1.0 } else { 0.0 }
     }
 
-    fn tile_drag_autoscroll_speed(&self, cur_y: f32) -> f32 {
+    fn tile_drag_autoscroll_speed(&self, td: &TileDragState) -> f32 {
         let max_px = self.max_tiles_scroll_px();
         if max_px <= 0.5 {
             return 0.0;
         }
-        let zone = 44.0;
-        let tiles_bot = TILES_Y + self.tiles_viewport_h();
-        if cur_y < TILES_Y + zone && self.tiles_scroll_px > 0.0 {
-            let t = ((TILES_Y + zone - cur_y) / (zone + 26.0)).clamp(0.0, 1.0);
-            return -(120.0 + 360.0 * t * t);
+        let tiles_x = RAIL_W + 10.0 + APPS_W + 16.0;
+        if matches!(td.source, DragSource::App { .. }) && td.cur_x < tiles_x - 12.0 {
+            return 0.0;
         }
-        if cur_y > tiles_bot - zone && self.tiles_scroll_px < max_px {
-            let t = ((cur_y - (tiles_bot - zone)) / (zone + 26.0)).clamp(0.0, 1.0);
-            return 120.0 + 360.0 * t * t;
+        let zone = 48.0;
+        let tiles_bot = TILES_Y + self.tiles_viewport_h();
+        if td.cur_y < TILES_Y + zone && self.tiles_scroll_px > 0.0 {
+            let eff = (TILES_Y + zone - td.cur_y).max(0.0);
+            return -(eff * 7.0 + eff.powf(2.05) * 0.35).min(6000.0);
+        }
+        if td.cur_y > tiles_bot - zone && self.tiles_scroll_px < max_px {
+            let eff = (td.cur_y - (tiles_bot - zone)).max(0.0);
+            return (eff * 7.0 + eff.powf(2.05) * 0.35).min(6000.0);
         }
         0.0
+    }
+
+    fn update_tile_drag_hover(&self, td: &mut TileDragState, wf: f32) {
+        let src_tile_idx = match td.source {
+            DragSource::Tile(i) => Some(i),
+            DragSource::App { .. } => None,
+        };
+        let src_is_app = match &td.source {
+            DragSource::Tile(i) => matches!(self.tiles.get(*i), Some(StartTileItem::App(_))),
+            DragSource::App { .. } => true,
+        };
+        if let Some((dst_idx, in_merge)) = self.hit_tile_grid(td.cur_x, td.cur_y, wf)
+            && Some(dst_idx) != src_tile_idx
+        {
+            let dst_is_folder =
+                matches!(self.tiles.get(dst_idx), Some(StartTileItem::Folder { .. }));
+            td.hover_target_idx = Some(dst_idx);
+            td.hover_merge = src_is_app && (in_merge || dst_is_folder);
+            td.hover_append = false;
+            return;
+        }
+        td.hover_target_idx = None;
+        td.hover_merge = false;
+        let tiles_x = RAIL_W + 10.0 + APPS_W + 16.0;
+        let tiles_w = wf - tiles_x - 22.0;
+        let tiles_bot = TILES_Y + self.tiles_viewport_h();
+        let in_tiles_zone = td.cur_x >= tiles_x
+            && td.cur_x <= tiles_x + tiles_w
+            && td.cur_y >= TILES_Y
+            && td.cur_y <= tiles_bot;
+        td.hover_append = matches!(td.source, DragSource::App { .. }) && in_tiles_zone;
     }
 
     pub fn is_scrolling(&self) -> bool {
@@ -761,7 +854,7 @@ impl StartMenuState {
             || self.middle_scroll.is_some()
             || self.scroll_drag.is_some()
             || self.tile_drag.as_ref().is_some_and(|td| {
-                td.active && self.tile_drag_autoscroll_speed(td.cur_y) != 0.0
+                td.active && self.tile_drag_autoscroll_speed(td) != 0.0
             })
     }
 
@@ -822,7 +915,7 @@ impl StartMenuState {
                 .clamp(0.001, 0.04);
             td.last_tick = now;
             if td.active {
-                let speed = self.tile_drag_autoscroll_speed(td.cur_y);
+                let speed = self.tile_drag_autoscroll_speed(&td);
                 if speed != 0.0 {
                     let max_px = self.max_tiles_scroll_px();
                     let prev = self.tiles_scroll_px;
@@ -830,22 +923,7 @@ impl StartMenuState {
                     if (next - prev).abs() > 1e-4 {
                         self.tiles_scroll_px = next;
                         self.tiles_target_px = next;
-                        let src_is_app =
-                            matches!(self.tiles.get(td.src_idx), Some(StartTileItem::App(_)));
-                        if let Some((dst_idx, in_merge)) =
-                            self.hit_tile_grid(td.cur_x, td.cur_y, FLYOUT_W as f32)
-                            && dst_idx != td.src_idx
-                        {
-                            let dst_is_folder = matches!(
-                                self.tiles.get(dst_idx),
-                                Some(StartTileItem::Folder { .. })
-                            );
-                            td.hover_target_idx = Some(dst_idx);
-                            td.hover_merge = src_is_app && (in_merge || dst_is_folder);
-                        } else {
-                            td.hover_target_idx = None;
-                            td.hover_merge = false;
-                        }
+                        self.update_tile_drag_hover(&mut td, FLYOUT_W as f32);
                         changed = true;
                     }
                 }
@@ -1127,7 +1205,113 @@ impl StartMenuState {
         self.folder_rename_active
     }
 
+    pub fn has_context_menu(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    /// Handles keyboard navigation (`Right`, `Left`, `Enter`) when the Start context menu is open.
+    pub fn handle_context_menu_key(&mut self, vk: u16) -> Option<StartAction> {
+        let menu = self.context_menu.as_mut()?;
+        match vk {
+            0x27 => {
+                // VK_RIGHT: open "Add to folder" submenu if focused on it
+                if !menu.submenu_open
+                    && !menu.folders.is_empty()
+                    && menu
+                        .selected_idx
+                        .and_then(|i| menu.items.get(i))
+                        .is_some_and(|a| matches!(a, ContextAction::AddToFolderSubmenu))
+                {
+                    menu.submenu_open = true;
+                    menu.submenu_selected_idx = Some(0);
+                    return Some(StartAction::Redraw);
+                }
+                Some(StartAction::None)
+            }
+            0x25 => {
+                // VK_LEFT: close submenu back to parent menu
+                if menu.submenu_open {
+                    menu.submenu_open = false;
+                    menu.submenu_selected_idx = None;
+                    return Some(StartAction::Redraw);
+                }
+                Some(StartAction::None)
+            }
+            0x0D => {
+                // VK_RETURN: activate selected submenu folder or menu item
+                let menu_clone = menu.clone();
+                if menu_clone.submenu_open && !menu_clone.folders.is_empty() {
+                    let sub_idx = menu_clone
+                        .submenu_selected_idx
+                        .unwrap_or(0)
+                        .min(menu_clone.folders.len().min(8) - 1);
+                    self.context_menu = None;
+                    if let Some((fid, _)) = menu_clone.folders.get(sub_idx) {
+                        self.pending_tile_op = Some(PendingTileOp::AddToFolder {
+                            folder_id: fid.clone(),
+                            tile: PinnedTile {
+                                name: clean_tile_display_name(&menu_clone.name),
+                                target: menu_clone.target,
+                                icon_path: menu_clone.icon_path,
+                                is_uri: menu_clone.is_uri,
+                            },
+                        });
+                        return Some(StartAction::TileOp);
+                    }
+                    return Some(StartAction::Redraw);
+                }
+                let idx = menu_clone
+                    .selected_idx
+                    .unwrap_or(0)
+                    .min(menu_clone.items.len().saturating_sub(1));
+                if let Some(act) = menu_clone.items.get(idx).cloned() {
+                    if matches!(act, ContextAction::AddToFolderSubmenu)
+                        && !menu_clone.folders.is_empty()
+                    {
+                        if let Some(m) = &mut self.context_menu {
+                            m.submenu_open = true;
+                            m.submenu_selected_idx = Some(0);
+                        }
+                        return Some(StartAction::Redraw);
+                    }
+                    self.context_menu = None;
+                    return Some(self.execute_menu_action(&menu_clone, act));
+                }
+                self.context_menu = None;
+                Some(StartAction::Redraw)
+            }
+            _ => None,
+        }
+    }
+
     pub fn move_selection(&mut self, delta: i32) -> bool {
+        if let Some(menu) = &mut self.context_menu {
+            if menu.submenu_open && !menu.folders.is_empty() {
+                let cnt = menu.folders.len().min(8);
+                let next = match menu.submenu_selected_idx {
+                    Some(cur) => (cur as i32 + delta).rem_euclid(cnt as i32) as usize,
+                    None if delta >= 0 => 0,
+                    None => cnt - 1,
+                };
+                menu.submenu_selected_idx = Some(next);
+                return true;
+            }
+            if menu.items.is_empty() {
+                return false;
+            }
+            let cnt = menu.items.len();
+            let next = match menu.selected_idx {
+                Some(cur) => (cur as i32 + delta).rem_euclid(cnt as i32) as usize,
+                None if delta >= 0 => 0,
+                None => cnt - 1,
+            };
+            menu.selected_idx = Some(next);
+            if !matches!(menu.items.get(next), Some(ContextAction::AddToFolderSubmenu)) {
+                menu.submenu_open = false;
+                menu.submenu_selected_idx = None;
+            }
+            return true;
+        }
         if self.folder_rename_active {
             return false;
         }
@@ -1677,17 +1861,7 @@ impl StartMenuState {
                 td.active = true;
             }
             if td.active {
-                let src_is_app = matches!(self.tiles.get(td.src_idx), Some(StartTileItem::App(_)));
-                if let Some((dst_idx, in_merge)) = self.hit_tile_grid(xf, yf, w as f32)
-                    && dst_idx != td.src_idx
-                {
-                    let dst_is_folder = matches!(self.tiles.get(dst_idx), Some(StartTileItem::Folder { .. }));
-                    td.hover_target_idx = Some(dst_idx);
-                    td.hover_merge = src_is_app && (in_merge || dst_is_folder);
-                } else {
-                    td.hover_target_idx = None;
-                    td.hover_merge = false;
-                }
+                self.update_tile_drag_hover(&mut td, w as f32);
             }
             let active = td.active;
             self.tile_drag = Some(td);
@@ -1696,25 +1870,42 @@ impl StartMenuState {
             }
         }
 
-        // Auto-open/close "Add to folder" context submenu on hover.
+        // Sync context menu keyboard selection with mouse hover + auto-open/close folder submenu.
         let mut menu_changed = false;
-        if let Some(menu) = &mut self.context_menu
-            && !menu.folders.is_empty()
-        {
+        if let Some(menu) = &mut self.context_menu {
             let wf = w as f32;
             let hf = FLYOUT_H as f32;
             let xf = x as f32;
             let yf = y as f32;
             let (mx, my, mw, mh) = menu.rect(wf, hf);
-            let in_sub = menu
-                .submenu_rect(wf, hf)
-                .is_some_and(|(sx, sy, sw, sh)| xf >= sx && xf <= sx + sw && yf >= sy && yf <= sy + sh);
-            if !in_sub && xf >= mx && xf <= mx + mw && yf >= my && yf <= my + mh {
-                let idx = ((yf - (my + 6.0)) / 32.0).max(0.0) as usize;
-                let want = matches!(menu.items.get(idx), Some(ContextAction::AddToFolderSubmenu));
-                if want != menu.submenu_open {
-                    menu.submenu_open = want;
+            if let Some((sx, sy, sw, sh)) = menu.submenu_rect(wf, hf)
+                && xf >= sx
+                && xf <= sx + sw
+                && yf >= sy
+                && yf <= sy + sh
+            {
+                let sub_idx = ((yf - (sy + 6.0)) / 30.0).max(0.0) as usize;
+                let max_sub = menu.folders.len().min(8);
+                let next_sub = (sub_idx < max_sub).then_some(sub_idx);
+                if next_sub != menu.submenu_selected_idx {
+                    menu.submenu_selected_idx = next_sub;
                     menu_changed = true;
+                }
+            } else if xf >= mx && xf <= mx + mw && yf >= my && yf <= my + mh {
+                let idx = ((yf - (my + 6.0)) / 32.0).max(0.0) as usize;
+                let next_sel = (idx < menu.items.len()).then_some(idx);
+                if next_sel != menu.selected_idx {
+                    menu.selected_idx = next_sel;
+                    menu_changed = true;
+                }
+                if !menu.folders.is_empty() {
+                    let want =
+                        matches!(menu.items.get(idx), Some(ContextAction::AddToFolderSubmenu));
+                    if want != menu.submenu_open {
+                        menu.submenu_open = want;
+                        menu.submenu_selected_idx = None;
+                        menu_changed = true;
+                    }
                 }
             }
         }
@@ -1792,42 +1983,66 @@ impl StartMenuState {
     pub fn on_mouse_up(&mut self) -> StartAction {
         if let Some(td) = self.tile_drag.take() {
             if td.active {
-                if let Some(dst_idx) = td.hover_target_idx
-                    && dst_idx != td.src_idx
-                {
-                    if td.hover_merge {
-                        let def_name = if self.ui_lang_ru { "Папка" } else { "Folder" };
-                        self.pending_tile_op = Some(PendingTileOp::MergeTilesIntoFolder {
-                            src_idx: td.src_idx,
-                            dst_idx,
-                            default_name: def_name.to_string(),
-                        });
-                    } else {
-                        self.pending_tile_op = Some(PendingTileOp::ReorderTile {
-                            from_idx: td.src_idx,
-                            to_idx: dst_idx,
-                        });
+                let def_name = if self.ui_lang_ru { "Папка" } else { "Folder" };
+                match td.source {
+                    DragSource::Tile(src_idx) => {
+                        if let Some(dst_idx) = td.hover_target_idx
+                            && dst_idx != src_idx
+                        {
+                            if td.hover_merge {
+                                self.pending_tile_op = Some(PendingTileOp::MergeTilesIntoFolder {
+                                    src_idx,
+                                    dst_idx,
+                                    default_name: def_name.to_string(),
+                                });
+                            } else {
+                                self.pending_tile_op = Some(PendingTileOp::ReorderTile {
+                                    from_idx: src_idx,
+                                    to_idx: dst_idx,
+                                });
+                            }
+                            return StartAction::ReleaseTileOp;
+                        }
                     }
-                    return StartAction::ReleaseTileOp;
+                    DragSource::App { tile, .. } => {
+                        if td.hover_target_idx.is_some() || td.hover_append {
+                            self.pending_tile_op = Some(PendingTileOp::PinAppAt {
+                                tile,
+                                dst_idx: td.hover_target_idx,
+                                merge_into_folder: td.hover_merge,
+                                default_folder_name: def_name.to_string(),
+                            });
+                            return StartAction::ReleaseTileOp;
+                        }
+                    }
                 }
                 return StartAction::ReleaseRedraw;
             }
-            // Short click without dragging -> launch app tile or open folder overlay.
-            if let Some(item) = self.tiles.get(td.src_idx).cloned() {
-                match item {
-                    StartTileItem::App(tile) => {
-                        if !tile.is_uri {
-                            self.last_launched = Some(tile.target.clone());
+            // Short click without dragging -> launch app or tile / open folder overlay.
+            match td.source {
+                DragSource::Tile(src_idx) => {
+                    if let Some(item) = self.tiles.get(src_idx).cloned() {
+                        match item {
+                            StartTileItem::App(tile) => {
+                                if !tile.is_uri {
+                                    self.last_launched = Some(tile.target.clone());
+                                }
+                                launch_tile(&tile, false);
+                                return StartAction::Close;
+                            }
+                            StartTileItem::Folder { id, .. } => {
+                                self.open_folder_id = Some(id);
+                                self.folder_rename_active = false;
+                                self.folder_picker_open = false;
+                                return StartAction::ReleaseRedraw;
+                            }
                         }
-                        launch_tile(&tile, false);
-                        return StartAction::Close;
                     }
-                    StartTileItem::Folder { id, .. } => {
-                        self.open_folder_id = Some(id);
-                        self.folder_rename_active = false;
-                        self.folder_picker_open = false;
-                        return StartAction::ReleaseRedraw;
-                    }
+                }
+                DragSource::App { entry, .. } => {
+                    self.last_launched = Some(entry.path.clone());
+                    launch_entry(&entry, false);
+                    return StartAction::Close;
                 }
             }
             return StartAction::ReleaseRedraw;
@@ -2252,6 +2467,7 @@ impl StartMenuState {
                                 true,
                                 Some(fid),
                                 Vec::new(),
+                                ContextAnchor::FolderTile(idx),
                             ));
                             return StartAction::Redraw;
                         }
@@ -2454,13 +2670,38 @@ impl StartMenuState {
                                 pinned,
                                 None,
                                 folders,
+                                ContextAnchor::App(idx),
                             ));
                             return StartAction::Redraw;
                         }
                         let app_clone = app.clone();
-                        self.last_launched = Some(app_clone.path.clone());
-                        launch_entry(&app_clone, false);
-                        return StartAction::Close;
+                        let icon_path = if app_clone.kind == EntryKind::ControlPanel {
+                            crate::flyouts::search_index::control_panel_icon_source(&app_clone.path)
+                        } else {
+                            app_clone.path.clone()
+                        };
+                        let tile = PinnedTile {
+                            name: clean_tile_display_name(&app_clone.name),
+                            target: app_clone.path.clone(),
+                            icon_path,
+                            is_uri: app_clone.kind == EntryKind::Settings,
+                        };
+                        self.tile_drag = Some(TileDragState {
+                            source: DragSource::App {
+                                entry: Box::new(app_clone),
+                                tile,
+                            },
+                            start_x: xf,
+                            start_y: yf,
+                            cur_x: xf,
+                            cur_y: yf,
+                            active: false,
+                            hover_target_idx: None,
+                            hover_merge: false,
+                            hover_append: false,
+                            last_tick: Instant::now(),
+                        });
+                        return StartAction::CaptureRedraw;
                     }
                 }
             }
@@ -2484,17 +2725,23 @@ impl StartMenuState {
                                 true,
                                 None,
                                 folders,
+                                ContextAnchor::Tile(idx),
                             ));
                         }
                         StartTileItem::Folder { id, name, .. } => {
-                            self.context_menu =
-                                Some(StartContextMenu::for_tile_folder(xf, yf, id, name));
+                            self.context_menu = Some(StartContextMenu::for_tile_folder(
+                                xf,
+                                yf,
+                                id,
+                                name,
+                                ContextAnchor::Tile(idx),
+                            ));
                         }
                     }
                     return StartAction::Redraw;
                 }
                 self.tile_drag = Some(TileDragState {
-                    src_idx: idx,
+                    source: DragSource::Tile(idx),
                     start_x: xf,
                     start_y: yf,
                     cur_x: xf,
@@ -2502,6 +2749,7 @@ impl StartMenuState {
                     active: false,
                     hover_target_idx: None,
                     hover_merge: false,
+                    hover_append: false,
                     last_tick: Instant::now(),
                 });
                 return StartAction::CaptureRedraw;
@@ -2589,17 +2837,23 @@ impl StartMenuState {
                         if right {
                             let pinned = self.is_target_pinned(&entry.path);
                             let folders = self.folder_list();
+                            let icon_path = if entry.kind == EntryKind::ControlPanel {
+                                crate::flyouts::search_index::control_panel_icon_source(&entry.path)
+                            } else {
+                                entry.path.clone()
+                            };
                             self.context_menu = Some(StartContextMenu::for_item(
                                 xf,
                                 yf,
                                 entry.name.clone(),
                                 entry.path.clone(),
-                                entry.path.clone(),
-                                false,
+                                icon_path,
+                                entry.kind == EntryKind::Settings,
                                 entry.kind == EntryKind::Folder,
                                 pinned,
                                 None,
                                 folders,
+                                ContextAnchor::Result(row),
                             ));
                             return StartAction::Redraw;
                         }
@@ -2907,15 +3161,36 @@ impl StartMenuState {
                 let hov = in_apps_clip
                     && no_overlay
                     && self.hit(apps_x, ry, apps_w, APPS_ROW_H - 2.0);
-                if abs_idx == self.selected || hov {
+                let is_ctx = self
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|m| m.anchor == ContextAnchor::App(abs_idx));
+                if is_ctx || abs_idx == self.selected || hov {
                     r.fill_rounded_rect(
                         apps_x,
                         ry,
                         apps_w,
                         APPS_ROW_H - 2.0,
                         9.0,
-                        if hov { pal.card_hover } else { pal.accent_soft },
+                        if is_ctx {
+                            pal.accent_soft
+                        } else if hov {
+                            pal.card_hover
+                        } else {
+                            pal.accent_soft
+                        },
                     );
+                    if is_ctx {
+                        r.stroke_rounded_rect(
+                            apps_x,
+                            ry,
+                            apps_w,
+                            APPS_ROW_H - 2.0,
+                            9.0,
+                            1.4,
+                            pal.accent,
+                        );
+                    }
                 }
                 let _ = r.draw_file_icon(&app.path, apps_x + 8.0, ry + 7.0, 20.0);
                 r.draw_text(
@@ -3039,7 +3314,8 @@ impl StartMenuState {
                     };
                     let tx = tiles_x + (col as f32) * (tile_w + TILE_GAP);
                     let ty = TILES_Y + (row as f32) * TILE_STRIDE - self.tiles_scroll_px;
-                    let is_drag_src = active_drag.is_some_and(|d| d.src_idx == idx);
+                    let is_drag_src = active_drag
+                        .is_some_and(|d| matches!(d.source, DragSource::Tile(si) if si == idx));
                     let is_merge_dst = active_drag
                         .is_some_and(|d| d.hover_target_idx == Some(idx) && d.hover_merge);
                     let is_reorder_dst = active_drag
@@ -3048,8 +3324,12 @@ impl StartMenuState {
                         && in_tiles_clip
                         && no_overlay
                         && self.hit(tx, ty, tile_w, TILE_H);
+                    let is_ctx = self
+                        .context_menu
+                        .as_ref()
+                        .is_some_and(|m| m.anchor == ContextAnchor::Tile(idx));
 
-                    let fill = if is_merge_dst {
+                    let fill = if is_merge_dst || is_ctx {
                         pal.accent_soft
                     } else if hov {
                         pal.card_hover
@@ -3061,7 +3341,7 @@ impl StartMenuState {
                     } else {
                         pal.card_bg
                     };
-                    let border = if is_merge_dst || hov {
+                    let border = if is_merge_dst || is_ctx || hov {
                         pal.accent
                     } else {
                         pal.border
@@ -3073,7 +3353,13 @@ impl StartMenuState {
                         tile_w,
                         TILE_H,
                         12.0,
-                        if is_merge_dst { 1.8 } else { 1.0 },
+                        if is_merge_dst {
+                            1.8
+                        } else if is_ctx {
+                            1.5
+                        } else {
+                            1.0
+                        },
                         border,
                     );
                     if is_reorder_dst {
@@ -3162,26 +3448,54 @@ impl StartMenuState {
             }
             r.pop_clip();
 
-            // Drag ghost preview floating under cursor while dragging a tile
-            if let Some(td) = active_drag
-                && let Some(item) = self.tiles.get(td.src_idx)
-            {
-                let gw = tile_w.min(96.0);
-                let gh = 72.0;
-                let gx = (td.cur_x - gw * 0.5).clamp(tiles_x - 10.0, wf - gw - 8.0);
-                let gy = (td.cur_y - gh * 0.5).clamp(TILES_Y - 10.0, hf - gh - 8.0);
-                r.fill_rounded_rect(gx, gy, gw, gh, 12.0, pal.card_active);
-                r.stroke_rounded_rect(gx, gy, gw, gh, 12.0, 1.5, pal.accent);
-                let lbl = match item {
-                    StartTileItem::App(t) => t.name.as_str(),
-                    StartTileItem::Folder { name, .. } => name.as_str(),
+            if active_drag.is_some_and(|d| d.hover_append) {
+                r.stroke_rounded_rect(
+                    tiles_x - 2.0,
+                    TILES_Y - 1.0,
+                    tiles_w + 4.0,
+                    tiles_view_h + 2.0,
+                    12.0,
+                    1.6,
+                    pal.accent,
+                );
+            }
+
+            // Drag ghost preview floating under cursor across the full flyout width
+            if let Some(td) = active_drag {
+                let ghost_info: Option<(&str, Option<&str>)> = match &td.source {
+                    DragSource::Tile(si) => self.tiles.get(*si).map(|item| match item {
+                        StartTileItem::App(t) => (
+                            t.name.as_str(),
+                            (!t.icon_path.is_empty()).then_some(t.icon_path.as_str()),
+                        ),
+                        StartTileItem::Folder { name, .. } => (name.as_str(), None),
+                    }),
+                    DragSource::App { tile, .. } => Some((
+                        tile.name.as_str(),
+                        (!tile.icon_path.is_empty()).then_some(tile.icon_path.as_str()),
+                    )),
                 };
-                if let StartTileItem::App(t) = item
-                    && !t.icon_path.is_empty()
-                {
-                    let _ = r.draw_file_icon(&t.icon_path, gx + (gw - 24.0) * 0.5, gy + 10.0, 24.0);
+                if let Some((lbl, icon_opt)) = ghost_info {
+                    let gw = tile_w.min(96.0);
+                    let gh = 72.0;
+                    let gx = (td.cur_x - gw * 0.5).clamp(content_x, wf - gw - 8.0);
+                    let gy = (td.cur_y - gh * 0.5).clamp(SEARCH_BAR_Y, hf - gh - 8.0);
+                    r.fill_rounded_rect(gx, gy, gw, gh, 12.0, pal.card_active);
+                    r.stroke_rounded_rect(gx, gy, gw, gh, 12.0, 1.5, pal.accent);
+                    if let Some(ico) = icon_opt {
+                        let _ = r.draw_file_icon(ico, gx + (gw - 24.0) * 0.5, gy + 10.0, 24.0);
+                    }
+                    r.draw_text(
+                        lbl,
+                        gx + 4.0,
+                        gy + 40.0,
+                        gw - 8.0,
+                        24.0,
+                        FontKind::Xs,
+                        TextAlign::Center,
+                        pal.text,
+                    );
                 }
-                r.draw_text(lbl, gx + 4.0, gy + 40.0, gw - 8.0, 24.0, FontKind::Xs, TextAlign::Center, pal.text);
             }
 
             if let Some((bar_x, track_y, track_h, thumb_y, thumb_h)) = self.tiles_scrollbar_metrics(w)
@@ -3368,13 +3682,23 @@ impl StartMenuState {
                         let tx = gx + (col as f32) * (cell_w + 8.0);
                         let ty = gy + (row as f32) * (cell_h + 8.0);
                         let hov = self.context_menu.is_none() && self.hit(tx, ty, cell_w, cell_h);
+                        let is_ctx = self
+                            .context_menu
+                            .as_ref()
+                            .is_some_and(|m| m.anchor == ContextAnchor::FolderTile(idx));
                         r.fill_rounded_rect(
                             tx,
                             ty,
                             cell_w,
                             cell_h,
                             10.0,
-                            if hov { pal.card_hover } else { pal.card_bg },
+                            if is_ctx {
+                                pal.accent_soft
+                            } else if hov {
+                                pal.card_hover
+                            } else {
+                                pal.card_bg
+                            },
                         );
                         r.stroke_rounded_rect(
                             tx,
@@ -3382,8 +3706,8 @@ impl StartMenuState {
                             cell_w,
                             cell_h,
                             10.0,
-                            1.0,
-                            if hov { pal.accent } else { pal.border },
+                            if is_ctx { 1.4 } else { 1.0 },
+                            if is_ctx || hov { pal.accent } else { pal.border },
                         );
                         let ix = tx + (cell_w - 30.0) * 0.5;
                         let drew = !tile.icon_path.is_empty()
@@ -3607,15 +3931,34 @@ impl StartMenuState {
                         && no_overlay
                         && self.hit(content_x, ry, row_w, RESULTS_ROW_H - 4.0);
                     let is_sel = i == self.selected;
-                    if is_sel || hov {
+                    let is_ctx = self
+                        .context_menu
+                        .as_ref()
+                        .is_some_and(|m| m.anchor == ContextAnchor::Result(i));
+                    if is_ctx || is_sel || hov {
                         r.fill_rounded_rect(
                             content_x,
                             ry,
                             row_w,
                             RESULTS_ROW_H - 4.0,
                             10.0,
-                            if is_sel { pal.accent_soft } else { pal.card_hover },
+                            if is_ctx || is_sel {
+                                pal.accent_soft
+                            } else {
+                                pal.card_hover
+                            },
                         );
+                        if is_ctx {
+                            r.stroke_rounded_rect(
+                                content_x,
+                                ry,
+                                row_w,
+                                RESULTS_ROW_H - 4.0,
+                                10.0,
+                                1.4,
+                                pal.accent,
+                            );
+                        }
                     }
                     let icon_drawn = match entry.kind {
                         EntryKind::Settings => {
@@ -3626,12 +3969,9 @@ impl StartMenuState {
                             true
                         }
                         EntryKind::ControlPanel => {
-                            let icon_src = if entry.path.to_ascii_lowercase().starts_with("control.exe ") {
-                                r"C:\Windows\System32\control.exe"
-                            } else {
-                                entry.path.as_str()
-                            };
-                            r.draw_file_icon(icon_src, content_x + 10.0, ry + 10.0, 24.0)
+                            let icon_src =
+                                crate::flyouts::search_index::control_panel_icon_source(&entry.path);
+                            r.draw_file_icon(&icon_src, content_x + 10.0, ry + 10.0, 24.0)
                         }
                         EntryKind::Registry => {
                             r.draw_file_icon(r"C:\Windows\regedit.exe", content_x + 10.0, ry + 10.0, 24.0)
@@ -3653,8 +3993,17 @@ impl StartMenuState {
                         TextAlign::Left,
                         pal.text,
                     );
+                    let subtitle = match entry.kind {
+                        EntryKind::Settings => {
+                            if ru { "Параметры Windows" } else { "Windows Settings" }
+                        }
+                        EntryKind::ControlPanel => {
+                            if ru { "Панель управления" } else { "Control Panel" }
+                        }
+                        _ => entry.path.as_str(),
+                    };
                     r.draw_text(
-                        &entry.path,
+                        subtitle,
                         content_x + 44.0,
                         ry + 24.0,
                         text_w,
@@ -4065,8 +4414,11 @@ impl StartMenuState {
             r.stroke_rounded_rect(mx, my, mw, mh, 12.0, 1.15, pal.border);
             for (idx, act) in menu.items.iter().enumerate() {
                 let iy = my + 6.0 + (idx as f32) * 32.0;
-                let hov = self.hit(mx + 6.0, iy, mw - 12.0, 30.0)
-                    || (menu.submenu_open && matches!(act, ContextAction::AddToFolderSubmenu));
+                let hov = if menu.selected_idx.is_some() {
+                    menu.selected_idx == Some(idx)
+                } else {
+                    !menu.submenu_open && self.hit(mx + 6.0, iy, mw - 12.0, 30.0)
+                } || (menu.submenu_open && matches!(act, ContextAction::AddToFolderSubmenu));
                 if hov {
                     r.fill_rounded_rect(mx + 6.0, iy, mw - 12.0, 30.0, 8.0, pal.card_hover);
                 }
@@ -4136,7 +4488,11 @@ impl StartMenuState {
                 r.stroke_rounded_rect(sx, sy, sw, sh, 12.0, 1.15, pal.border);
                 for (idx, (_, fname)) in menu.folders.iter().take(8).enumerate() {
                     let iy = sy + 6.0 + (idx as f32) * 30.0;
-                    let hov = self.hit(sx + 6.0, iy, sw - 12.0, 28.0);
+                    let hov = if menu.submenu_selected_idx.is_some() {
+                        menu.submenu_selected_idx == Some(idx)
+                    } else {
+                        self.hit(sx + 6.0, iy, sw - 12.0, 28.0)
+                    };
                     if hov {
                         r.fill_rounded_rect(sx + 6.0, iy, sw - 12.0, 28.0, 8.0, pal.card_hover);
                     }
@@ -4903,5 +5259,186 @@ mod tests {
         assert_eq!(shutdown_args(false, true), &["/s", "/hybrid", "/t", "0"]);
         assert_eq!(shutdown_args(false, false), &["/s", "/t", "0"]);
         assert_eq!(shutdown_args(true, true), &["/s", "/t", "0"]);
+    }
+
+    #[test]
+    fn progressive_tile_drag_autoscroll_accelerates_and_gates_app_drag() {
+        let mut st = sample_state();
+        let tiles_bot = TILES_Y + st.tiles_viewport_h();
+        let tiles_x = RAIL_W + 10.0 + APPS_W + 16.0;
+
+        let mk_drag = |source: DragSource, cur_x: f32, cur_y: f32| TileDragState {
+            source,
+            start_x: cur_x,
+            start_y: cur_y,
+            cur_x,
+            cur_y,
+            active: true,
+            hover_target_idx: None,
+            hover_merge: false,
+            hover_append: false,
+            last_tick: Instant::now(),
+        };
+
+        // Inside bottom hot zone vs dragged far past window edge.
+        let near = st.tile_drag_autoscroll_speed(&mk_drag(DragSource::Tile(0), 400.0, tiles_bot - 10.0));
+        let far = st.tile_drag_autoscroll_speed(&mk_drag(DragSource::Tile(0), 400.0, tiles_bot + 120.0));
+        let max_clamped = st.tile_drag_autoscroll_speed(&mk_drag(DragSource::Tile(0), 400.0, tiles_bot + 500.0));
+        assert!(near > 0.0 && near < 1000.0, "near={near}");
+        assert!(far > near * 3.0, "far={far}, near={near}");
+        assert_eq!(max_clamped, 6000.0);
+
+        // Upward autoscroll when scrolled down.
+        st.tiles_scroll_px = 200.0;
+        let up_near = st.tile_drag_autoscroll_speed(&mk_drag(DragSource::Tile(0), 400.0, TILES_Y + 10.0));
+        let up_far = st.tile_drag_autoscroll_speed(&mk_drag(DragSource::Tile(0), 400.0, TILES_Y - 400.0));
+        assert!(up_near < 0.0 && up_far == -6000.0);
+
+        // Dragging an app from left column stays at 0 speed until pointer enters tiles area.
+        st.tiles_scroll_px = 0.0;
+        let app_entry = st.apps[0].clone();
+        let app_tile = PinnedTile {
+            name: app_entry.name.clone(),
+            target: app_entry.path.clone(),
+            icon_path: app_entry.path.clone(),
+            is_uri: false,
+        };
+        let app_left = st.tile_drag_autoscroll_speed(&mk_drag(
+            DragSource::App { entry: Box::new(app_entry.clone()), tile: app_tile.clone() },
+            tiles_x - 40.0,
+            tiles_bot - 5.0,
+        ));
+        let app_tiles = st.tile_drag_autoscroll_speed(&mk_drag(
+            DragSource::App { entry: Box::new(app_entry), tile: app_tile },
+            tiles_x + 20.0,
+            tiles_bot - 5.0,
+        ));
+        assert_eq!(app_left, 0.0);
+        assert!(app_tiles > 0.0);
+    }
+
+    #[test]
+    fn drag_app_to_tiles_pins_and_outside_drop_cancels() {
+        let mut st = sample_state();
+        st.tiles.truncate(2);
+
+        // Drag App 0 onto empty space in tiles grid -> PinAppAt append (dst_idx: None).
+        assert_eq!(
+            st.on_mouse_down(120, 100, FLYOUT_W, FLYOUT_H, false, false, false, None),
+            StartAction::CaptureRedraw
+        );
+        assert!(st.on_mouse_move(420, 380, FLYOUT_W, None));
+        let td = st.tile_drag.as_ref().expect("drag active");
+        assert!(td.active && td.hover_append && td.hover_target_idx.is_none());
+        assert_eq!(st.on_mouse_up(), StartAction::ReleaseTileOp);
+        assert!(matches!(
+            st.pending_tile_op,
+            Some(PendingTileOp::PinAppAt { dst_idx: None, merge_into_folder: false, .. })
+        ));
+        st.pending_tile_op = None;
+
+        // Drag App 0 onto center of Tile 0 -> PinAppAt with merge_into_folder = true.
+        assert_eq!(
+            st.on_mouse_down(120, 100, FLYOUT_W, FLYOUT_H, false, false, false, None),
+            StartAction::CaptureRedraw
+        );
+        assert!(st.on_mouse_move(380, 140, FLYOUT_W, None));
+        let td = st.tile_drag.as_ref().expect("drag over tile");
+        assert!(td.active && td.hover_target_idx == Some(0));
+        assert_eq!(st.on_mouse_up(), StartAction::ReleaseTileOp);
+        assert!(matches!(
+            st.pending_tile_op,
+            Some(PendingTileOp::PinAppAt { dst_idx: Some(0), .. })
+        ));
+        st.pending_tile_op = None;
+
+        // Drag App 0 and release outside tiles grid -> cancels without launching or pinning.
+        assert_eq!(
+            st.on_mouse_down(120, 100, FLYOUT_W, FLYOUT_H, false, false, false, None),
+            StartAction::CaptureRedraw
+        );
+        assert!(st.on_mouse_move(120, 260, FLYOUT_W, None));
+        let td = st.tile_drag.as_ref().expect("drag outside tiles");
+        assert!(td.active && !td.hover_append && td.hover_target_idx.is_none());
+        assert_eq!(st.on_mouse_up(), StartAction::ReleaseRedraw);
+        assert!(st.pending_tile_op.is_none());
+        assert!(st.last_launched.is_none());
+    }
+
+    #[test]
+    fn context_menu_anchor_and_keyboard_navigation_work() {
+        let mut st = sample_state();
+        st.tiles.push(StartTileItem::Folder {
+            id: "folder_1".to_string(),
+            name: "Work".to_string(),
+            items: Vec::new(),
+        });
+        st.tiles.push(StartTileItem::Folder {
+            id: "folder_2".to_string(),
+            name: "Games".to_string(),
+            items: Vec::new(),
+        });
+
+        // Right-click tile 0 -> ContextAnchor::Tile(0).
+        assert_eq!(
+            st.on_mouse_down(340, 120, FLYOUT_W, FLYOUT_H, true, false, false, None),
+            StartAction::Redraw
+        );
+        assert_eq!(st.context_menu.as_ref().unwrap().anchor, ContextAnchor::Tile(0));
+
+        // Right-click app 0 -> ContextAnchor::App(0), keyboard arrows wrap and drive submenu.
+        assert_eq!(
+            st.on_mouse_down(120, 100, FLYOUT_W, FLYOUT_H, true, false, false, None),
+            StartAction::Redraw
+        );
+        assert_eq!(st.context_menu.as_ref().unwrap().anchor, ContextAnchor::App(0));
+        let item_count = st.context_menu.as_ref().unwrap().items.len();
+
+        assert!(st.move_selection(1));
+        assert_eq!(st.context_menu.as_ref().unwrap().selected_idx, Some(0));
+        assert!(st.move_selection(-1));
+        assert_eq!(st.context_menu.as_ref().unwrap().selected_idx, Some(item_count - 1));
+
+        // Navigate to AddToFolderSubmenu, open with VK_RIGHT, move inside, close with VK_LEFT.
+        let sub_pos = st
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|a| matches!(a, ContextAction::AddToFolderSubmenu))
+            .expect("submenu action present");
+        st.context_menu.as_mut().unwrap().selected_idx = Some(sub_pos);
+        assert_eq!(st.handle_context_menu_key(0x27), Some(StartAction::Redraw));
+        assert!(st.context_menu.as_ref().unwrap().submenu_open);
+        assert_eq!(st.context_menu.as_ref().unwrap().submenu_selected_idx, Some(0));
+
+        assert!(st.move_selection(1));
+        assert_eq!(st.context_menu.as_ref().unwrap().submenu_selected_idx, Some(1));
+        assert!(st.move_selection(1)); // wrap around 2 folders
+        assert_eq!(st.context_menu.as_ref().unwrap().submenu_selected_idx, Some(0));
+
+        assert_eq!(st.handle_context_menu_key(0x25), Some(StartAction::Redraw));
+        assert!(!st.context_menu.as_ref().unwrap().submenu_open);
+        assert_eq!(st.context_menu.as_ref().unwrap().submenu_selected_idx, None);
+
+        // VK_RETURN on AddToFolderSubmenu opens it; second VK_RETURN commits AddToFolder.
+        assert_eq!(st.handle_context_menu_key(0x0D), Some(StartAction::Redraw));
+        assert!(st.context_menu.as_ref().unwrap().submenu_open);
+        assert_eq!(st.handle_context_menu_key(0x0D), Some(StartAction::TileOp));
+        assert!(st.context_menu.is_none());
+        assert!(matches!(
+            st.pending_tile_op,
+            Some(PendingTileOp::AddToFolder { ref folder_id, .. }) if folder_id == "folder_1"
+        ));
+
+        // Right-click search result 0 -> ContextAnchor::Result(0).
+        st.input.insert_str("app");
+        st.results = vec![st.apps[0].clone()];
+        assert_eq!(
+            st.on_mouse_down(120, 140, FLYOUT_W, FLYOUT_H, true, false, false, None),
+            StartAction::Redraw
+        );
+        assert_eq!(st.context_menu.as_ref().unwrap().anchor, ContextAnchor::Result(0));
     }
 }

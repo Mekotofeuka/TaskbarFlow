@@ -89,6 +89,8 @@ pub enum MenuGlyph {
     Windows,
     Lock,
     Network,
+    Volume,
+    Language,
     Diag,
     Clock,
     Bell,
@@ -370,6 +372,14 @@ pub fn build_taskbar_menu(ru: bool, r: &FlyoutRenderer) -> ContextMenuState {
             action: ContextMenuAction::ToggleLockTaskbar,
         },
         ContextMenuRow::Item {
+            label: if ru { "Настройка значков уведомлений" } else { "Customize notification icons" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Bell),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::OpenUri("ms-settings:notifications".into()),
+        },
+        ContextMenuRow::Item {
             label: if ru { "Параметры TaskbarFlow Studio" } else { "TaskbarFlow Studio Settings" }.into(),
             icon_path: None,
             glyph: Some(MenuGlyph::Spark),
@@ -377,6 +387,107 @@ pub fn build_taskbar_menu(ru: bool, r: &FlyoutRenderer) -> ContextMenuState {
             danger: false,
             action: ContextMenuAction::OpenTaskbarFlowStudio,
         },
+        ContextMenuRow::Item {
+            label: if ru { "Параметры панели задач" } else { "Taskbar settings" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Settings),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::OpenUri("ms-settings:taskbar".into()),
+        },
+    ];
+    ContextMenuState::from_rows(rows, r)
+}
+
+/// Builds the Volume tray icon right-click Liquid Glass context menu.
+pub fn build_volume_menu(ru: bool, r: &FlyoutRenderer) -> ContextMenuState {
+    let rows = vec![
+        ContextMenuRow::Item {
+            label: if ru { "Открыть параметры звука" } else { "Open Sound settings" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Volume),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::OpenUri("ms-settings:sound".into()),
+        },
+        ContextMenuRow::Item {
+            label: if ru { "Открыть микшер громкости" } else { "Open Volume mixer" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Settings),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::LaunchExe {
+                target: "sndvol.exe".into(),
+                args: None,
+            },
+        },
+        ContextMenuRow::Item {
+            label: if ru { "Звуки и устройства (mmsys.cpl)" } else { "Sounds & devices (mmsys.cpl)" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Volume),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::LaunchExe {
+                target: "control.exe".into(),
+                args: Some("mmsys.cpl".into()),
+            },
+        },
+        ContextMenuRow::Separator,
+        ContextMenuRow::Item {
+            label: if ru { "Диагностика неполадок со звуком" } else { "Troubleshoot sound problems" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Diag),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::LaunchExe {
+                target: "msdt.exe".into(),
+                args: Some("/id AudioPlaybackDiagnostic".into()),
+            },
+        },
+        ContextMenuRow::Separator,
+        ContextMenuRow::Item {
+            label: if ru { "Параметры панели задач" } else { "Taskbar settings" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Settings),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::OpenUri("ms-settings:taskbar".into()),
+        },
+    ];
+    ContextMenuState::from_rows(rows, r)
+}
+
+/// Builds the Input/Language indicator right-click Liquid Glass context menu.
+pub fn build_language_menu(ru: bool, r: &FlyoutRenderer) -> ContextMenuState {
+    let rows = vec![
+        ContextMenuRow::Item {
+            label: if ru { "Параметры языка" } else { "Language settings" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Language),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::OpenUri("ms-settings:regionlanguage".into()),
+        },
+        ContextMenuRow::Item {
+            label: if ru { "Параметры ввода и клавиатуры" } else { "Typing & keyboard settings" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Language),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::OpenUri("ms-settings:typing".into()),
+        },
+        ContextMenuRow::Item {
+            label: if ru { "Региональные стандарты (intl.cpl)" } else { "Region settings (intl.cpl)" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Settings),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::LaunchExe {
+                target: "control.exe".into(),
+                args: Some("intl.cpl".into()),
+            },
+        },
+        ContextMenuRow::Separator,
         ContextMenuRow::Item {
             label: if ru { "Параметры панели задач" } else { "Taskbar settings" }.into(),
             icon_path: None,
@@ -974,6 +1085,19 @@ fn draw_menu_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, g: MenuGlyph, c: RgbaF)
             r.stroke_circle(cx, cy, 5.5, 1.2, c);
             r.draw_line(cx - 5.5, cy, cx + 5.5, cy, 1.0, c);
             r.draw_line(cx, cy - 5.5, cx, cy + 5.5, 1.0, c);
+        }
+        MenuGlyph::Volume => {
+            r.stroke_rounded_rect(cx - 6.0, cy - 2.2, 3.4, 4.4, 1.0, 1.2, c);
+            r.draw_line(cx - 2.6, cy - 2.2, cx + 1.0, cy - 5.0, 1.3, c);
+            r.draw_line(cx - 2.6, cy + 2.2, cx + 1.0, cy + 5.0, 1.3, c);
+            r.draw_line(cx + 1.0, cy - 5.0, cx + 1.0, cy + 5.0, 1.2, c);
+            r.draw_line(cx + 3.6, cy - 2.4, cx + 3.6, cy + 2.4, 1.3, c);
+            r.draw_line(cx + 6.0, cy - 4.0, cx + 6.0, cy + 4.0, 1.2, c);
+        }
+        MenuGlyph::Language => {
+            r.stroke_rounded_rect(cx - 6.2, cy - 4.2, 12.4, 8.4, 2.0, 1.2, c);
+            r.draw_line(cx - 3.6, cy - 1.2, cx + 3.6, cy - 1.2, 1.1, c);
+            r.draw_line(cx - 2.4, cy + 1.6, cx + 2.4, cy + 1.6, 1.1, c);
         }
         MenuGlyph::Diag => {
             r.stroke_circle(cx, cy, 5.5, 1.2, c);

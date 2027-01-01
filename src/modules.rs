@@ -1,0 +1,452 @@
+use crate::config::{Config, TaskbarStyleMode};
+use crate::engine::EngineSender;
+use crate::flyouts::FlyoutHandle;
+use crate::hook_bridge::{HookBridge, HookDiagnostics};
+use crate::liquid_glass::LiquidGlassManager;
+use crate::tray_mirror::TrayMirrorHandle;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleStage {
+    Available,
+    Planned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleStatus {
+    pub id: String,
+    pub stage: ModuleStage,
+    pub enabled: bool,
+    pub running: bool,
+    pub config_keys: Vec<String>,
+    pub description_en: String,
+    pub description_ru: String,
+}
+
+pub fn needs_styling(cfg: &Config) -> bool {
+    !cfg.paused
+        && (cfg.taskbar_style != TaskbarStyleMode::Default
+            || (cfg.default_style_on_maximized && cfg.maximized_style != TaskbarStyleMode::Default))
+}
+
+pub fn needs_liquid_glass(cfg: &Config) -> bool {
+    !cfg.paused
+        && (cfg.taskbar_style == TaskbarStyleMode::LiquidGlass
+            || (cfg.default_style_on_maximized
+                && cfg.maximized_style == TaskbarStyleMode::LiquidGlass))
+}
+
+pub fn needs_tray_mirror(cfg: &Config) -> bool {
+    !cfg.paused && cfg.mirror_tray_to_secondary
+}
+
+pub fn needs_flyouts(cfg: &Config) -> bool {
+    !cfg.paused
+        && (cfg.flyout_volume
+            || cfg.flyout_clock
+            || cfg.flyout_network
+            || cfg.flyout_tray_overflow
+            || cfg.flyout_language
+            || cfg.flyout_start
+            || cfg.flyout_previews)
+}
+
+pub fn needs_explorer_hook(cfg: &Config) -> bool {
+    !cfg.paused && (needs_styling(cfg) || cfg.flyout_previews || cfg.flyout_tray_overflow)
+}
+
+/// Manages live optional subsystems with strict zero-overhead teardown when disabled:
+/// a disabled module owns zero background threads, zero OS hooks, and zero overlay windows.
+pub struct ModuleRuntime {
+    pub glass: LiquidGlassManager,
+    pub tray_mirror: Option<TrayMirrorHandle>,
+    pub flyouts: Option<FlyoutHandle>,
+    pub hook: Option<HookBridge>,
+}
+
+impl ModuleRuntime {
+    pub fn new(initial_cfg: &Config, engine_tx: &EngineSender) -> Self {
+        let mut rt = Self {
+            glass: LiquidGlassManager::new(),
+            tray_mirror: None,
+            flyouts: None,
+            hook: None,
+        };
+        rt.reconcile(initial_cfg, engine_tx);
+        rt
+    }
+
+    /// Reconciles live subsystems against `cfg` on the fly without restarting the daemon.
+    pub fn reconcile(&mut self, cfg: &Config, engine_tx: &EngineSender) {
+        if needs_tray_mirror(cfg) {
+            if self.tray_mirror.is_none() {
+                self.tray_mirror = Some(TrayMirrorHandle::new());
+            }
+        } else if let Some(mirror) = self.tray_mirror.take() {
+            mirror.shutdown();
+        }
+
+        if needs_flyouts(cfg) {
+            if let Some(f) = &self.flyouts {
+                f.update_config(cfg.clone());
+            } else {
+                self.flyouts = Some(FlyoutHandle::spawn(cfg.clone(), engine_tx.clone()));
+            }
+        } else if let Some(f) = self.flyouts.take() {
+            f.shutdown();
+        }
+
+        if needs_explorer_hook(cfg) {
+            if self.hook.is_none() {
+                self.hook = Some(HookBridge::new());
+            }
+        } else if let Some(mut h) = self.hook.take() {
+            h.detach_all();
+        }
+
+        if !needs_liquid_glass(cfg) {
+            self.glass.clear_all();
+        }
+    }
+
+    pub fn is_hook_loaded(&self) -> bool {
+        self.hook.as_ref().is_some_and(HookBridge::is_hook_loaded)
+    }
+
+    pub fn hook_diagnostics(&self) -> HookDiagnostics {
+        self.hook
+            .as_ref()
+            .map_or(
+                HookDiagnostics {
+                    status: "disabled",
+                    override_count: 0,
+                },
+                HookBridge::diagnostics,
+            )
+    }
+
+    pub fn pulse_hook_heartbeat(&self) {
+        if let Some(h) = &self.hook {
+            h.pulse_heartbeat();
+        }
+    }
+
+    pub fn notify_rects_dirty(&self) {
+        if let Some(f) = &self.flyouts {
+            f.notify_rects_dirty();
+        }
+    }
+
+    pub fn notify_tray_changed(&self) {
+        if let Some(m) = &self.tray_mirror {
+            m.notify_tray_changed();
+        }
+    }
+
+    pub fn set_session_locked(&mut self, locked: bool) {
+        if let Some(f) = &self.flyouts {
+            f.set_session_locked(locked);
+        }
+        if locked && let Some(m) = &mut self.tray_mirror {
+            m.clear_all();
+        }
+    }
+
+    pub fn open_flyout_by_name(&self, kind: &str) -> bool {
+        self.flyouts
+            .as_ref()
+            .is_some_and(|f| f.open_by_name(kind))
+    }
+
+    pub fn shutdown_all(&mut self) {
+        if let Some(f) = self.flyouts.take() {
+            f.shutdown();
+        }
+        self.glass.clear_all();
+        if let Some(m) = self.tray_mirror.take() {
+            m.shutdown();
+        }
+        if let Some(mut h) = self.hook.take() {
+            h.detach_all();
+        }
+    }
+}
+
+/// Returns the full catalog of modules with their live enabled/running state for CLI & diagnostics.
+pub fn describe_modules(cfg: &Config, daemon_running: bool) -> Vec<ModuleStatus> {
+    let active = |enabled: bool| daemon_running && enabled && !cfg.paused;
+    let m = |id: &str,
+             stage: ModuleStage,
+             enabled: bool,
+             running: bool,
+             keys: &[&str],
+             en: &str,
+             ru: &str| ModuleStatus {
+        id: id.to_string(),
+        stage,
+        enabled,
+        running,
+        config_keys: keys.iter().map(|s| (*s).to_string()).collect(),
+        description_en: en.to_string(),
+        description_ru: ru.to_string(),
+    };
+
+    vec![
+        m(
+            "centering",
+            ModuleStage::Available,
+            !cfg.dont_center,
+            active(!cfg.dont_center),
+            &[
+                "dont_center",
+                "center_primary_only",
+                "center_secondary_only",
+                "primary_offset",
+                "secondary_offset",
+                "animation_style",
+                "animation_speed_ms",
+            ],
+            "Taskbar icon centering and smooth animations (native alignment on Win11 XAML)",
+            "Центрирование иконок панели задач и плавная анимация (родное выравнивание на Win11)",
+        ),
+        m(
+            "styling",
+            ModuleStage::Available,
+            cfg.taskbar_style != TaskbarStyleMode::Default,
+            daemon_running && needs_styling(cfg),
+            &[
+                "taskbar_style",
+                "style_color",
+                "default_style_on_maximized",
+                "maximized_style",
+                "primary_opacity",
+                "secondary_opacity",
+            ],
+            "Flicker-free taskbar material and transparency styling",
+            "Стилизация и прозрачность панели задач без мерцания",
+        ),
+        m(
+            "liquid_glass",
+            ModuleStage::Available,
+            cfg.taskbar_style == TaskbarStyleMode::LiquidGlass
+                || (cfg.default_style_on_maximized
+                    && cfg.maximized_style == TaskbarStyleMode::LiquidGlass),
+            daemon_running && needs_liquid_glass(cfg),
+            &[
+                "taskbar_style",
+                "glass_refraction",
+                "glass_dispersion",
+                "glass_blur",
+                "glass_specular",
+                "glass_fps",
+            ],
+            "Liquid Glass optical refraction lens behind taskbar pills",
+            "Оптическое стекло Liquid Glass под панелью задач",
+        ),
+        m(
+            "tray_mirror",
+            ModuleStage::Available,
+            cfg.mirror_tray_to_secondary,
+            daemon_running && needs_tray_mirror(cfg),
+            &["mirror_tray_to_secondary"],
+            "Clickable 1:1 system tray mirror on secondary monitors (0 threads when off)",
+            "Кликабельное зеркало системного трея на доп. мониторах (0 потоков при выключении)",
+        ),
+        m(
+            "flyout_start",
+            ModuleStage::Available,
+            cfg.flyout_start,
+            active(cfg.flyout_start),
+            &["flyout_start", "start_apps_view", "start_apps_sort"],
+            "Custom Start menu with background file & app search",
+            "Свой «Пуск» с тихим фоновым поиском приложений и файлов",
+        ),
+        m(
+            "flyout_volume",
+            ModuleStage::Available,
+            cfg.flyout_volume,
+            active(cfg.flyout_volume),
+            &["flyout_volume"],
+            "Custom Liquid Glass volume & audio device flyout",
+            "Всплывающее окно громкости и выбора аудиоустройства",
+        ),
+        m(
+            "flyout_clock",
+            ModuleStage::Available,
+            cfg.flyout_clock,
+            active(cfg.flyout_clock),
+            &["flyout_clock"],
+            "Custom Liquid Glass clock & calendar flyout",
+            "Всплывающие часы и календарь",
+        ),
+        m(
+            "flyout_network",
+            ModuleStage::Available,
+            cfg.flyout_network,
+            active(cfg.flyout_network),
+            &["flyout_network"],
+            "Custom Liquid Glass network & Wi-Fi flyout",
+            "Всплывающее окно сети и Wi-Fi",
+        ),
+        m(
+            "flyout_tray_overflow",
+            ModuleStage::Available,
+            cfg.flyout_tray_overflow,
+            active(cfg.flyout_tray_overflow),
+            &["flyout_tray_overflow"],
+            "Custom hidden tray icons (^) overflow panel",
+            "Своя шторка скрытых значков трея (^)",
+        ),
+        m(
+            "flyout_language",
+            ModuleStage::Available,
+            cfg.flyout_language,
+            active(cfg.flyout_language),
+            &["flyout_language"],
+            "Custom keyboard layout switcher flyout",
+            "Всплывающий переключатель раскладки клавиатуры",
+        ),
+        m(
+            "flyout_previews",
+            ModuleStage::Available,
+            cfg.flyout_previews,
+            active(cfg.flyout_previews),
+            &["flyout_previews", "flyout_preview_delay_ms"],
+            "Custom live window thumbnails on taskbar hover",
+            "Живые превью окон при наведении на панель задач",
+        ),
+        m(
+            "night_light",
+            ModuleStage::Available,
+            cfg.night_light_enabled,
+            daemon_running && cfg.night_light_enabled,
+            &[
+                "night_light_enabled",
+                "night_light_warmth",
+                "night_light_brightness",
+            ],
+            "Native gamma-ramp Night Light warmth and brightness",
+            "Нативный Ночной свет и яркость через цветовую гамму",
+        ),
+        // Planned future modules reserved in the registry (0 threads, 0 memory).
+        m(
+            "volume_mixer",
+            ModuleStage::Planned,
+            false,
+            false,
+            &[],
+            "Per-app volume mixer and audio output router (planned)",
+            "Микшер громкости и выбор наушников/колонок для каждой программы (в планах)",
+        ),
+        m(
+            "mic_and_battery",
+            ModuleStage::Planned,
+            false,
+            false,
+            &[],
+            "Quick microphone mute and Bluetooth device battery indicator (planned)",
+            "Быстрый мьют микрофона и заряд Bluetooth-устройств (в планах)",
+        ),
+        m(
+            "media_and_sleep",
+            ModuleStage::Planned,
+            false,
+            false,
+            &[],
+            "Compact media mini-player and gradual sleep volume fade timer (planned)",
+            "Мини-плеер в окне звука и таймер плавного затухания перед сном (в планах)",
+        ),
+        m(
+            "display_brightness",
+            ModuleStage::Planned,
+            false,
+            false,
+            &[],
+            "Hardware external monitor brightness & Displays quick flyout (planned)",
+            "Аппаратная яркость внешних мониторов и шторка «Экраны» (в планах)",
+        ),
+        m(
+            "mini_monitor",
+            ModuleStage::Planned,
+            false,
+            false,
+            &[],
+            "Compact taskbar Network/CPU/RAM monitor widget (planned)",
+            "Мини-монитор сети, процессора и памяти на панели задач (в планах)",
+        ),
+        m(
+            "smart_autohide",
+            ModuleStage::Planned,
+            false,
+            false,
+            &[],
+            "Smart per-monitor taskbar auto-hide on overlapping windows (planned)",
+            "Умное автоскрытие панели задач при приближении окон (в планах)",
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_config_requires_zero_optional_subsystems() {
+        let cfg = Config {
+            taskbar_style: TaskbarStyleMode::Default,
+            default_style_on_maximized: false,
+            mirror_tray_to_secondary: false,
+            flyout_volume: false,
+            flyout_clock: false,
+            flyout_network: false,
+            flyout_tray_overflow: false,
+            flyout_language: false,
+            flyout_start: false,
+            flyout_previews: false,
+            ..Default::default()
+        };
+
+        assert!(!needs_styling(&cfg));
+        assert!(!needs_liquid_glass(&cfg));
+        assert!(!needs_tray_mirror(&cfg));
+        assert!(!needs_flyouts(&cfg));
+        assert!(!needs_explorer_hook(&cfg));
+    }
+
+    #[test]
+    fn paused_config_disables_all_runtime_modules() {
+        let cfg = Config {
+            taskbar_style: TaskbarStyleMode::LiquidGlass,
+            mirror_tray_to_secondary: true,
+            paused: true,
+            ..Default::default()
+        };
+
+        assert!(!needs_styling(&cfg));
+        assert!(!needs_liquid_glass(&cfg));
+        assert!(!needs_tray_mirror(&cfg));
+        assert!(!needs_flyouts(&cfg));
+        assert!(!needs_explorer_hook(&cfg));
+    }
+
+    #[test]
+    fn describe_modules_reports_enabled_and_running_accurately() {
+        let cfg = Config {
+            mirror_tray_to_secondary: false,
+            flyout_start: true,
+            ..Default::default()
+        };
+        let list = describe_modules(&cfg, true);
+        let mirror = list.iter().find(|m| m.id == "tray_mirror").unwrap();
+        assert!(!mirror.enabled);
+        assert!(!mirror.running);
+
+        let start = list.iter().find(|m| m.id == "flyout_start").unwrap();
+        assert!(start.enabled);
+        assert!(start.running);
+
+        let stopped = describe_modules(&cfg, false);
+        assert!(stopped.iter().all(|m| !m.running));
+    }
+}

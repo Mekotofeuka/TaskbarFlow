@@ -696,6 +696,7 @@ fn hide_explorer_tooltips(explorer_pid: u32) {
 
 pub struct FlyoutHandle {
     shared: Arc<SharedFlyoutState>,
+    joins: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl FlyoutHandle {
@@ -753,6 +754,9 @@ impl FlyoutHandle {
 
         shared.shutdown_requested.store(false, Ordering::Release);
         shared.manual_emergency_stop.store(false, Ordering::Release);
+        shared.hover_poll_active.store(false, Ordering::Release);
+        shared.rects_dirty.store(true, Ordering::Release);
+        shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
         shared.enabled_flags.store(initial_flags, Ordering::Release);
         if let Ok(mut g) = shared.engine_tx.lock() {
             *g = Some(engine_tx);
@@ -761,22 +765,27 @@ impl FlyoutHandle {
             *g = initial_cfg;
         }
 
+        let mut joins = Vec::with_capacity(5);
+
         let ui_shared = Arc::clone(&shared);
-        thread::spawn(move || run_flyout_ui_thread(ui_shared));
+        joins.push(thread::spawn(move || run_flyout_ui_thread(ui_shared)));
 
         let hook_shared = Arc::clone(&shared);
-        thread::spawn(move || run_input_hook_thread(hook_shared));
+        joins.push(thread::spawn(move || run_input_hook_thread(hook_shared)));
 
         let sync_shared = Arc::clone(&shared);
-        thread::spawn(move || run_rects_sync_thread(sync_shared));
+        joins.push(thread::spawn(move || run_rects_sync_thread(sync_shared)));
 
         let bg_shared = Arc::clone(&shared);
-        thread::spawn(move || run_backdrop_worker(bg_shared));
+        joins.push(thread::spawn(move || run_backdrop_worker(bg_shared)));
 
         let wd_shared = Arc::clone(&shared);
-        thread::spawn(move || run_watchdog_thread(wd_shared));
+        joins.push(thread::spawn(move || run_watchdog_thread(wd_shared)));
 
-        Self { shared }
+        Self {
+            shared,
+            joins: Mutex::new(joins),
+        }
     }
 
     pub fn update_config(&self, mut cfg: Config) {
@@ -922,6 +931,11 @@ impl FlyoutHandle {
                     WPARAM(0),
                     LPARAM(0),
                 );
+            }
+        }
+        if let Ok(mut guard) = self.joins.lock() {
+            for j in guard.drain(..) {
+                let _ = j.join();
             }
         }
     }
@@ -1274,7 +1288,13 @@ fn run_watchdog_thread(shared: Arc<SharedFlyoutState>) {
     let mut fresh_hb_streak = 0u32;
 
     while !shared.shutdown_requested.load(Ordering::Acquire) {
-        thread::sleep(Duration::from_millis(1000));
+        if let Ok(guard) = shared.rects_sync_lock.lock() {
+            let _ = shared
+                .rects_sync_cv
+                .wait_timeout(guard, Duration::from_millis(1000));
+        } else {
+            thread::sleep(Duration::from_millis(1000));
+        }
         if shared.shutdown_requested.load(Ordering::Acquire) {
             break;
         }
@@ -1608,12 +1628,12 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
     let start_enabled = shared.cfg.read().map(|c| c.flyout_start).unwrap_or(true);
     let search_index = SearchIndex::spawn_background(start_enabled);
     let search_worker = Arc::new(SearchWorker::default());
-    {
+    let search_join = {
         let sw_shared = Arc::clone(&shared);
         let sw_index = search_index.clone();
         let sw_worker = Arc::clone(&search_worker);
-        thread::spawn(move || run_search_worker(sw_shared, sw_index, sw_worker));
-    }
+        thread::spawn(move || run_search_worker(sw_shared, sw_index, sw_worker))
+    };
 
     register_flyout_classes();
     let owner_hwnd = create_hidden_owner_window();
@@ -1735,7 +1755,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
     shared.watchdog_armed.store(true, Ordering::Release);
 
     let mut msg = MSG::default();
-    let mut running = true;
+    let mut running = !shared.shutdown_requested.load(Ordering::Acquire);
     let mut next_hres_due: Option<Instant> = None;
     while running {
         shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
@@ -1798,6 +1818,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
 
     shared.watchdog_armed.store(false, Ordering::Release);
     search_worker.cv.notify_all();
+    let _ = search_join.join();
     // Drop UI_STATE BEFORE DestroyWindow so synchronous WM_DESTROY/WM_NCDESTROY never contends with RefCell.
     UI_STATE.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
@@ -4801,27 +4822,31 @@ fn run_input_hook_thread(shared: Arc<SharedFlyoutState>) {
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     shared.hook_thread_id.store(tid, Ordering::Release);
 
-    install_ll_hooks();
+    if !shared.shutdown_requested.load(Ordering::Acquire) {
+        install_ll_hooks();
 
-    let mut msg = MSG::default();
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.hwnd.is_invalid() && msg.message == WM_CMD_REINSTALL_HOOKS {
-                if !shared.shutdown_requested.load(Ordering::Acquire)
-                    && !shared.manual_emergency_stop.load(Ordering::Acquire)
-                    && MOUSE_HOOK_RAW.load(Ordering::Acquire) == 0
-                    && KBD_HOOK_RAW.load(Ordering::Acquire) == 0
-                {
-                    install_ll_hooks();
-                    shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
-                    shared.watchdog_armed.store(true, Ordering::Release);
+        let mut msg = MSG::default();
+        unsafe {
+            while !shared.shutdown_requested.load(Ordering::Acquire)
+                && GetMessageW(&mut msg, None, 0, 0).as_bool()
+            {
+                if msg.hwnd.is_invalid() && msg.message == WM_CMD_REINSTALL_HOOKS {
+                    if !shared.shutdown_requested.load(Ordering::Acquire)
+                        && !shared.manual_emergency_stop.load(Ordering::Acquire)
+                        && MOUSE_HOOK_RAW.load(Ordering::Acquire) == 0
+                        && KBD_HOOK_RAW.load(Ordering::Acquire) == 0
+                    {
+                        install_ll_hooks();
+                        shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
+                        shared.watchdog_armed.store(true, Ordering::Release);
+                    }
+                    continue;
                 }
-                continue;
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            emergency_unhook_all();
         }
-        emergency_unhook_all();
     }
     shared.hook_thread_id.store(0, Ordering::Release);
 }

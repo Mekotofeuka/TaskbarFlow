@@ -275,6 +275,59 @@ static TRAY_PREF_MAP_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static TRAY_PREF_MAP_VIEW: AtomicUsize = AtomicUsize::new(0);
 static IN_TRAY_PREF: AtomicBool = AtomicBool::new(false);
 static IN_OVERFLOW_SYNC: AtomicBool = AtomicBool::new(false);
+/// Cached true OS build number queried once per `explorer.exe` process via `ntdll!RtlGetVersion`.
+static CACHED_WIN_BUILD: AtomicU32 = AtomicU32::new(0);
+const WIN11_MIN_BUILD: u32 = 22_000;
+
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+
+const NTDLL_W: &[u16] = &[
+    b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, b'.' as u16,
+    b'd' as u16, b'l' as u16, b'l' as u16, 0,
+];
+
+fn is_win11_build(build: u32) -> bool {
+    build >= WIN11_MIN_BUILD
+}
+
+unsafe fn is_windows_11_or_newer() -> bool {
+    let cached = CACHED_WIN_BUILD.load(Ordering::Acquire);
+    if cached != 0 {
+        return is_win11_build(cached);
+    }
+    let build = unsafe {
+        let ntdll = GetModuleHandleW(NTDLL_W.as_ptr());
+        if ntdll.is_null() {
+            19045
+        } else {
+            let proc_addr = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast());
+            if proc_addr.is_null() {
+                19045
+            } else {
+                let rtl_get_version: RtlGetVersionFn = core::mem::transmute(proc_addr);
+                let mut info: RtlOsVersionInfoW = core::mem::zeroed();
+                info.dw_os_version_info_size = core::mem::size_of::<RtlOsVersionInfoW>() as u32;
+                if rtl_get_version(&mut info) == 0 && info.dw_build_number > 0 {
+                    info.dw_build_number
+                } else {
+                    19045
+                }
+            }
+        }
+    };
+    CACHED_WIN_BUILD.store(build, Ordering::Release);
+    is_win11_build(build)
+}
 
 // UTF-16 NUL-terminated constants.
 const USER32_W: &[u16] = &[
@@ -926,6 +979,9 @@ unsafe fn should_suppress_overflow() -> bool {
 /// Applies in-process DWMWA_CLOAK + WS_EX_TRANSPARENT on `NotifyIconOverflowWindow` while our
 /// Liquid Glass tray overflow is enabled (Shift bypasses so native fallback stays accessible).
 unsafe fn sync_overflow_cloak(hwnd: isize) {
+    if unsafe { is_windows_11_or_newer() } {
+        return;
+    }
     if IN_OVERFLOW_SYNC
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -1236,7 +1292,8 @@ unsafe fn process_tray_pref_cmd() {
 
         let set_pref_addr = vtbl.set_preference as usize;
         let mut _patch_guard: Option<PatchRestoreGuard> = None;
-        if unsafe { is_in_main_exe(set_pref_addr) } {
+        // Win10 22H2 UWP PFN gate patch is strictly Win10-only; never patch Explorer bytes on Win11+.
+        if !unsafe { is_windows_11_or_newer() } && unsafe { is_in_main_exe(set_pref_addr) } {
             let fn_ptr = set_pref_addr as *const u8;
             let code_len = unsafe { readable_code_len(fn_ptr, 200) };
             let code = unsafe { core::slice::from_raw_parts(fn_ptr, code_len) };
@@ -1322,5 +1379,13 @@ mod tests {
         // Must never match if the string check fails or bytes are unrelated.
         assert_eq!(find_pfn_gate_offsets(&sample, |_, _| false), None);
         assert_eq!(find_pfn_gate_offsets(&[0x90; 192], |_, _| true), None);
+    }
+
+    #[test]
+    fn win11_build_guard_disables_win10_patches() {
+        assert!(!is_win11_build(19045));
+        assert!(!is_win11_build(21999));
+        assert!(is_win11_build(22000));
+        assert!(is_win11_build(26100));
     }
 }

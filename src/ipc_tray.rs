@@ -1,20 +1,32 @@
 use crate::config::{Config, EngineTelemetry, UiTheme};
 use crate::engine::{EngineCommand, EngineHandle};
+use crate::os_compat::OsProfile;
 use crate::scheduler;
 use crate::win32_api;
 use serde::{Deserialize, Serialize};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+    FindFirstChangeNotificationW, FindNextChangeNotification,
+};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForMultipleObjects,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -42,6 +54,7 @@ const MUTEX_NAME: PCWSTR = windows::core::w!("Local\\TaskbarFlow_Daemon_SingleIn
 const IPC_MAGIC: usize = 0x5442_4631; // "TBF1"
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+const WM_CONFIG_FILE_CHANGED: u32 = WM_APP + 2;
 const TIMER_TELEMETRY_ID: usize = 1;
 const TIMER_CONFIG_SAVE_ID: usize = 2;
 const TIMER_RECALC_COALESCE_ID: usize = 3;
@@ -185,7 +198,12 @@ pub fn try_acquire_single_instance() -> Option<InstanceGuard> {
     }
 }
 
-pub fn run_daemon(initial_cfg: Config, config_path: PathBuf, open_ui_on_start: bool) -> anyhow::Result<()> {
+pub fn run_daemon(
+    initial_cfg: Config,
+    config_path: PathBuf,
+    os_profile: OsProfile,
+    open_ui_on_start: bool,
+) -> anyhow::Result<()> {
     let _guard = match try_acquire_single_instance() {
         Some(g) => g,
         None => {
@@ -197,7 +215,7 @@ pub fn run_daemon(initial_cfg: Config, config_path: PathBuf, open_ui_on_start: b
         }
     };
 
-    let engine = EngineHandle::spawn(initial_cfg.clone());
+    let engine = EngineHandle::spawn(initial_cfg.clone(), os_profile);
     // SAFETY: RegisterWindowMessageW returns a unique system-wide message ID for Explorer restarts.
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
 
@@ -222,6 +240,9 @@ pub fn run_daemon(initial_cfg: Config, config_path: PathBuf, open_ui_on_start: b
     if let Ok(mut h) = ctx.daemon_hwnd.write() {
         *h = hwnd.0 as usize;
     }
+
+    // Kernel-level zero-polling watcher for external edits to `config.toml` (CLI / AI / text editor).
+    let config_watcher = spawn_config_watcher(ctx.config_path.clone(), hwnd);
 
     // Permit IPC & TaskbarCreated through UIPI in case daemon was started elevated.
     win32_api::allow_message_through_uipi(hwnd, WM_COPYDATA);
@@ -260,6 +281,7 @@ pub fn run_daemon(initial_cfg: Config, config_path: PathBuf, open_ui_on_start: b
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drop(config_watcher);
         flush_pending_config_save(&ctx);
         for h in global_hooks {
             let _ = UnhookWinEvent(h);
@@ -273,6 +295,98 @@ pub fn run_daemon(initial_cfg: Config, config_path: PathBuf, open_ui_on_start: b
     engine.shutdown();
     let _ = std::fs::remove_file(telemetry_file_path());
     Ok(())
+}
+
+struct ConfigWatcherGuard {
+    stop_event: HANDLE,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for ConfigWatcherGuard {
+    fn drop(&mut self) {
+        if !self.stop_event.is_invalid() {
+            // SAFETY: Signals the watcher thread to break out of WaitForMultipleObjects cleanly.
+            unsafe {
+                let _ = SetEvent(self.stop_event);
+            }
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        if !self.stop_event.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.stop_event);
+            }
+        }
+    }
+}
+
+/// Sleeps in the Windows kernel on directory notifications (0% idle CPU, 0 wakeups/sec).
+/// Notifies the daemon window whenever `config.toml` changes externally.
+fn spawn_config_watcher(config_path: PathBuf, daemon_hwnd: HWND) -> Option<ConfigWatcherGuard> {
+    let dir = config_path.parent()?.to_path_buf();
+    let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok()? };
+    let stop_raw = stop_event.0 as usize;
+    let hwnd_raw = daemon_hwnd.0 as usize;
+
+    let join = std::thread::Builder::new()
+        .name("tf-config-watch".to_string())
+        .spawn(move || {
+            let stop_h = HANDLE(stop_raw as *mut _);
+            let mut dir_wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+            dir_wide.push(0);
+
+            // SAFETY: Watches the directory containing `config.toml` for writes and atomic renames.
+            let change_h = unsafe {
+                FindFirstChangeNotificationW(
+                    PCWSTR(dir_wide.as_ptr()),
+                    false,
+                    FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
+                )
+            };
+            let Ok(change_h) = change_h else {
+                return;
+            };
+            if change_h.is_invalid() {
+                return;
+            }
+
+            let handles = [stop_h, change_h];
+            loop {
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    break;
+                }
+                if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                    // Coalesce rapid write + atomic rename bursts without spinning.
+                    std::thread::sleep(Duration::from_millis(120));
+                    if config_path.exists() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_CONFIG_FILE_CHANGED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    if unsafe { FindNextChangeNotification(change_h) }.is_err() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            unsafe {
+                let _ = FindCloseChangeNotification(change_h);
+            }
+        })
+        .ok()?;
+
+    Some(ConfigWatcherGuard {
+        stop_event,
+        join: Some(join),
+    })
 }
 
 fn create_daemon_window() -> anyhow::Result<HWND> {
@@ -715,6 +829,10 @@ unsafe extern "system" fn daemon_wndproc(
                 }
                 return LRESULT(0);
             }
+            WM_CONFIG_FILE_CHANGED => {
+                apply_external_config_reload(hwnd, ctx);
+                return LRESULT(0);
+            }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
                 match id {
@@ -762,6 +880,50 @@ fn sync_start_prefs_from_disk(cfg: &mut Config, path: &std::path::Path) {
         cfg.start_apps_view = disk.start_apps_view;
         cfg.start_apps_sort = disk.start_apps_sort;
     }
+}
+
+/// Applies external edits to `config.toml` live without rewriting the file (avoids self-trigger loops).
+fn apply_external_config_reload(hwnd: HWND, ctx: &DaemonCtx) {
+    if ctx.config_dirty.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(&ctx.config_path) else {
+        return;
+    };
+    let Ok(mut disk_cfg) = toml::from_str::<Config>(&raw) else {
+        return;
+    };
+    disk_cfg.sanitize();
+
+    let changed = if let Ok(mut guard) = ctx.config.write() {
+        if *guard == disk_cfg {
+            false
+        } else {
+            *guard = disk_cfg.clone();
+            true
+        }
+    } else {
+        false
+    };
+    if !changed {
+        return;
+    }
+
+    if disk_cfg.show_tray_icon {
+        let added = ctx.tray_added.read().map(|g| *g).unwrap_or(false);
+        if !added {
+            add_tray_icon(hwnd, ctx);
+        }
+    } else {
+        remove_tray_icon(hwnd, ctx);
+    }
+
+    if disk_cfg.paused {
+        let _ = ctx.engine_tx.send(EngineCommand::RevertAndPause);
+    } else {
+        let _ = ctx.engine_tx.send(EngineCommand::ApplyConfig(disk_cfg));
+    }
+    write_telemetry_file(ctx);
 }
 
 fn handle_ipc(hwnd: HWND, ctx: &DaemonCtx, req: IpcRequest) {

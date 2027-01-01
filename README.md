@@ -2,17 +2,19 @@
 
 # TaskbarFlow
 
-**Native Rust taskbar centering, flicker-free styling, Liquid Glass, secondary tray mirror, and display manager for Windows 10.**
+**Native Rust taskbar centering, flicker-free styling, Liquid Glass, secondary tray mirror, and display manager for Windows 10 & Windows 11.**
 
 English | [Русский](README.ru.md)
 
 [![Latest Release](https://img.shields.io/github/v/release/Mekotofeuka/TaskbarFlow?style=flat-square&color=6366F1)](https://github.com/Mekotofeuka/TaskbarFlow/releases/latest)
-[![Platform](https://img.shields.io/badge/Windows-10%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Mekotofeuka/TaskbarFlow)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Mekotofeuka/TaskbarFlow)
 [![Built with Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=black)](https://www.rust-lang.org/)
 [![Memory](https://img.shields.io/badge/RAM-~2.3%20MB-2EA043?style=flat-square)](#measured-resource-usage)
 [![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
 </div>
+
+> **For AI assistants & headless automation (no mouse / no screenshots):** see the full [AI & CLI Control Guide](#ai-assistants--headless-cli-guide) at the bottom of this document.
 
 ![TaskbarFlow Studio dark theme with Liquid Glass live preview](docs/images/studio-dark-en.png)
 
@@ -74,9 +76,9 @@ To uninstall, run `TaskbarFlow.exe --stop`, turn off Windows Startup if you enab
 ### Build from source
 
 Requirements:
-- Windows 10 (x64)
+- Windows 10 or Windows 11 (x64)
 - Rust toolchain (`x86_64-pc-windows-msvc`, edition 2024)
-- Microsoft Edge WebView2 Runtime (already installed on most Windows 10 systems; only needed for `--ui`)
+- Microsoft Edge WebView2 Runtime (already installed on most Windows 10/11 systems; only needed for `--ui`)
 
 ```powershell
 git clone https://github.com/Mekotofeuka/TaskbarFlow.git
@@ -108,13 +110,16 @@ All settings live in `config.toml` next to `TaskbarFlow.exe`.
 
 ## Project structure
 
-- `src/main.rs`: CLI entry point (`--daemon`, `--ui`, `--stop`), Per-Monitor V2 DPI setup, panic restore hook.
+- `src/main.rs`: entry point (`--daemon`, `--ui`, `--stop`, headless CLI), Per-Monitor V2 DPI setup, panic restore hook.
+- `src/os_compat.rs`: one-time Windows 10 / Windows 11 detection cached in `os_profile.json` and native Win11 `TaskbarAl` alignment bridge.
+- `src/modules.rs`: zero-overhead module dispatcher — disabled modules spawn zero threads, zero OS hooks, and zero overlay windows, with live hot-toggle.
+- `src/cli.rs`: headless CLI & JSON control interface (`--status`, `--schema`, `--get`, `--set`, `--recheck-os`, `--help`).
 - `src/engine.rs`: taskbar discovery, UI Automation bounds tracking, centering animation loop, and policy sync.
 - `src/liquid_glass.rs`: layered optical glass backdrop renderer, wallpaper/window sampling, and SDF pill geometry.
 - `src/tray_mirror.rs`: dedicated `GetMessageW` thread mirroring `TrayNotifyWnd` with zero-warp click routing, hover highlights, Z-order guard, and secondary-monitor popup placement.
-- `src/hook_bridge.rs` + `hook/src/lib.rs`: lock-free double-buffered IPC and `TaskbarFlowHook.dll` IAT hook for `explorer.exe`.
+- `src/hook_bridge.rs` + `hook/src/lib.rs`: lock-free double-buffered IPC and `TaskbarFlowHook.dll` IAT hook for `explorer.exe` (with Win11 safety guard).
 - `src/display_mgr.rs`: Win32 DisplayConfig, DXGI GPU query, DPI scaling, HDR toggle, and gamma-ramp Night Light.
-- `src/ipc_tray.rs`, `src/ui.rs`, `ui/index.html`: single-instance daemon IPC, tray icon, and WebView2 Studio UI.
+- `src/ipc_tray.rs`, `src/ui.rs`, `ui/index.html`: single-instance daemon IPC, kernel-level live `config.toml` watcher, tray icon, and WebView2 Studio UI.
 
 ## License
 
@@ -133,3 +138,123 @@ TaskbarFlow is free and open-source. If it saves you time, you can star the repo
 | TON (GRAM) | `UQBGHDKNsBj8nJODoEK5Pi993gU940BnNW9tvXIA15lzg22h` |
 | BTC | `bc1qsrpd79gtc0ttkcxyapg5ue4x60qfm9rd54g9sc` |
 | SOL (SPL) | `J2fdY6G4JimD2fEA685Upt4riTTJtPMfXfLBLc7H3zas` |
+
+---
+
+## AI Assistants & Headless CLI Guide
+
+TaskbarFlow is designed to be **100% controllable without a mouse, GUI, or screenshots**. Any AI assistant, script, or automation tool can install, inspect, configure, toggle modules on the fly, and verify live state using plain CLI commands and JSON output.
+
+### Recommended 4-step workflow for AI agents
+
+1. **Inspect current state (OS, daemon, monitors, active modules):**
+   ```powershell
+   .\TaskbarFlow.exe --status --json
+   ```
+2. **Discover every available setting, allowed value, numeric range, default, and module:**
+   ```powershell
+   .\TaskbarFlow.exe --schema --json
+   ```
+3. **Apply one or more settings live (validated, saved atomically to `config.toml`, applied to running daemon immediately):**
+   ```powershell
+   .\TaskbarFlow.exe --set taskbar_style=liquid_glass mirror_tray_to_secondary=true --json
+   ```
+4. **Verify applied values:**
+   ```powershell
+   .\TaskbarFlow.exe --get taskbar_style --json
+   ```
+
+### Full CLI command reference
+
+| Command | Description |
+| --- | --- |
+| `TaskbarFlow.exe --help` | Print concise usage help and examples. |
+| `TaskbarFlow.exe --version [--json]` | Show version and cached Windows 10/11 profile. |
+| `TaskbarFlow.exe --status [--json]` | Live snapshot: OS build & XAML status (from `os_profile.json`), daemon running/PID/RAM, hook status, connected monitors, and all modules (`enabled` + `running`). |
+| `TaskbarFlow.exe --schema [--json]` | Complete machine-readable catalog of every `config.toml` key (`key`, `value_type`, `module`, `default`, `min`, `max`, `allowed`, `description_en`, `description_ru`) plus CLI commands and module list. |
+| `TaskbarFlow.exe --get [key] [--json]` | Read a single setting or the entire `config.toml`. Unknown keys exit with code `2` and return a closest-key suggestion. |
+| `TaskbarFlow.exe --set k=v [k2=v2 ...] [--json]` | Strictly validate and apply one or more settings. Saves `config.toml` atomically and pushes live updates to the running daemon over IPC. Invalid keys or out-of-range values exit with code `2` without modifying `config.toml`. |
+| `TaskbarFlow.exe --recheck-os [--json]` | Force re-detection of Windows 10 / Windows 11 and rewrite `os_profile.json` (normally cached once on first launch). |
+| `TaskbarFlow.exe --open-flyout <kind>` | Open or close a flyout (`volume`, `clock`, `network`, `start`, `language`, `tray_overflow`, `previews`, `close`). |
+| `TaskbarFlow.exe --daemon` | Start only the background daemon (no WebView2 UI window). |
+| `TaskbarFlow.exe --ui` | Open the Settings Studio UI window for the running daemon. |
+| `TaskbarFlow.exe --stop` | Stop the daemon cleanly and restore native Windows taskbar state. |
+
+### Zero-overhead modular architecture
+
+Every optional module can be toggled at runtime via `--set` or by editing `config.toml`. When a module is disabled (`false` or `paused=true`), TaskbarFlow shuts down its background threads, unhooks its OS listeners, and frees its overlay surfaces (**0 threads, 0 hooks, 0 idle wakeups**):
+
+| Module ID | Controlling keys | Behavior when disabled |
+| --- | --- | --- |
+| `centering` | `dont_center` | Leaves icons in default position (on Win11 XAML uses native `TaskbarAl`). |
+| `styling` | `taskbar_style=default` | Restores native taskbar composition and detaches Explorer hook if unused. |
+| `liquid_glass` | `taskbar_style` (`liquid_glass`) | Destroys optical glass overlay windows and frees DIB buffers. |
+| `tray_mirror` | `mirror_tray_to_secondary=false` | Terminates `tf-tray-mirror` thread and destroys secondary mirror windows. |
+| `flyout_*` (all 7) | `flyout_start`, `flyout_volume`, `flyout_clock`, `flyout_network`, `flyout_tray_overflow`, `flyout_language`, `flyout_previews` | When all 7 are `false`, terminates all flyout UI/hook/search/watchdog threads and unhooks mouse/keyboard hooks completely. |
+| `night_light` | `night_light_enabled=false` | Restores default display gamma ramp. |
+
+### Direct `config.toml` editing (live auto-reload)
+
+Agents can also edit `config.toml` directly next to `TaskbarFlow.exe`. The running daemon watches the folder via kernel-level directory change notifications (**0% idle CPU, 0 polling**) and reloads valid changes automatically within ~120 ms without restarting.
+
+### Example JSON outputs
+
+**`TaskbarFlow.exe --status --json`**
+```json
+{
+  "name": "TaskbarFlow",
+  "version": "1.4.3",
+  "daemon_running": true,
+  "daemon_pid": 12480,
+  "daemon_ram_kb": 7420,
+  "paused": false,
+  "hook_status": "active",
+  "os": {
+    "schema_version": 1,
+    "major": 10,
+    "minor": 0,
+    "build": 19045,
+    "is_windows_11": false,
+    "is_win11_xaml_taskbar": false,
+    "os_label": "Windows 10 (build 19045)"
+  },
+  "config_path": "C:\\Apps\\TaskbarFlow\\config.toml",
+  "os_profile_path": "C:\\Apps\\TaskbarFlow\\os_profile.json",
+  "monitors": [
+    {
+      "name": "\\\\.\\DISPLAY1",
+      "is_primary": true,
+      "orientation": "horizontal",
+      "screen_width": 1920,
+      "screen_height": 1080,
+      "current_pos": 540
+    }
+  ],
+  "active_modules": ["centering", "styling", "liquid_glass", "tray_mirror", "flyout_start", "flyout_volume"]
+}
+```
+
+**`TaskbarFlow.exe --set taskbar_style=liquid_glass glass_fps=0 --json`**
+```json
+{
+  "ok": true,
+  "saved": "C:\\Apps\\TaskbarFlow\\config.toml",
+  "applied_live": true,
+  "changes": {
+    "taskbar_style": "liquid_glass",
+    "glass_fps": 0
+  }
+}
+```
+
+### Value formats for `--set`
+
+- **Booleans:** `true` / `false` (also accepts `1`/`0`, `on`/`off`, `yes`/`no`)
+- **Taskbar styles (`taskbar_style`, `maximized_style`):** `default`, `transparent`, `blur`, `acrylic`, `transparent_gradient`, `opaque`, `liquid_glass`
+- **RGBA color (`style_color`):** `r,g,b,a` (0..255) or hex `#RRGGBB` / `#RRGGBBAA`
+- **Integer lists (`skip_resolutions`):** comma-separated widths such as `1920,2560` or `""` to clear
+- **Custom animation curve (`custom_curve`):** JSON array of `[x,y]` points, e.g. `[[0.25,0.1],[0.75,0.9]]`
+- **Safe detached daemon launch (PowerShell, without stealing focus or blocking parent shell):**
+  ```powershell
+  Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '"C:\Apps\TaskbarFlow\TaskbarFlow.exe" --daemon' }
+  ```

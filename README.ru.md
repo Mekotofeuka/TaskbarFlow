@@ -2,17 +2,19 @@
 
 # TaskbarFlow
 
-**Лёгкий движок на Rust для Windows 10: центрирование панели задач, стили без мерцания, Liquid Glass, кликабельное зеркало трея на доп. мониторах и управление экранами.**
+**Лёгкий движок на Rust для Windows 10 и Windows 11: центрирование панели задач, стили без мерцания, Liquid Glass, кликабельное зеркало трея на доп. мониторах и управление экранами.**
 
 [English](README.md) | Русский
 
 [![Последний релиз](https://img.shields.io/github/v/release/Mekotofeuka/TaskbarFlow?style=flat-square&color=6366F1&label=Release)](https://github.com/Mekotofeuka/TaskbarFlow/releases/latest)
-[![Платформа](https://img.shields.io/badge/Windows-10%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Mekotofeuka/TaskbarFlow)
+[![Платформа](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Mekotofeuka/TaskbarFlow)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=black)](https://www.rust-lang.org/)
 [![Память](https://img.shields.io/badge/RAM-~2.3%20%D0%9C%D0%91-2EA043?style=flat-square)](#замеры-потребления-ресурсов)
 [![Лицензия](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
 </div>
+
+> **Для ИИ-помощников и автоматизации (без мышки и скриншотов):** подробная инструкция находится в разделе [Управление через консоль для ИИ-помощников](#управление-через-консоль-для-ии-помощников) внизу документа.
 
 ![TaskbarFlow Studio в тёмной теме на русском языке с предпросмотром Liquid Glass](docs/images/studio-dark-ru.png)
 
@@ -73,7 +75,7 @@ TaskbarFlow написан на чистом Rust без Electron и .NET. Он 
 
 ### Сборка из исходников
 
-Понадобятся Windows 10 (x64), тулчейн Rust (`x86_64-pc-windows-msvc`, edition 2024) и WebView2 Runtime (обычно уже есть в системе; нужен только для окна `--ui`).
+Понадобятся Windows 10 или Windows 11 (x64), тулчейн Rust (`x86_64-pc-windows-msvc`, edition 2024) и WebView2 Runtime (обычно уже есть в системе; нужен только для окна `--ui`).
 
 ```powershell
 git clone https://github.com/Mekotofeuka/TaskbarFlow.git
@@ -98,13 +100,16 @@ cargo build --release --workspace
 
 ## Устройство проекта
 
-- `src/main.rs` — точка входа (`--daemon`, `--ui`, `--stop`), Per-Monitor V2 DPI и восстановление панели при аварийном выходе.
+- `src/main.rs` — точка входа (`--daemon`, `--ui`, `--stop`, консольные команды), Per-Monitor V2 DPI и восстановление панели при аварийном выходе.
+- `src/os_compat.rs` — разовая проверка версии Windows 10 / Windows 11 с сохранением в `os_profile.json` и родное переключение позиции панели на Win11.
+- `src/modules.rs` — диспетчер модулей с нулевой нагрузкой при выключении: выключенный блок не запускает потоки, не держит системных подписок и не занимает память; включение/выключение работает на лету.
+- `src/cli.rs` — консольное управление и JSON-интерфейс для ИИ и скриптов (`--status`, `--schema`, `--get`, `--set`, `--recheck-os`, `--help`).
 - `src/engine.rs` — поиск панелей задач, расчёт границ иконок через UI Automation, цикл анимации и синхронизация политики хука.
 - `src/liquid_glass.rs` — рендер оптического стекла, захват фона и сглаженная геометрия капсул.
 - `src/tray_mirror.rs` — отдельный поток `GetMessageW` для зеркала трея: проброс кликов без сдвига мыши, подсветка слотов при наведении, удержание Z-порядка и перенос всплывающих окон на второй монитор.
-- `src/hook_bridge.rs` и `hook/src/lib.rs` — lock-free IPC с двойной буферизацией и IAT-хук `TaskbarFlowHook.dll` для `explorer.exe`.
+- `src/hook_bridge.rs` и `hook/src/lib.rs` — lock-free IPC с двойной буферизацией и IAT-хук `TaskbarFlowHook.dll` для `explorer.exe` (с защитой для Windows 11).
 - `src/display_mgr.rs` — Win32 DisplayConfig, опрос GPU через DXGI, масштаб DPI, HDR и гамма-рампа Ночного света.
-- `src/ipc_tray.rs`, `src/ui.rs`, `ui/index.html` — IPC единственного экземпляра, иконка в трее и интерфейс Studio UI.
+- `src/ipc_tray.rs`, `src/ui.rs`, `ui/index.html` — IPC единственного экземпляра, тихий системный наблюдатель `config.toml`, иконка в трее и интерфейс Studio UI.
 
 ## Лицензия
 
@@ -123,3 +128,123 @@ TaskbarFlow бесплатный и с открытым кодом. Если п�
 | TON (GRAM) | `UQBGHDKNsBj8nJODoEK5Pi993gU940BnNW9tvXIA15lzg22h` |
 | BTC | `bc1qsrpd79gtc0ttkcxyapg5ue4x60qfm9rd54g9sc` |
 | SOL (SPL) | `J2fdY6G4JimD2fEA685Upt4riTTJtPMfXfLBLc7H3zas` |
+
+---
+
+## Управление через консоль для ИИ-помощников
+
+TaskbarFlow полностью управляется **без мышки, окна настроек и скриншотов**. Любая нейросеть или скрипт может установить программу, узнать текущее состояние, получить полный список всех настроек с допустимыми значениями, включить или выключить любые модули на лету и проверить результат.
+
+### Простой порядок работы за 4 команды
+
+1. **Проверить состояние (версия Windows 10/11, запущен ли демон, мониторы, активные модули):**
+   ```powershell
+   .\TaskbarFlow.exe --status --json
+   ```
+2. **Получить полный каталог всех настроек (имя, тип, диапазон, допустимые значения, модуль, описание на EN/RU):**
+   ```powershell
+   .\TaskbarFlow.exe --schema --json
+   ```
+3. **Изменить одну или несколько настроек на лету (проверка значений + сохранение в `config.toml` + мгновенное применение в работающем демоне):**
+   ```powershell
+   .\TaskbarFlow.exe --set taskbar_style=liquid_glass mirror_tray_to_secondary=true --json
+   ```
+4. **Прочитать и перепроверить настройку:**
+   ```powershell
+   .\TaskbarFlow.exe --get taskbar_style --json
+   ```
+
+### Все консольные команды
+
+| Команда | Что делает |
+| --- | --- |
+| `TaskbarFlow.exe --help` | Краткая справка и примеры команд. |
+| `TaskbarFlow.exe --version [--json]` | Версия программы и закэшированная версия Windows 10/11. |
+| `TaskbarFlow.exe --status [--json]` | Текущее состояние: версия Windows из `os_profile.json`, запущен ли демон (PID и RAM), статус хука, список мониторов и всех модулей (`enabled` / `running`). |
+| `TaskbarFlow.exe --schema [--json]` | Полная машиночитаемая схема всех параметров `config.toml` (`key`, `value_type`, `module`, `default`, `min`, `max`, `allowed`, `description_en`, `description_ru`), список команд и модулей. |
+| `TaskbarFlow.exe --get [ключ] [--json]` | Прочитать один параметр или весь `config.toml`. При опечатке в имени ключа возвращает код возврата `2` и подсказку ближайшего имени. |
+| `TaskbarFlow.exe --set к=з [к2=з2 ...] [--json]` | Проверить значения, атомарно сохранить `config.toml` и сразу применить настройки в работающем демоне. При ошибке в ключе или диапазоне ничего не портит и возвращает код `2`. |
+| `TaskbarFlow.exe --recheck-os [--json]` | Принудительно перепроверить версию Windows 10/11 и обновить файл `os_profile.json` (в обычной работе проверка идёт только 1 раз при первом запуске). |
+| `TaskbarFlow.exe --open-flyout <имя>` | Открыть или закрыть всплывающее окно (`volume`, `clock`, `network`, `start`, `language`, `tray_overflow`, `previews`, `close`). |
+| `TaskbarFlow.exe --daemon` | Запустить только фоновый движок без окна настроек. |
+| `TaskbarFlow.exe --ui` | Открыть окно настроек Studio UI для уже работающего движка. |
+| `TaskbarFlow.exe --stop` | Корректно остановить движок и вернуть стандартную панель Windows. |
+
+### Модули и нулевая нагрузка при выключении
+
+Каждый модуль можно включать и выключать на лету через `--set` или правкой `config.toml`. Выключенный блок полностью завершает свои фоновые потоки, снимает системные подписки и освобождает окна (**0 потоков, 0 подписок, 0 пробуждений в простое**):
+
+| Модуль | Ключи управления | Что происходит при выключении |
+| --- | --- | --- |
+| `centering` | `dont_center` | Возвращает стандартную позицию иконок (на Windows 11 использует системную настройку `TaskbarAl`). |
+| `styling` | `taskbar_style=default` | Возвращает стандартный вид панели и отключает хук Проводника, если он больше никому не нужен. |
+| `liquid_glass` | `taskbar_style` (`liquid_glass`) | Удаляет стеклянные слои и освобождает графические буферы. |
+| `tray_mirror` | `mirror_tray_to_secondary=false` | Полностью останавливает поток зеркала трея и закрывает окна на доп. мониторах. |
+| `flyout_*` (все 7) | `flyout_start`, `flyout_volume`, `flyout_clock`, `flyout_network`, `flyout_tray_overflow`, `flyout_language`, `flyout_previews` | Если выключены все 7 — полностью закрываются все фоновые потоки всплывающих окон, поиска и перехвата кликов. |
+| `night_light` | `night_light_enabled=false` | Сбрасывает цветовую гамму мониторов в стандарт. |
+
+### Прямое редактирование `config.toml` (автоподхват на лету)
+
+ИИ-помощник или пользователь может отредактировать файл `config.toml` рядом с `TaskbarFlow.exe` напрямую. Работающий демон отслеживает изменения папки через системное уведомление ядра Windows (**0% CPU в простое, без опроса по таймеру**) и сам применяет новые настройки за ~120 мс без перезапуска.
+
+### Примеры JSON-ответов
+
+**`TaskbarFlow.exe --status --json`**
+```json
+{
+  "name": "TaskbarFlow",
+  "version": "1.4.3",
+  "daemon_running": true,
+  "daemon_pid": 12480,
+  "daemon_ram_kb": 7420,
+  "paused": false,
+  "hook_status": "active",
+  "os": {
+    "schema_version": 1,
+    "major": 10,
+    "minor": 0,
+    "build": 19045,
+    "is_windows_11": false,
+    "is_win11_xaml_taskbar": false,
+    "os_label": "Windows 10 (build 19045)"
+  },
+  "config_path": "C:\\Apps\\TaskbarFlow\\config.toml",
+  "os_profile_path": "C:\\Apps\\TaskbarFlow\\os_profile.json",
+  "monitors": [
+    {
+      "name": "\\\\.\\DISPLAY1",
+      "is_primary": true,
+      "orientation": "horizontal",
+      "screen_width": 1920,
+      "screen_height": 1080,
+      "current_pos": 540
+    }
+  ],
+  "active_modules": ["centering", "styling", "liquid_glass", "tray_mirror", "flyout_start", "flyout_volume"]
+}
+```
+
+**`TaskbarFlow.exe --set taskbar_style=liquid_glass glass_fps=0 --json`**
+```json
+{
+  "ok": true,
+  "saved": "C:\\Apps\\TaskbarFlow\\config.toml",
+  "applied_live": true,
+  "changes": {
+    "taskbar_style": "liquid_glass",
+    "glass_fps": 0
+  }
+}
+```
+
+### Формат значений для `--set`
+
+- **Логические флаги:** `true` / `false` (также понимает `1`/`0`, `on`/`off`, `yes`/`no`)
+- **Стили панели (`taskbar_style`, `maximized_style`):** `default`, `transparent`, `blur`, `acrylic`, `transparent_gradient`, `opaque`, `liquid_glass`
+- **Цвет (`style_color`):** `r,g,b,a` (0..255) или `#RRGGBB` / `#RRGGBBAA`
+- **Список ширин (`skip_resolutions`):** через запятую (`1920,2560`) или пустая строка `""` для очистки
+- **Кривая анимации (`custom_curve`):** JSON-массив точек `[[0.25,0.1],[0.75,0.9]]`
+- **Безопасный фоновый запуск демона (PowerShell, без перехвата фокуса и зависания консоли):**
+  ```powershell
+  Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '"C:\Apps\TaskbarFlow\TaskbarFlow.exe" --daemon' }
+  ```

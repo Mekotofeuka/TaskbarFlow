@@ -957,6 +957,9 @@ pub fn pulse_overflow_heartbeat() {
 /// Pings `NotifyIconOverflowWindow` so a newly attached `TaskbarFlowHook.dll` applies cloak immediately
 /// on startup or after an Explorer restart (no-op when overflow suppression is disabled).
 pub fn resync_native_overflow_cloak() {
+    if crate::os_compat::is_win11_xaml_cached() {
+        return;
+    }
     let Some(ptr) = tray_pref_shm() else {
         return;
     };
@@ -982,6 +985,9 @@ pub fn resync_native_overflow_cloak() {
 /// Toggles in-process `DWMWA_CLOAK` + `WS_EX_TRANSPARENT` on Explorer's native `NotifyIconOverflowWindow`
 /// so the gray system tray popup never flashes while our Liquid Glass tray overflow is enabled.
 pub fn set_native_overflow_cloaked(cloak: bool) {
+    if cloak && crate::os_compat::is_win11_xaml_cached() {
+        return;
+    }
     if let Some(ptr) = tray_pref_shm() {
         let now = unsafe { GetTickCount64() };
         unsafe {

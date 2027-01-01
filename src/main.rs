@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod cli;
 mod config;
 mod display_mgr;
 mod easings;
@@ -9,6 +10,8 @@ mod flyouts;
 mod hook_bridge;
 mod ipc_tray;
 mod liquid_glass;
+mod modules;
+mod os_compat;
 mod scheduler;
 mod tray_mirror;
 mod ui;
@@ -52,6 +55,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let config_path = Config::config_path();
 
+    if let Some(exit_code) = cli::try_handle_cli(&args, &config_path) {
+        std::process::exit(exit_code);
+    }
+
     if args.iter().any(|a| a == "--stop" || a == "-stop") {
         let _ = ipc_tray::send_ipc(&IpcRequest::StopDaemon);
         return;
@@ -82,11 +89,13 @@ fn main() {
         let _ = cfg.save(&config_path);
     }
 
+    let os_profile = os_compat::OsProfile::load_or_detect(&config_path, false);
+
     if daemon_only {
-        let _ = ipc_tray::run_daemon(cfg, config_path, false);
+        let _ = ipc_tray::run_daemon(cfg, config_path, os_profile, false);
     } else if ipc_tray::find_daemon_hwnd().is_some() {
         let _ = ui::run_ui(config_path);
     } else {
-        let _ = ipc_tray::run_daemon(cfg, config_path, true);
+        let _ = ipc_tray::run_daemon(cfg, config_path, os_profile, true);
     }
 }

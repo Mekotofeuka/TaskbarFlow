@@ -1,0 +1,903 @@
+use crate::config::{Config, RgbaColor, TaskbarStyleMode, UiTheme};
+use crate::ipc_tray::{self, IpcRequest};
+use crate::modules;
+use crate::os_compat::OsProfile;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::Path;
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Attaches to the parent console only when stdout is NOT already redirected to a pipe/file/console.
+/// Keeps piped output (`$(...)`, `> out.json`, agent tool capture) 100% intact for windows-subsystem binaries.
+pub fn attach_console_if_needed() {
+    // SAFETY: Standard Win32 console handle inspection; AttachConsole is safe and idempotent.
+    unsafe {
+        let already_bound = GetStdHandle(STD_OUTPUT_HANDLE)
+            .ok()
+            .is_some_and(|h| !h.is_invalid() && GetFileType(h) != FILE_TYPE_UNKNOWN);
+        if !already_bound {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+/// Handles headless CLI commands (`--help`, `--version`, `--status`, `--schema`, `--get`, `--set`, `--recheck-os`).
+/// Returns `Some(exit_code)` if a CLI command was handled, or `None` to continue normal daemon/UI launch.
+pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
+    let first = args.first()?.as_str();
+    let is_cli = matches!(
+        first,
+        "--help"
+            | "-h"
+            | "help"
+            | "--version"
+            | "-V"
+            | "--status"
+            | "--schema"
+            | "--get"
+            | "--set"
+            | "--recheck-os"
+    );
+    if !is_cli {
+        return None;
+    }
+
+    attach_console_if_needed();
+    let wants_json = args.iter().any(|a| a == "--json");
+    let code = match first {
+        "--help" | "-h" | "help" => {
+            print_help();
+            0
+        }
+        "--version" | "-V" => {
+            let os = OsProfile::load_or_detect(config_path, false);
+            if wants_json {
+                print_json(&json!({
+                    "name": "TaskbarFlow",
+                    "version": APP_VERSION,
+                    "os": os,
+                }));
+            } else {
+                println!("TaskbarFlow {APP_VERSION} ({})", os.os_label);
+            }
+            0
+        }
+        "--recheck-os" => {
+            let os = OsProfile::load_or_detect(config_path, true);
+            let profile_path = OsProfile::profile_path(config_path);
+            if wants_json {
+                print_json(&json!({
+                    "ok": true,
+                    "os": os,
+                    "os_profile_path": profile_path.to_string_lossy(),
+                }));
+            } else {
+                println!("OS detected and cached: {}", os.os_label);
+                println!("Saved to: {}", profile_path.display());
+            }
+            0
+        }
+        "--status" => handle_status(config_path, wants_json),
+        "--schema" => handle_schema(wants_json),
+        "--get" => handle_get(args, config_path, wants_json),
+        "--set" => handle_set(args, config_path, wants_json),
+        _ => 0,
+    };
+
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    Some(code)
+}
+
+fn print_json<T: Serialize>(val: &T) {
+    if let Ok(s) = serde_json::to_string_pretty(val) {
+        println!("{s}");
+    }
+}
+
+fn print_help() {
+    println!(
+        r#"TaskbarFlow {APP_VERSION} — Native Windows 10/11 taskbar engine (GUI + headless CLI)
+
+USAGE:
+  TaskbarFlow.exe                     Start daemon and open Settings Studio UI
+  TaskbarFlow.exe --daemon            Start background daemon silently (no UI window)
+  TaskbarFlow.exe --ui                Open Settings Studio UI for the running daemon
+  TaskbarFlow.exe --stop              Stop daemon and restore native Windows taskbar
+
+HEADLESS / AI AUTOMATION COMMANDS (no mouse or screenshots needed):
+  TaskbarFlow.exe --status [--json]          Show OS cache, daemon PID, monitors, active modules
+  TaskbarFlow.exe --schema [--json]          List every config key, type, range, default, module
+  TaskbarFlow.exe --get [key] [--json]       Read one setting or the entire config.toml
+  TaskbarFlow.exe --set k=v [k2=v2] [--json] Validate, save config.toml, and apply live to daemon
+  TaskbarFlow.exe --recheck-os [--json]      Re-detect Windows 10/11 version and refresh os_profile.json
+  TaskbarFlow.exe --open-flyout <kind>       Open/close flyout (volume|clock|network|start|language|tray_overflow|close)
+  TaskbarFlow.exe --version [--json]         Print TaskbarFlow version and cached OS info
+  TaskbarFlow.exe --help                     Show this help message
+
+EXAMPLES:
+  TaskbarFlow.exe --status --json
+  TaskbarFlow.exe --schema --json
+  TaskbarFlow.exe --get taskbar_style --json
+  TaskbarFlow.exe --set taskbar_style=liquid_glass mirror_tray_to_secondary=true --json
+  TaskbarFlow.exe --set flyout_start=false flyout_previews=false --json
+
+LIVE CONFIG WATCH:
+  Editing and saving config.toml directly is auto-detected by the running daemon with zero polling overhead."#
+    );
+}
+
+fn handle_status(config_path: &Path, wants_json: bool) -> i32 {
+    let os = OsProfile::load_or_detect(config_path, false);
+    let profile_path = OsProfile::profile_path(config_path);
+    let cfg = Config::load_or_default(config_path);
+    let daemon_running = ipc_tray::find_daemon_hwnd().is_some();
+
+    let telemetry = if daemon_running {
+        let _ = ipc_tray::send_ipc(&IpcRequest::FlushTelemetry);
+        Some(ipc_tray::read_telemetry_snapshot())
+    } else {
+        None
+    };
+
+    let mods = modules::describe_modules(&cfg, daemon_running);
+    let active_modules: Vec<&str> = mods
+        .iter()
+        .filter(|m| m.running)
+        .map(|m| m.id.as_str())
+        .collect();
+
+    if wants_json {
+        let payload = json!({
+            "name": "TaskbarFlow",
+            "version": APP_VERSION,
+            "daemon_running": daemon_running,
+            "daemon_pid": telemetry.as_ref().map(|t| t.daemon_pid),
+            "daemon_ram_kb": telemetry.as_ref().map(|t| t.daemon_ram_kb),
+            "paused": cfg.paused,
+            "hook_status": telemetry.as_ref().map(|t| t.hook_status.as_str()).unwrap_or("stopped"),
+            "os": os,
+            "config_path": config_path.to_string_lossy(),
+            "os_profile_path": profile_path.to_string_lossy(),
+            "monitors": telemetry.as_ref().map(|t| &t.monitors).cloned().unwrap_or_default(),
+            "active_modules": active_modules,
+            "modules": mods,
+        });
+        print_json(&payload);
+    } else {
+        println!("TaskbarFlow {APP_VERSION}");
+        println!("OS:      {} (cached)", os.os_label);
+        if let Some(t) = &telemetry {
+            println!(
+                "Daemon:  running (PID {}, {:.1} MB RAM, hook: {}, paused: {})",
+                t.daemon_pid,
+                t.daemon_ram_kb as f64 / 1024.0,
+                t.hook_status,
+                cfg.paused
+            );
+            println!("Monitors: {}", t.monitors.len());
+            for m in &t.monitors {
+                println!(
+                    "  - {} [{}] {}x{} ({}, pos={})",
+                    m.name,
+                    if m.is_primary { "primary" } else { "secondary" },
+                    m.screen_width,
+                    m.screen_height,
+                    m.orientation,
+                    m.current_pos
+                );
+            }
+        } else {
+            println!("Daemon:  stopped");
+        }
+        println!("Config:  {}", config_path.display());
+        println!(
+            "Active modules ({}): {}",
+            active_modules.len(),
+            if active_modules.is_empty() {
+                "none".to_string()
+            } else {
+                active_modules.join(", ")
+            }
+        );
+    }
+    0
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigFieldSpec {
+    pub key: &'static str,
+    pub value_type: &'static str,
+    pub module: &'static str,
+    pub default: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<Vec<&'static str>>,
+    pub description_en: &'static str,
+    pub description_ru: &'static str,
+}
+
+pub fn config_schema() -> Vec<ConfigFieldSpec> {
+    let d = Config::default();
+    let styles = Some(vec![
+        "default",
+        "transparent",
+        "blur",
+        "acrylic",
+        "transparent_gradient",
+        "opaque",
+        "liquid_glass",
+    ]);
+
+    vec![
+        spec("paused", "bool", "core", json!(d.paused), None, None, None,
+            "Pause all styling, centering, and flyout modules",
+            "Приостановить все модули и вернуть стандартную панель"),
+        spec("dont_center", "bool", "centering", json!(d.dont_center), None, None, None,
+            "Keep taskbar icons aligned left (uses native TaskbarAl on Win11 XAML)",
+            "Оставить иконки слева (на Win11 переключает системную настройку)"),
+        spec("center_primary_only", "bool", "centering", json!(d.center_primary_only), None, None, None,
+            "Center icons only on the primary monitor",
+            "Центрировать иконки только на основном мониторе"),
+        spec("center_secondary_only", "bool", "centering", json!(d.center_secondary_only), None, None, None,
+            "Center icons only on secondary monitors",
+            "Центрировать иконки только на дополнительных мониторах"),
+        spec("center_in_between", "bool", "centering", json!(d.center_in_between), None, None, None,
+            "Center icons in remaining free space between Start and tray",
+            "Центрировать между Пуском и треем, а не по центру экрана"),
+        spec("primary_offset", "i32", "centering", json!(d.primary_offset), Some(-1500), Some(1500), None,
+            "Horizontal/vertical pixel offset for primary taskbar",
+            "Смещение иконок в пикселях на основном мониторе"),
+        spec("secondary_offset", "i32", "centering", json!(d.secondary_offset), Some(-1500), Some(1500), None,
+            "Horizontal/vertical pixel offset for secondary taskbars",
+            "Смещение иконок в пикселях на доп. мониторах"),
+        spec("revert_beyond_tray", "bool", "centering", json!(d.revert_beyond_tray), None, None, None,
+            "Revert icons left if they would collide with the system tray",
+            "Возвращать иконки влево при нехватке места до трея"),
+        spec("fix_toolbars_on_tray_change", "bool", "centering", json!(d.fix_toolbars_on_tray_change), None, None, None,
+            "Recalculate layout immediately when tray width changes",
+            "Пересчитывать позицию сразу при изменении ширины трея"),
+        spec("animation_style", "string", "centering", json!(d.animation_style), None, None, None,
+            "Easing preset name (e.g. cubiceaseinout, none, custom)",
+            "Стиль плавной анимации (например cubiceaseinout, none, custom)"),
+        spec("animation_speed_ms", "u32", "centering", json!(d.animation_speed_ms), Some(1), Some(3000), None,
+            "Centering animation duration in milliseconds",
+            "Длительность анимации перемещения иконок (мс)"),
+        spec("on_battery_animation_style", "string", "centering", json!(d.on_battery_animation_style), None, None, None,
+            "Easing preset name while running on battery",
+            "Стиль анимации при работе от батареи"),
+        spec("custom_curve", "curve", "centering", json!(d.custom_curve), None, None, None,
+            "Custom Catmull-Rom control points as JSON [[x,y],...]",
+            "Пользовательская кривая анимации в формате JSON [[x,y],...]"),
+        spec("refresh_rate_ms", "u32", "core", json!(d.refresh_rate_ms), Some(50), Some(2000), None,
+            "Base layout refresh cadence on AC power (ms)",
+            "Базовый интервал проверки от сети (мс)"),
+        spec("on_battery_refresh_ms", "u32", "core", json!(d.on_battery_refresh_ms), Some(50), Some(4000), None,
+            "Base layout refresh cadence on battery (ms)",
+            "Базовый интервал проверки от батареи (мс)"),
+        spec("taskbar_style", "enum", "styling", json!(d.taskbar_style), None, None, styles.clone(),
+            "Main taskbar material style",
+            "Основной стиль/материал панели задач"),
+        spec("style_color", "rgba", "styling", json!(d.style_color), None, None, None,
+            "Tint/solid RGBA color as r,g,b,a or #RRGGBB/#RRGGBBAA",
+            "Цвет заливки/тинта (r,g,b,a или #RRGGBB/#RRGGBBAA)"),
+        spec("default_style_on_maximized", "bool", "styling", json!(d.default_style_on_maximized), None, None, None,
+            "Switch taskbar style when a window is maximized on that monitor",
+            "Менять стиль панели при развёрнутом окне на мониторе"),
+        spec("maximized_style", "enum", "styling", json!(d.maximized_style), None, None, styles,
+            "Taskbar style used while a window is maximized",
+            "Стиль панели при развёрнутом окне"),
+        spec("primary_opacity", "u8", "styling", json!(d.primary_opacity), Some(10), Some(100), None,
+            "Overall primary taskbar opacity (10..100%)",
+            "Прозрачность основной панели задач (10..100%)"),
+        spec("secondary_opacity", "u8", "styling", json!(d.secondary_opacity), Some(10), Some(100), None,
+            "Overall secondary taskbar opacity (10..100%)",
+            "Прозрачность доп. панелей задач (10..100%)"),
+        spec("taskbar_rounding", "i32", "styling", json!(d.taskbar_rounding), Some(0), Some(48), None,
+            "Taskbar corner radius in pixels (Win10 classic taskbar)",
+            "Скругление углов панели задач в пикселях"),
+        spec("taskbar_segments", "bool", "styling", json!(d.taskbar_segments), None, None, None,
+            "Split taskbar into floating Start/Apps/Tray pills",
+            "Разделять панель на отдельные плавающие капсулы"),
+        spec("glass_refraction", "u8", "liquid_glass", json!(d.glass_refraction), Some(0), Some(40), None,
+            "Liquid Glass edge optical refraction strength (0..40)",
+            "Сила оптического преломления краёв Liquid Glass (0..40)"),
+        spec("glass_dispersion", "u8", "liquid_glass", json!(d.glass_dispersion), Some(0), Some(15), None,
+            "Liquid Glass RGB chromatic dispersion (0..15)",
+            "Цветовая RGB-дисперсия краёв Liquid Glass (0..15)"),
+        spec("glass_blur", "u8", "liquid_glass", json!(d.glass_blur), Some(0), Some(12), None,
+            "Liquid Glass core blur radius (0..12)",
+            "Степень размытия фона под Liquid Glass (0..12)"),
+        spec("glass_specular", "u8", "liquid_glass", json!(d.glass_specular), Some(0), Some(100), None,
+            "Liquid Glass specular edge highlight intensity (0..100)",
+            "Яркость блика на кромке Liquid Glass (0..100)"),
+        spec("glass_fps", "u32", "liquid_glass", json!(d.glass_fps), Some(0), Some(360), None,
+            "Liquid Glass backdrop refresh mode: 0=Eco, 1=Static, or 5..360 FPS",
+            "Частота обновления стекла: 0=Эко, 1=Статика или 5..360 FPS"),
+        spec("hide_primary_start", "bool", "core", json!(d.hide_primary_start), None, None, None,
+            "Hide Start button on the primary taskbar",
+            "Скрыть кнопку Пуск на основном мониторе"),
+        spec("hide_secondary_start", "bool", "core", json!(d.hide_secondary_start), None, None, None,
+            "Hide Start button on secondary taskbars",
+            "Скрыть кнопку Пуск на доп. мониторах"),
+        spec("hide_primary_tray", "bool", "core", json!(d.hide_primary_tray), None, None, None,
+            "Hide system tray on the primary taskbar",
+            "Скрыть системный трей на основном мониторе"),
+        spec("hide_secondary_tray", "bool", "core", json!(d.hide_secondary_tray), None, None, None,
+            "Hide clock/tray area on secondary taskbars",
+            "Скрыть часы и трей на доп. мониторах"),
+        spec("mirror_tray_to_secondary", "bool", "tray_mirror", json!(d.mirror_tray_to_secondary), None, None, None,
+            "Mirror clickable primary system tray onto secondary monitors",
+            "Включить кликабельное зеркало трея на доп. мониторах"),
+        spec("pause_on_fullscreen", "bool", "core", json!(d.pause_on_fullscreen), None, None, None,
+            "Pause centering & styling on monitors showing fullscreen apps",
+            "Приостанавливать движок на мониторе с полноэкранной программой"),
+        spec("skip_resolutions", "u32_list", "centering", json!(d.skip_resolutions), None, None, None,
+            "Comma-separated monitor widths (px) excluded from centering",
+            "Список ширин экранов через запятую, где центрирование отключено"),
+        spec("show_tray_icon", "bool", "core", json!(d.show_tray_icon), None, None, None,
+            "Show TaskbarFlow icon in the Windows notification tray",
+            "Показывать значок TaskbarFlow в системном трее"),
+        spec("startup_delay_sec", "u32", "core", json!(d.startup_delay_sec), Some(0), Some(60), None,
+            "Windows logon autostart delay in seconds (0..60)",
+            "Задержка автозапуска при входе в Windows в секундах (0..60)"),
+        spec("ui_theme", "enum", "core", json!(d.ui_theme), None, None, Some(vec!["dark", "light"]),
+            "Studio UI and flyouts color theme",
+            "Тема оформления окна настроек и всплывающих окон"),
+        spec("ui_lang", "enum", "core", json!(d.ui_lang), None, None, Some(vec!["en", "ru"]),
+            "Interface language (en or ru)",
+            "Язык интерфейса (en или ru)"),
+        spec("night_light_enabled", "bool", "night_light", json!(d.night_light_enabled), None, None, None,
+            "Enable native gamma-ramp Night Light",
+            "Включить встроенный Ночной свет"),
+        spec("night_light_warmth", "u32", "night_light", json!(d.night_light_warmth), Some(0), Some(100), None,
+            "Night Light warmth level (0..100)",
+            "Тёплый оттенок Ночного света (0..100)"),
+        spec("night_light_brightness", "u32", "night_light", json!(d.night_light_brightness), Some(40), Some(100), None,
+            "Night Light software brightness (40..100%)",
+            "Яркость Ночного света (40..100%)"),
+        spec("flyout_volume", "bool", "flyout_volume", json!(d.flyout_volume), None, None, None,
+            "Enable custom Liquid Glass Volume flyout",
+            "Включить своё окно громкости"),
+        spec("flyout_clock", "bool", "flyout_clock", json!(d.flyout_clock), None, None, None,
+            "Enable custom Liquid Glass Clock & Calendar flyout",
+            "Включить свои часы и календарь"),
+        spec("flyout_network", "bool", "flyout_network", json!(d.flyout_network), None, None, None,
+            "Enable custom Liquid Glass Network flyout",
+            "Включить своё окно сети"),
+        spec("flyout_tray_overflow", "bool", "flyout_tray_overflow", json!(d.flyout_tray_overflow), None, None, None,
+            "Enable custom hidden tray icons (^) flyout",
+            "Включить свою шторку скрытых значков (^)"),
+        spec("flyout_language", "bool", "flyout_language", json!(d.flyout_language), None, None, None,
+            "Enable custom keyboard layout switcher flyout",
+            "Включить свой переключатель раскладки"),
+        spec("flyout_start", "bool", "flyout_start", json!(d.flyout_start), None, None, None,
+            "Enable custom Start menu and background file/app search",
+            "Включить свой «Пуск» и фоновый поиск"),
+        spec("flyout_previews", "bool", "flyout_previews", json!(d.flyout_previews), None, None, None,
+            "Enable custom live window hover previews",
+            "Включить свои живые превью окон при наведении"),
+        spec("flyout_rounding", "i32", "core", json!(d.flyout_rounding), Some(0), Some(32), None,
+            "Corner radius for custom flyouts in pixels (0..32)",
+            "Скругление углов всплывающих окон в пикселях (0..32)"),
+        spec("flyout_preview_delay_ms", "u32", "flyout_previews", json!(d.flyout_preview_delay_ms), Some(0), Some(1000), None,
+            "Hover delay before showing window previews (0..1000 ms)",
+            "Задержка перед показом превью окон (0..1000 мс)"),
+        spec("start_apps_view", "enum", "flyout_start", json!(d.start_apps_view), None, None,
+            Some(vec!["all", "frequent", "recent", "folders", "shortcuts", "system"]),
+            "Default app list category inside custom Start menu",
+            "Вкладка списка приложений по умолчанию в «Пуске»"),
+        spec("start_apps_sort", "enum", "flyout_start", json!(d.start_apps_sort), None, None,
+            Some(vec!["az", "za", "freq"]),
+            "Default app sort order inside custom Start menu",
+            "Сортировка приложений в «Пуске»"),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spec(
+    key: &'static str,
+    value_type: &'static str,
+    module: &'static str,
+    default: Value,
+    min: Option<i64>,
+    max: Option<i64>,
+    allowed: Option<Vec<&'static str>>,
+    description_en: &'static str,
+    description_ru: &'static str,
+) -> ConfigFieldSpec {
+    ConfigFieldSpec {
+        key,
+        value_type,
+        module,
+        default,
+        min,
+        max,
+        allowed,
+        description_en,
+        description_ru,
+    }
+}
+
+fn handle_schema(wants_json: bool) -> i32 {
+    let fields = config_schema();
+    if wants_json {
+        let payload = json!({
+            "schema_version": 1,
+            "app_version": APP_VERSION,
+            "commands": [
+                "--status [--json]",
+                "--schema [--json]",
+                "--get [key] [--json]",
+                "--set <key>=<value> [...] [--json]",
+                "--recheck-os [--json]",
+                "--open-flyout <volume|clock|network|start|language|tray_overflow|close>",
+                "--daemon",
+                "--ui",
+                "--stop",
+                "--version [--json]",
+                "--help"
+            ],
+            "fields": fields,
+            "modules": modules::describe_modules(&Config::default(), false),
+        });
+        print_json(&payload);
+    } else {
+        println!("TaskbarFlow {APP_VERSION} config schema ({} settings):", fields.len());
+        for f in &fields {
+            let constraint = if let Some(allowed) = &f.allowed {
+                format!(" [{}]", allowed.join("|"))
+            } else if let (Some(lo), Some(hi)) = (f.min, f.max) {
+                format!(" [{lo}..{hi}]")
+            } else {
+                String::new()
+            };
+            println!(
+                "  {:<30} {:<8}{} — {}",
+                f.key, f.value_type, constraint, f.description_en
+            );
+        }
+    }
+    0
+}
+
+fn handle_get(args: &[String], config_path: &Path, wants_json: bool) -> i32 {
+    let cfg = Config::load_or_default(config_path);
+    let Ok(val) = serde_json::to_value(&cfg) else {
+        return 1;
+    };
+    let Some(map) = val.as_object() else {
+        return 1;
+    };
+
+    let key = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
+
+    if let Some(k) = key {
+        if let Some(v) = map.get(k) {
+            if wants_json {
+                print_json(&json!({ "ok": true, "key": k, "value": v }));
+            } else {
+                println!("{} = {}", k, format_plain_value(v));
+            }
+            0
+        } else {
+            let hint = suggest_key(k);
+            if wants_json {
+                print_json(&json!({
+                    "ok": false,
+                    "error": format!("unknown config key '{k}'"),
+                    "suggestion": hint,
+                }));
+            } else if let Some(s) = hint {
+                eprintln!("Error: unknown config key '{k}'. Did you mean '{s}'?");
+            } else {
+                eprintln!("Error: unknown config key '{k}'. Run --schema to list all keys.");
+            }
+            2
+        }
+    } else if wants_json {
+        print_json(&val);
+        0
+    } else {
+        for (k, v) in map {
+            println!("{k} = {}", format_plain_value(v));
+        }
+        0
+    }
+}
+
+fn handle_set(args: &[String], config_path: &Path, wants_json: bool) -> i32 {
+    let pairs: Vec<&str> = args
+        .iter()
+        .skip(1)
+        .filter(|a| *a != "--set" && *a != "--json")
+        .map(String::as_str)
+        .collect();
+
+    if pairs.is_empty() {
+        let msg = "missing key=value pairs. Example: TaskbarFlow.exe --set taskbar_style=liquid_glass";
+        if wants_json {
+            print_json(&json!({ "ok": false, "error": msg }));
+        } else {
+            eprintln!("Error: {msg}");
+        }
+        return 2;
+    }
+
+    let mut cfg = Config::load_or_default(config_path);
+    let mut applied = serde_json::Map::new();
+
+    for pair in pairs {
+        let Some((key, raw_val)) = pair.split_once('=') else {
+            let msg = format!("expected key=value, got '{pair}'");
+            if wants_json {
+                print_json(&json!({ "ok": false, "error": msg }));
+            } else {
+                eprintln!("Error: {msg}");
+            }
+            return 2;
+        };
+        let key = key.trim();
+        let raw_val = raw_val.trim();
+        if let Err(err) = apply_single_setting(&mut cfg, key, raw_val) {
+            let is_unknown = config_schema().iter().all(|f| f.key != key);
+            let hint = if is_unknown { suggest_key(key) } else { None };
+            if wants_json {
+                print_json(&json!({
+                    "ok": false,
+                    "key": key,
+                    "error": err,
+                    "suggestion": hint,
+                }));
+            } else {
+                eprintln!("Error setting '{key}': {err}");
+                if let Some(s) = hint {
+                    eprintln!("Hint: did you mean '{s}'?");
+                }
+            }
+            return 2;
+        }
+        if let Ok(Value::Object(map)) = serde_json::to_value(&cfg)
+            && let Some(v) = map.get(key)
+        {
+            applied.insert(key.to_string(), v.clone());
+        }
+    }
+
+    cfg.sanitize();
+    if let Err(e) = cfg.save(config_path) {
+        let msg = format!("failed to save {}: {e}", config_path.display());
+        if wants_json {
+            print_json(&json!({ "ok": false, "error": msg }));
+        } else {
+            eprintln!("Error: {msg}");
+        }
+        return 1;
+    }
+
+    let daemon_running = ipc_tray::find_daemon_hwnd().is_some();
+    let applied_live = daemon_running && ipc_tray::send_ipc(&IpcRequest::ApplyConfig { config: cfg });
+
+    if wants_json {
+        print_json(&json!({
+            "ok": true,
+            "saved": config_path.to_string_lossy(),
+            "applied_live": applied_live,
+            "changes": applied,
+        }));
+    } else {
+        println!(
+            "Saved {} ({} setting(s), live apply: {})",
+            config_path.display(),
+            applied.len(),
+            if applied_live { "yes" } else { "daemon stopped" }
+        );
+    }
+    0
+}
+
+pub fn apply_single_setting(cfg: &mut Config, key: &str, raw: &str) -> Result<(), String> {
+    match key {
+        "paused" => cfg.paused = parse_bool(raw)?,
+        "dont_center" => cfg.dont_center = parse_bool(raw)?,
+        "center_primary_only" => cfg.center_primary_only = parse_bool(raw)?,
+        "center_secondary_only" => cfg.center_secondary_only = parse_bool(raw)?,
+        "center_in_between" => cfg.center_in_between = parse_bool(raw)?,
+        "primary_offset" => cfg.primary_offset = parse_i32_range(raw, -1500, 1500)?,
+        "secondary_offset" => cfg.secondary_offset = parse_i32_range(raw, -1500, 1500)?,
+        "revert_beyond_tray" => cfg.revert_beyond_tray = parse_bool(raw)?,
+        "fix_toolbars_on_tray_change" => cfg.fix_toolbars_on_tray_change = parse_bool(raw)?,
+        "animation_style" => {
+            if raw.is_empty() {
+                return Err("must be a non-empty easing name".to_string());
+            }
+            cfg.animation_style = raw.to_ascii_lowercase();
+        }
+        "animation_speed_ms" => cfg.animation_speed_ms = parse_u32_range(raw, 1, 3000)?,
+        "on_battery_animation_style" => {
+            if raw.is_empty() {
+                return Err("must be a non-empty easing name".to_string());
+            }
+            cfg.on_battery_animation_style = raw.to_ascii_lowercase();
+        }
+        "custom_curve" => {
+            let pts: Vec<[f64; 2]> = serde_json::from_str(raw)
+                .map_err(|e| format!("invalid JSON curve [[x,y],...]: {e}"))?;
+            cfg.custom_curve = pts;
+        }
+        "refresh_rate_ms" => cfg.refresh_rate_ms = parse_u32_range(raw, 50, 2000)?,
+        "on_battery_refresh_ms" => cfg.on_battery_refresh_ms = parse_u32_range(raw, 50, 4000)?,
+        "taskbar_style" => cfg.taskbar_style = parse_style(raw)?,
+        "style_color" => cfg.style_color = parse_rgba(raw)?,
+        "default_style_on_maximized" => cfg.default_style_on_maximized = parse_bool(raw)?,
+        "maximized_style" => cfg.maximized_style = parse_style(raw)?,
+        "primary_opacity" => cfg.primary_opacity = parse_u8_range(raw, 10, 100)?,
+        "secondary_opacity" => cfg.secondary_opacity = parse_u8_range(raw, 10, 100)?,
+        "taskbar_rounding" => cfg.taskbar_rounding = parse_i32_range(raw, 0, 48)?,
+        "taskbar_segments" => cfg.taskbar_segments = parse_bool(raw)?,
+        "glass_refraction" => cfg.glass_refraction = parse_u8_range(raw, 0, 40)?,
+        "glass_dispersion" => cfg.glass_dispersion = parse_u8_range(raw, 0, 15)?,
+        "glass_blur" => cfg.glass_blur = parse_u8_range(raw, 0, 12)?,
+        "glass_specular" => cfg.glass_specular = parse_u8_range(raw, 0, 100)?,
+        "glass_fps" => {
+            let v: u32 = raw
+                .parse()
+                .map_err(|_| "expected integer: 0 (Eco), 1 (Static), or 5..360".to_string())?;
+            if v != 0 && v != 1 && !(5..=360).contains(&v) {
+                return Err("allowed values: 0 (Eco), 1 (Static), or 5..360".to_string());
+            }
+            cfg.glass_fps = v;
+        }
+        "hide_primary_start" => cfg.hide_primary_start = parse_bool(raw)?,
+        "hide_secondary_start" => cfg.hide_secondary_start = parse_bool(raw)?,
+        "hide_primary_tray" => cfg.hide_primary_tray = parse_bool(raw)?,
+        "hide_secondary_tray" => cfg.hide_secondary_tray = parse_bool(raw)?,
+        "mirror_tray_to_secondary" => cfg.mirror_tray_to_secondary = parse_bool(raw)?,
+        "pause_on_fullscreen" => cfg.pause_on_fullscreen = parse_bool(raw)?,
+        "skip_resolutions" => {
+            if raw.is_empty() || raw == "[]" {
+                cfg.skip_resolutions.clear();
+            } else {
+                let mut list = Vec::new();
+                for part in raw.trim_matches(['[', ']']).split(',') {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    let w: i32 = p
+                        .parse()
+                        .map_err(|_| format!("invalid monitor width '{p}'"))?;
+                    if w <= 0 {
+                        return Err(format!("monitor width must be > 0, got {w}"));
+                    }
+                    list.push(w);
+                }
+                cfg.skip_resolutions = list;
+            }
+        }
+        "show_tray_icon" => cfg.show_tray_icon = parse_bool(raw)?,
+        "startup_delay_sec" => cfg.startup_delay_sec = parse_u32_range(raw, 0, 60)?,
+        "ui_theme" => {
+            cfg.ui_theme = match raw.to_ascii_lowercase().as_str() {
+                "dark" => UiTheme::Dark,
+                "light" => UiTheme::Light,
+                _ => return Err("allowed values: dark, light".to_string()),
+            };
+        }
+        "ui_lang" => {
+            let v = raw.to_ascii_lowercase();
+            if v != "en" && v != "ru" {
+                return Err("allowed values: en, ru".to_string());
+            }
+            cfg.ui_lang = v;
+        }
+        "night_light_enabled" => cfg.night_light_enabled = parse_bool(raw)?,
+        "night_light_warmth" => cfg.night_light_warmth = parse_u32_range(raw, 0, 100)?,
+        "night_light_brightness" => cfg.night_light_brightness = parse_u32_range(raw, 40, 100)?,
+        "flyout_volume" => cfg.flyout_volume = parse_bool(raw)?,
+        "flyout_clock" => cfg.flyout_clock = parse_bool(raw)?,
+        "flyout_network" => cfg.flyout_network = parse_bool(raw)?,
+        "flyout_tray_overflow" => cfg.flyout_tray_overflow = parse_bool(raw)?,
+        "flyout_language" => cfg.flyout_language = parse_bool(raw)?,
+        "flyout_start" => cfg.flyout_start = parse_bool(raw)?,
+        "flyout_previews" => cfg.flyout_previews = parse_bool(raw)?,
+        "flyout_rounding" => cfg.flyout_rounding = parse_i32_range(raw, 0, 32)?,
+        "flyout_preview_delay_ms" => cfg.flyout_preview_delay_ms = parse_u32_range(raw, 0, 1000)?,
+        "start_apps_view" => {
+            let v = raw.to_ascii_lowercase();
+            if !matches!(
+                v.as_str(),
+                "all" | "frequent" | "recent" | "folders" | "shortcuts" | "system"
+            ) {
+                return Err(
+                    "allowed values: all, frequent, recent, folders, shortcuts, system".to_string(),
+                );
+            }
+            cfg.start_apps_view = v;
+        }
+        "start_apps_sort" => {
+            let v = raw.to_ascii_lowercase();
+            if !matches!(v.as_str(), "az" | "za" | "freq") {
+                return Err("allowed values: az, za, freq".to_string());
+            }
+            cfg.start_apps_sort = v;
+        }
+        _ => {
+            return Err(format!(
+                "unknown setting '{key}'. Run TaskbarFlow.exe --schema --json to list valid keys"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_bool(raw: &str) -> Result<bool, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err("expected boolean (true|false|1|0|on|off)".to_string()),
+    }
+}
+
+fn parse_i32_range(raw: &str, min: i32, max: i32) -> Result<i32, String> {
+    let v: i32 = raw
+        .parse()
+        .map_err(|_| format!("expected integer in [{min}..{max}]"))?;
+    if !(min..=max).contains(&v) {
+        return Err(format!("value {v} out of range [{min}..{max}]"));
+    }
+    Ok(v)
+}
+
+fn parse_u32_range(raw: &str, min: u32, max: u32) -> Result<u32, String> {
+    let v: u32 = raw
+        .parse()
+        .map_err(|_| format!("expected integer in [{min}..{max}]"))?;
+    if !(min..=max).contains(&v) {
+        return Err(format!("value {v} out of range [{min}..{max}]"));
+    }
+    Ok(v)
+}
+
+fn parse_u8_range(raw: &str, min: u8, max: u8) -> Result<u8, String> {
+    let v: u8 = raw
+        .parse()
+        .map_err(|_| format!("expected integer in [{min}..{max}]"))?;
+    if !(min..=max).contains(&v) {
+        return Err(format!("value {v} out of range [{min}..{max}]"));
+    }
+    Ok(v)
+}
+
+fn parse_style(raw: &str) -> Result<TaskbarStyleMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "default" | "0" => Ok(TaskbarStyleMode::Default),
+        "transparent" | "1" => Ok(TaskbarStyleMode::Transparent),
+        "blur" | "2" => Ok(TaskbarStyleMode::Blur),
+        "acrylic" | "3" => Ok(TaskbarStyleMode::Acrylic),
+        "transparent_gradient" | "gradient" | "4" => Ok(TaskbarStyleMode::TransparentGradient),
+        "opaque" | "solid" | "5" => Ok(TaskbarStyleMode::Opaque),
+        "liquid_glass" | "glass" | "6" => Ok(TaskbarStyleMode::LiquidGlass),
+        _ => Err(
+            "allowed values: default, transparent, blur, acrylic, transparent_gradient, opaque, liquid_glass"
+                .to_string(),
+        ),
+    }
+}
+
+fn parse_rgba(raw: &str) -> Result<RgbaColor, String> {
+    if let Some(hex) = raw.strip_prefix('#') {
+        if hex.len() == 6 || hex.len() == 8 {
+            let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| "invalid hex color")?;
+            let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| "invalid hex color")?;
+            let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| "invalid hex color")?;
+            let a = if hex.len() == 8 {
+                u8::from_str_radix(&hex[6..8], 16).map_err(|_| "invalid hex color")?
+            } else {
+                255
+            };
+            return Ok(RgbaColor { r, g, b, a });
+        }
+        return Err("expected #RRGGBB or #RRGGBBAA".to_string());
+    }
+    let parts: Vec<&str> = raw.split([',', ';']).map(str::trim).collect();
+    if parts.len() == 4 {
+        let r = parts[0].parse::<u8>().map_err(|_| "invalid R byte (0..255)")?;
+        let g = parts[1].parse::<u8>().map_err(|_| "invalid G byte (0..255)")?;
+        let b = parts[2].parse::<u8>().map_err(|_| "invalid B byte (0..255)")?;
+        let a = parts[3].parse::<u8>().map_err(|_| "invalid A byte (0..255)")?;
+        return Ok(RgbaColor { r, g, b, a });
+    }
+    Err("expected r,g,b,a (0..255) or #RRGGBB/#RRGGBBAA".to_string())
+}
+
+fn format_plain_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn suggest_key(unknown: &str) -> Option<&'static str> {
+    let needle = unknown.to_ascii_lowercase();
+    let schema = config_schema();
+    schema
+        .iter()
+        .find(|f| f.key.contains(&needle) || needle.contains(f.key))
+        .map(|f| f.key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn schema_covers_every_config_field_exactly_once() {
+        let cfg_val = serde_json::to_value(Config::default()).expect("serialize default config");
+        let cfg_keys: BTreeSet<String> = cfg_val
+            .as_object()
+            .expect("config object")
+            .keys()
+            .cloned()
+            .collect();
+
+        let schema = config_schema();
+        let schema_keys: BTreeSet<String> = schema.iter().map(|s| s.key.to_string()).collect();
+
+        assert_eq!(
+            schema.len(),
+            schema_keys.len(),
+            "duplicate keys found in config_schema()"
+        );
+        assert_eq!(
+            cfg_keys, schema_keys,
+            "config_schema() drifted from Config struct fields"
+        );
+    }
+
+    #[test]
+    fn apply_single_setting_validates_types_enums_and_bounds() {
+        let mut cfg = Config::default();
+
+        apply_single_setting(&mut cfg, "taskbar_style", "liquid_glass").unwrap();
+        assert_eq!(cfg.taskbar_style, TaskbarStyleMode::LiquidGlass);
+
+        apply_single_setting(&mut cfg, "style_color", "#11223380").unwrap();
+        assert_eq!(
+            cfg.style_color,
+            RgbaColor {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 0x80
+            }
+        );
+
+        apply_single_setting(&mut cfg, "mirror_tray_to_secondary", "on").unwrap();
+        assert!(cfg.mirror_tray_to_secondary);
+
+        apply_single_setting(&mut cfg, "skip_resolutions", "1920, 2560").unwrap();
+        assert_eq!(cfg.skip_resolutions, vec![1920, 2560]);
+
+        apply_single_setting(&mut cfg, "glass_fps", "0").unwrap();
+        assert_eq!(cfg.glass_fps, 0);
+        assert!(apply_single_setting(&mut cfg, "glass_fps", "3").is_err());
+        assert!(apply_single_setting(&mut cfg, "primary_opacity", "5").is_err());
+        assert!(apply_single_setting(&mut cfg, "ui_theme", "rainbow").is_err());
+        assert!(apply_single_setting(&mut cfg, "unknown_key", "1").is_err());
+    }
+}

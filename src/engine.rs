@@ -1,10 +1,11 @@
 use crate::config::{Config, EngineTelemetry, MonitorTelemetry, TaskbarStyleMode};
 use crate::easings;
-use crate::flyouts::FlyoutHandle;
-use crate::hook_bridge::{HookBridge, TaskbarPolicySpec};
+use crate::hook_bridge::TaskbarPolicySpec;
 use crate::liquid_glass::{GlassPill, GlassUpdate, LiquidGlassManager};
+use crate::modules::ModuleRuntime;
+use crate::os_compat::{self, OsProfile};
 use crate::scheduler::AutostartStatus;
-use crate::tray_mirror::{MirrorTarget, TrayMirrorHandle};
+use crate::tray_mirror::MirrorTarget;
 use crate::win32_api::{self, OwnedRegion};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -128,6 +129,7 @@ pub struct EngineSender {
 }
 
 impl EngineSender {
+    #[allow(clippy::result_large_err)]
     pub fn send(&self, cmd: EngineCommand) -> Result<(), mpsc::SendError<EngineCommand>> {
         let res = self.tx.send(cmd);
         if let Some(w) = &self.wake {
@@ -144,7 +146,7 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    pub fn spawn(initial_cfg: Config) -> Self {
+    pub fn spawn(initial_cfg: Config, os_profile: OsProfile) -> Self {
         let (raw_tx, rx) = mpsc::channel();
         let wake = win32_api::WakeEvent::new().map(Arc::new);
         let tx = EngineSender {
@@ -162,7 +164,7 @@ impl EngineHandle {
         let tx_engine = tx.clone();
         let join = thread::Builder::new()
             .name("taskbarflow-engine".to_string())
-            .spawn(move || run_engine(initial_cfg, tx_engine, rx, wake, telemetry_clone))
+            .spawn(move || run_engine(initial_cfg, os_profile, tx_engine, rx, wake, telemetry_clone))
             .expect("failed to spawn engine thread");
 
         Self {
@@ -182,6 +184,7 @@ impl EngineHandle {
 
 fn run_engine(
     mut cfg: Config,
+    os_profile: OsProfile,
     engine_tx: EngineSender,
     rx: Receiver<EngineCommand>,
     wake: Option<Arc<win32_api::WakeEvent>>,
@@ -189,10 +192,7 @@ fn run_engine(
 ) {
     let _com = ComGuard::init_sta();
     let mut taskbars: HashMap<u64, TaskbarState> = HashMap::new();
-    let mut glass = LiquidGlassManager::new();
-    let mut tray_mirror = TrayMirrorHandle::new();
-    let flyouts = FlyoutHandle::spawn(cfg.clone(), engine_tx);
-    let mut hook = HookBridge::new();
+    let mut modules = ModuleRuntime::new(&cfg, &engine_tx);
     let mut cached_autostart = crate::scheduler::query_status();
     let mut cached_legacy_running = win32_api::is_legacy_taskbarx_running();
     let mut last_enum_check = Instant::now() - Duration::from_secs(20);
@@ -202,21 +202,18 @@ fn run_engine(
     let mut last_legacy_check = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut last_policy_sig: Vec<(u64, TaskbarStyleMode, crate::config::RgbaColor)> = Vec::new();
+    let mut last_win11_align: Option<bool> = None;
     let mut session_locked = false;
 
     win32_api::set_low_memory_priority();
     discover_taskbars(&mut taskbars);
-    let win11_xaml = win32_api::is_win11_xaml_taskbar();
-    if win11_xaml {
-        cfg.dont_center = true;
-    }
 
     sync_all(
         &mut taskbars,
-        &mut glass,
-        &mut tray_mirror,
-        &mut hook,
+        &mut modules,
         &mut last_policy_sig,
+        &mut last_win11_align,
+        &os_profile,
         &cfg,
         true,
     );
@@ -225,7 +222,7 @@ fn run_engine(
         &cfg,
         cached_autostart,
         cached_legacy_running,
-        &hook,
+        &modules,
         &telemetry_shared,
     );
 
@@ -240,7 +237,7 @@ fn run_engine(
         };
         // WinEvent hooks wake the engine immediately on real changes; stretch idle safety poll to >=5000ms.
         let idle_poll_ms = u64::from(base_poll_ms).max(5000);
-        let live_poll_ms = glass.next_live_poll_ms(cfg.glass_fps, on_battery);
+        let live_poll_ms = modules.glass.next_live_poll_ms(cfg.glass_fps, on_battery);
         let poll_ms = if session_locked {
             10_000
         } else if let Some(live_ms) = live_poll_ms {
@@ -260,11 +257,9 @@ fn run_engine(
                 match handle_cmd(
                     cmd,
                     &mut cfg,
+                    &engine_tx,
                     &mut taskbars,
-                    &mut glass,
-                    &mut tray_mirror,
-                    &flyouts,
-                    &mut hook,
+                    &mut modules,
                     &mut cached_autostart,
                     &mut session_locked,
                     &mut force_style,
@@ -272,9 +267,7 @@ fn run_engine(
                 ) {
                     CmdAction::Continue => need_sync = true,
                     CmdAction::Exit => {
-                        flyouts.shutdown();
-                        cleanup_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook);
-                        tray_mirror.shutdown();
+                        cleanup_all(&mut taskbars, &mut modules);
                         return;
                     }
                 }
@@ -303,11 +296,9 @@ fn run_engine(
                     match handle_cmd(
                         cmd,
                         &mut cfg,
+                        &engine_tx,
                         &mut taskbars,
-                        &mut glass,
-                        &mut tray_mirror,
-                        &flyouts,
-                        &mut hook,
+                        &mut modules,
                         &mut cached_autostart,
                         &mut session_locked,
                         &mut force_style,
@@ -315,9 +306,7 @@ fn run_engine(
                     ) {
                         CmdAction::Continue => need_sync = true,
                         CmdAction::Exit => {
-                            flyouts.shutdown();
-                            cleanup_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook);
-                            tray_mirror.shutdown();
+                            cleanup_all(&mut taskbars, &mut modules);
                             return;
                         }
                     }
@@ -325,11 +314,9 @@ fn run_engine(
                         match handle_cmd(
                             more,
                             &mut cfg,
+                            &engine_tx,
                             &mut taskbars,
-                            &mut glass,
-                            &mut tray_mirror,
-                            &flyouts,
-                            &mut hook,
+                            &mut modules,
                             &mut cached_autostart,
                             &mut session_locked,
                             &mut force_style,
@@ -337,9 +324,7 @@ fn run_engine(
                         ) {
                             CmdAction::Continue => {}
                             CmdAction::Exit => {
-                                flyouts.shutdown();
-                                cleanup_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook);
-                                tray_mirror.shutdown();
+                                cleanup_all(&mut taskbars, &mut modules);
                                 return;
                             }
                         }
@@ -355,9 +340,7 @@ fn run_engine(
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    flyouts.shutdown();
-                    cleanup_all(&mut taskbars, &mut glass, &mut tray_mirror, &mut hook);
-                    tray_mirror.shutdown();
+                    cleanup_all(&mut taskbars, &mut modules);
                     return;
                 }
             }
@@ -365,7 +348,7 @@ fn run_engine(
         }
 
         if last_heartbeat.elapsed() >= Duration::from_secs(2) {
-            hook.pulse_heartbeat();
+            modules.pulse_hook_heartbeat();
             last_heartbeat = Instant::now();
         }
 
@@ -380,9 +363,9 @@ fn run_engine(
         if need_reenum || any_dead || taskbars.is_empty() || last_enum_check.elapsed() >= Duration::from_secs(15) {
             discover_taskbars(&mut taskbars);
             let live_ids: Vec<u64> = taskbars.keys().copied().collect();
-            glass.retain_live(&live_ids);
+            modules.glass.retain_live(&live_ids);
             if need_reenum {
-                glass.invalidate_wallpaper();
+                modules.glass.invalidate_wallpaper();
             }
             last_enum_check = Instant::now();
             force_style = true;
@@ -393,7 +376,7 @@ fn run_engine(
         let any_styled = taskbars
             .values()
             .any(|t| t.last_effective_style != TaskbarStyleMode::Default);
-        let refresh_interval = if hook.is_hook_loaded() {
+        let refresh_interval = if modules.is_hook_loaded() {
             Duration::from_secs(30)
         } else if on_battery {
             Duration::from_secs(2)
@@ -412,10 +395,10 @@ fn run_engine(
                 .collect();
             sync_all(
                 &mut taskbars,
-                &mut glass,
-                &mut tray_mirror,
-                &mut hook,
+                &mut modules,
                 &mut last_policy_sig,
+                &mut last_win11_align,
+                &os_profile,
                 &cfg,
                 force_style,
             );
@@ -426,17 +409,17 @@ fn run_engine(
                         .is_none_or(|t| t.target_pos != pos || t.target_span != span)
                 });
             if pos_changed {
-                flyouts.notify_rects_dirty();
+                modules.notify_rects_dirty();
             }
             last_full_sync = Instant::now();
         } else if live_glass_only {
-            refresh_live_glass_only(&taskbars, &mut glass, &cfg, on_battery);
+            refresh_live_glass_only(&taskbars, &mut modules.glass, &cfg, on_battery);
         }
 
         if taskbars.values().any(|t| t.anim_start.is_some()) {
-            step_animations(&mut taskbars, &mut glass, &cfg, on_battery);
+            step_animations(&mut taskbars, &mut modules.glass, &cfg, &os_profile, on_battery);
             if !taskbars.values().any(|t| t.anim_start.is_some()) {
-                flyouts.notify_rects_dirty();
+                modules.notify_rects_dirty();
             }
             win32_api::dwm_flush();
         } else if last_telemetry_push.elapsed() >= Duration::from_millis(750) {
@@ -461,7 +444,7 @@ fn run_engine(
                     &cfg,
                     cached_autostart,
                     cached_legacy_running,
-                    &hook,
+                    &modules,
                     &telemetry_shared,
                 );
                 last_telemetry_push = Instant::now();
@@ -479,11 +462,9 @@ enum CmdAction {
 fn handle_cmd(
     cmd: EngineCommand,
     cfg: &mut Config,
+    engine_tx: &EngineSender,
     taskbars: &mut HashMap<u64, TaskbarState>,
-    glass: &mut LiquidGlassManager,
-    tray_mirror: &mut TrayMirrorHandle,
-    flyouts: &FlyoutHandle,
-    hook: &mut HookBridge,
+    modules: &mut ModuleRuntime,
     cached_autostart: &mut AutostartStatus,
     session_locked: &mut bool,
     force_style: &mut bool,
@@ -494,25 +475,23 @@ fn handle_cmd(
             new_cfg.sanitize();
             let style_turned_off =
                 cfg.taskbar_style != TaskbarStyleMode::Default && new_cfg.taskbar_style == TaskbarStyleMode::Default;
+            let glass_turned_off = crate::modules::needs_liquid_glass(cfg)
+                && !crate::modules::needs_liquid_glass(&new_cfg);
             let segments_or_round_off = (cfg.taskbar_segments && !new_cfg.taskbar_segments)
                 || (cfg.taskbar_rounding > 0 && new_cfg.taskbar_rounding == 0);
             *cfg = new_cfg;
-            flyouts.update_config(cfg.clone());
             if style_turned_off {
-                hook.clear_policies();
+                if let Some(h) = &mut modules.hook {
+                    h.clear_policies();
+                }
                 for tb in taskbars.values_mut() {
                     win32_api::reset_taskbar_composition(tb.tray_hwnd);
                     tb.last_applied_style = None;
                 }
             }
-            if cfg.taskbar_style != TaskbarStyleMode::LiquidGlass
-                && cfg.maximized_style != TaskbarStyleMode::LiquidGlass
-            {
-                glass.clear_all();
+            modules.reconcile(cfg, engine_tx);
+            if glass_turned_off {
                 win32_api::trim_working_set();
-            }
-            if !cfg.mirror_tray_to_secondary || cfg.paused {
-                tray_mirror.clear_all();
             }
             if segments_or_round_off {
                 for tb in taskbars.values_mut() {
@@ -524,14 +503,14 @@ fn handle_cmd(
             CmdAction::Continue
         }
         EngineCommand::TriggerRecalc => {
-            if !hook.is_hook_loaded() {
+            if !modules.is_hook_loaded() {
                 *force_style = true;
             }
             CmdAction::Continue
         }
         EngineCommand::TrayNotifyChanged => {
-            tray_mirror.notify_tray_changed();
-            flyouts.notify_rects_dirty();
+            modules.notify_tray_changed();
+            modules.notify_rects_dirty();
             // Re-sync toolbar geometry immediately when TrayNotifyWnd resizes if enabled.
             if cfg.fix_toolbars_on_tray_change {
                 for tb in taskbars.values_mut() {
@@ -541,13 +520,13 @@ fn handle_cmd(
             CmdAction::Continue
         }
         EngineCommand::InvalidateWallpaper => {
-            glass.invalidate_wallpaper();
+            modules.glass.invalidate_wallpaper();
             CmdAction::Continue
         }
         EngineCommand::ReenumerateTaskbars => {
             taskbars.clear();
-            glass.invalidate_wallpaper();
-            flyouts.notify_rects_dirty();
+            modules.glass.invalidate_wallpaper();
+            modules.notify_rects_dirty();
             *need_reenum = true;
             *force_style = true;
             CmdAction::Continue
@@ -558,11 +537,9 @@ fn handle_cmd(
         }
         EngineCommand::SetSessionLocked(locked) => {
             *session_locked = locked;
-            flyouts.set_session_locked(locked);
-            if locked {
-                tray_mirror.clear_all();
-            } else {
-                glass.invalidate_wallpaper();
+            modules.set_session_locked(locked);
+            if !locked {
+                modules.glass.invalidate_wallpaper();
                 for tb in taskbars.values_mut() {
                     tb.composition_synced = false;
                 }
@@ -571,15 +548,15 @@ fn handle_cmd(
             CmdAction::Continue
         }
         EngineCommand::OpenFlyout(kind) => {
-            let _ = flyouts.open_by_name(&kind);
+            let _ = modules.open_flyout_by_name(&kind);
             CmdAction::Continue
         }
         EngineCommand::RevertAndPause => {
             cfg.paused = true;
-            flyouts.update_config(cfg.clone());
-            glass.clear_all();
-            tray_mirror.clear_all();
-            hook.clear_policies();
+            if let Some(h) = &mut modules.hook {
+                h.clear_policies();
+            }
+            modules.reconcile(cfg, engine_tx);
             revert_positions_and_styles(taskbars);
             win32_api::trim_working_set();
             CmdAction::Continue
@@ -691,13 +668,24 @@ fn current_relative_pos(tasklist: HWND, parent: HWND, orient: Orientation) -> i3
 #[allow(clippy::too_many_arguments)]
 fn sync_all(
     taskbars: &mut HashMap<u64, TaskbarState>,
-    glass: &mut LiquidGlassManager,
-    tray_mirror: &mut TrayMirrorHandle,
-    hook: &mut HookBridge,
+    modules: &mut ModuleRuntime,
     last_policy_sig: &mut Vec<(u64, TaskbarStyleMode, crate::config::RgbaColor)>,
+    last_win11_align: &mut Option<bool>,
+    os_profile: &OsProfile,
     cfg: &Config,
     force_style: bool,
 ) {
+    // On Windows 11 XAML taskbar, delegate left/center alignment to the native TaskbarAl registry setting
+    // instead of shifting legacy Win10 child windows.
+    if os_profile.is_win11_xaml_taskbar && !cfg.paused {
+        let want_center = !cfg.dont_center;
+        if *last_win11_align != Some(want_center)
+            && os_compat::apply_win11_taskbar_alignment(want_center)
+        {
+            *last_win11_align = Some(want_center);
+        }
+    }
+
     let max_monitors = if cfg.default_style_on_maximized {
         win32_api::monitors_with_maximized_windows()
     } else {
@@ -754,10 +742,14 @@ fn sync_all(
         });
     }
     policy_sig.sort_unstable_by_key(|&(id, _, _)| id);
-    if force_style || *last_policy_sig != policy_sig || !hook.is_hook_loaded() {
-        hook.publish_policies(&policy_specs);
-        hook.ensure_attached(&tray_hwnds);
-        *last_policy_sig = policy_sig;
+    if let Some(hook) = &mut modules.hook {
+        if force_style || *last_policy_sig != policy_sig || !hook.is_hook_loaded() {
+            hook.publish_policies(&policy_specs);
+            hook.ensure_attached(&tray_hwnds);
+            *last_policy_sig = policy_sig;
+        }
+    } else {
+        last_policy_sig.clear();
     }
 
     for (&tray_id, tb) in taskbars.iter_mut() {
@@ -837,7 +829,7 @@ fn sync_all(
         tb.icons_start_offset = bounds.start_offset;
         tb.icons_span = bounds.span;
 
-        let should_center = should_center_taskbar(tb, cfg);
+        let should_center = should_center_taskbar(tb, cfg, os_profile);
         let desired_pos = if should_center {
             compute_target_position(
                 tb,
@@ -941,6 +933,7 @@ fn sync_all(
             sync_region(
                 tb,
                 cfg,
+                os_profile,
                 tray_rect,
                 parent_rect,
                 render_pos,
@@ -958,7 +951,7 @@ fn sync_all(
             && !autohidden
             && !tb.fullscreen_covered
             && !tb.composition_synced
-            && hook.diagnostics().status == "active"
+            && modules.hook_diagnostics().status == "active"
         {
             win32_api::notify_composition_changed(tb.tray_hwnd);
             tb.composition_synced = true;
@@ -976,7 +969,7 @@ fn sync_all(
                 primary_tray_w,
                 true,
             );
-            glass.update(GlassUpdate {
+            modules.glass.update(GlassUpdate {
                 tray_id,
                 tray_hwnd: tb.tray_hwnd,
                 tray_rect,
@@ -988,7 +981,7 @@ fn sync_all(
                 on_battery,
             });
         } else {
-            glass.hide_for(tray_id);
+            modules.glass.hide_for(tray_id);
         }
 
         if !tb.is_primary
@@ -1017,7 +1010,9 @@ fn sync_all(
             });
         }
     }
-    tray_mirror.sync_targets(mirror_targets);
+    if let Some(mirror) = &mut modules.tray_mirror {
+        mirror.sync_targets(mirror_targets);
+    }
 }
 
 fn primary_tray_notify_info(taskbars: &HashMap<u64, TaskbarState>) -> Option<(HWND, RECT)> {
@@ -1035,8 +1030,8 @@ fn primary_tray_notify_info(taskbars: &HashMap<u64, TaskbarState>) -> Option<(HW
     }
 }
 
-fn should_center_taskbar(tb: &TaskbarState, cfg: &Config) -> bool {
-    if cfg.paused || cfg.dont_center || tb.is_fullscreen {
+fn should_center_taskbar(tb: &TaskbarState, cfg: &Config, os_profile: &OsProfile) -> bool {
+    if os_profile.is_win11_xaml_taskbar || cfg.paused || cfg.dont_center || tb.is_fullscreen {
         return false;
     }
     if cfg.skip_resolutions.contains(&tb.screen_w) {
@@ -1198,6 +1193,7 @@ fn sync_visibility(tb: &mut TaskbarState, cfg: &Config) {
 fn sync_region(
     tb: &mut TaskbarState,
     cfg: &Config,
+    os_profile: &OsProfile,
     tray_rect: RECT,
     parent_rect: RECT,
     pos: i32,
@@ -1205,13 +1201,13 @@ fn sync_region(
     icons_span: i32,
     primary_tray_w: i32,
 ) {
-    // In LiquidGlass and Transparent the Shell_TrayWnd itself is completely invisible (alpha=0);
-    // skipping SetWindowRgn avoids 1-bit jagged corners AND keeps 100% of the bottom edge and
-    // screen corners clickable (Fitts's law for Start & every taskbar icon).
-    let skip_rgn = matches!(
-        tb.last_effective_style,
-        TaskbarStyleMode::LiquidGlass | TaskbarStyleMode::Transparent
-    );
+    // In LiquidGlass, Transparent, or Windows 11 XAML taskbar, skipping SetWindowRgn avoids
+    // 1-bit jagged corners, preserves XAML islands, and keeps 100% of screen edges clickable.
+    let skip_rgn = os_profile.is_win11_xaml_taskbar
+        || matches!(
+            tb.last_effective_style,
+            TaskbarStyleMode::LiquidGlass | TaskbarStyleMode::Transparent
+        );
     let use_segments = !cfg.paused && cfg.taskbar_segments;
     let rounding = if cfg.paused { 0 } else { cfg.taskbar_rounding };
     let tray_w = tray_rect.right - tray_rect.left;
@@ -1367,6 +1363,7 @@ fn step_animations(
     taskbars: &mut HashMap<u64, TaskbarState>,
     glass: &mut LiquidGlassManager,
     cfg: &Config,
+    os_profile: &OsProfile,
     on_battery: bool,
 ) {
     let now = Instant::now();
@@ -1405,6 +1402,7 @@ fn step_animations(
                 sync_region(
                     tb,
                     cfg,
+                    os_profile,
                     tb.last_tray_rect,
                     tb.last_parent_rect,
                     cur_pos,
@@ -1622,17 +1620,12 @@ fn compute_glass_pills(
     pills
 }
 
-fn cleanup_all(
-    taskbars: &mut HashMap<u64, TaskbarState>,
-    glass: &mut LiquidGlassManager,
-    tray_mirror: &mut TrayMirrorHandle,
-    hook: &mut HookBridge,
-) {
-    hook.clear_policies();
-    glass.clear_all();
-    tray_mirror.clear_all();
+fn cleanup_all(taskbars: &mut HashMap<u64, TaskbarState>, modules: &mut ModuleRuntime) {
+    if let Some(h) = &mut modules.hook {
+        h.clear_policies();
+    }
     revert_positions_and_styles(taskbars);
-    hook.detach_all();
+    modules.shutdown_all();
     taskbars.clear();
 }
 
@@ -1641,7 +1634,7 @@ fn publish_telemetry(
     cfg: &Config,
     autostart: AutostartStatus,
     legacy_taskbarx_running: bool,
-    hook: &HookBridge,
+    modules: &ModuleRuntime,
     shared: &Arc<RwLock<EngineTelemetry>>,
 ) {
     let mut monitors: Vec<MonitorTelemetry> = taskbars
@@ -1662,7 +1655,7 @@ fn publish_telemetry(
         .collect();
     monitors.sort_by_key(|m| (!m.is_primary, m.name.clone()));
 
-    let diag = hook.diagnostics();
+    let diag = modules.hook_diagnostics();
     let snap = EngineTelemetry {
         running: true,
         paused: cfg.paused,

@@ -1,5 +1,7 @@
 use crate::config::Config;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -319,6 +321,7 @@ impl VolumeState {
                 if yf >= ry && yf <= ry + 30.0 && xf >= 18.0 && xf <= wf - 18.0 {
                     let id = dev.id.clone();
                     let _ = set_default_audio_device(&id);
+                    invalidate_audio_cache();
                     self.devices_expanded = false;
                     self.refresh();
                     return VolumeAction::ResizeRedraw;
@@ -573,30 +576,63 @@ pub fn open_shell_uri(uri: &str) {
     crate::flyouts::search_index::launch_shell_target(uri, true);
 }
 
+// Dedicated event-context GUID so Windows/our own callbacks distinguish our slider writes from external volume changes.
+const VOLUME_EVENT_CTX: GUID = GUID::from_u128(0x7a4f_9b12_3c8e_4d1a_9f20_6b8e_54c1_d309);
+
+struct CachedAudioHandles {
+    endpoint: IAudioEndpointVolume,
+    sessions: HashMap<u32, Vec<ISimpleAudioVolume>>,
+}
+
+thread_local! {
+    static AUDIO_CACHE: RefCell<Option<CachedAudioHandles>> = const { RefCell::new(None) };
+}
+
+fn invalidate_audio_cache() {
+    AUDIO_CACHE.with(|c| {
+        *c.borrow_mut() = None;
+    });
+}
+
 fn query_audio_state() -> (f32, bool, Vec<AudioDevice>, Vec<AppSession>) {
     // SAFETY: Standard Core Audio COM calls on STA thread.
     unsafe {
         let Ok(enm): windows::core::Result<IMMDeviceEnumerator> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
+            invalidate_audio_cache();
             return (0.5, false, Vec::new(), Vec::new());
         };
-        let default_dev = enm.GetDefaultAudioEndpoint(eRender, eConsole).ok();
+        let default_dev = enm
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .or_else(|_| enm.GetDefaultAudioEndpoint(eRender, eMultimedia))
+            .ok();
         let default_id = default_dev.as_ref().and_then(|d| device_id(d)).unwrap_or_default();
 
         let (master_vol, master_muted, sessions) = if let Some(ref dev) = default_dev {
-            let (v, m) = dev
-                .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
-                .ok()
+            let ep_opt = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok();
+            let (v, m) = ep_opt
+                .as_ref()
                 .map(|ep| {
                     let v = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5);
                     let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
                     (v, m)
                 })
                 .unwrap_or((0.5, false));
-            let sess = enumerate_sessions(dev);
+            let (sess, sess_map) = enumerate_sessions_with_handles(dev);
+            if let Some(ep) = ep_opt {
+                AUDIO_CACHE.with(|c| {
+                    *c.borrow_mut() = Some(CachedAudioHandles {
+                        endpoint: ep,
+                        sessions: sess_map,
+                    });
+                });
+            } else {
+                invalidate_audio_cache();
+            }
             (v, m, sess)
         } else {
+            invalidate_audio_cache();
             (0.5, false, Vec::new())
         };
 
@@ -642,16 +678,19 @@ unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
     s
 }
 
-unsafe fn enumerate_sessions(dev: &IMMDevice) -> Vec<AppSession> {
+unsafe fn enumerate_sessions_with_handles(
+    dev: &IMMDevice,
+) -> (Vec<AppSession>, HashMap<u32, Vec<ISimpleAudioVolume>>) {
     let mut out = Vec::new();
+    let mut handles: HashMap<u32, Vec<ISimpleAudioVolume>> = HashMap::new();
     let Ok(mgr) = (unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
-        return out;
+        return (out, handles);
     };
     let Ok(enm) = (unsafe { mgr.GetSessionEnumerator() }) else {
-        return out;
+        return (out, handles);
     };
     let Ok(cnt) = (unsafe { enm.GetCount() }) else {
-        return out;
+        return (out, handles);
     };
     let mut seen_pids = std::collections::HashSet::new();
     for i in 0..cnt {
@@ -673,12 +712,16 @@ unsafe fn enumerate_sessions(dev: &IMMDevice) -> Vec<AppSession> {
         let Ok(pid) = (unsafe { ctrl2.GetProcessId() }) else {
             continue;
         };
-        if pid == 0 || !seen_pids.insert(pid) {
+        if pid == 0 {
             continue;
         }
         let Ok(vol_if) = ctrl.cast::<ISimpleAudioVolume>() else {
             continue;
         };
+        handles.entry(pid).or_default().push(vol_if.clone());
+        if !seen_pids.insert(pid) {
+            continue;
+        }
         let volume = unsafe { vol_if.GetMasterVolume().unwrap_or(1.0) };
         let muted = unsafe { vol_if.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
         let name = process_friendly_name(pid).unwrap_or_else(|| format!("App #{pid}"));
@@ -689,7 +732,7 @@ unsafe fn enumerate_sessions(dev: &IMMDevice) -> Vec<AppSession> {
             muted,
         });
     }
-    out
+    (out, handles)
 }
 
 fn process_friendly_name(pid: u32) -> Option<String> {
@@ -725,36 +768,99 @@ fn snap_volume_and_mute(raw: f32) -> (f32, bool) {
 }
 
 fn set_master_volume_and_mute(v: f32, mute: Option<bool>) {
+    let clamped = v.clamp(0.0, 1.0);
+    let cached_ok = AUDIO_CACHE.with(|c| {
+        let borrow = c.borrow();
+        let Some(h) = borrow.as_ref() else {
+            return false;
+        };
+        unsafe {
+            let mut ok = h.endpoint.SetMasterVolumeLevelScalar(clamped, &VOLUME_EVENT_CTX).is_ok();
+            if let Some(m) = mute {
+                ok &= h.endpoint.SetMute(m, &VOLUME_EVENT_CTX).is_ok();
+            }
+            ok
+        }
+    });
+    if cached_ok {
+        return;
+    }
+    invalidate_audio_cache();
     unsafe {
         if let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            && let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole)
+            && let Ok(dev) = enm
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .or_else(|_| enm.GetDefaultAudioEndpoint(eRender, eMultimedia))
             && let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
         {
-            let _ = ep.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+            let _ = ep.SetMasterVolumeLevelScalar(clamped, &VOLUME_EVENT_CTX);
             if let Some(m) = mute {
-                let _ = ep.SetMute(m, std::ptr::null());
+                let _ = ep.SetMute(m, &VOLUME_EVENT_CTX);
             }
         }
     }
 }
 
 fn set_master_mute(muted: bool) {
+    let cached_ok = AUDIO_CACHE.with(|c| {
+        let borrow = c.borrow();
+        let Some(h) = borrow.as_ref() else {
+            return false;
+        };
+        unsafe { h.endpoint.SetMute(muted, &VOLUME_EVENT_CTX).is_ok() }
+    });
+    if cached_ok {
+        return;
+    }
+    invalidate_audio_cache();
     unsafe {
         if let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            && let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole)
+            && let Ok(dev) = enm
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .or_else(|_| enm.GetDefaultAudioEndpoint(eRender, eMultimedia))
             && let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
         {
-            let _ = ep.SetMute(muted, std::ptr::null());
+            let _ = ep.SetMute(muted, &VOLUME_EVENT_CTX);
         }
     }
 }
 
 fn set_session_volume_and_mute(target_pid: u32, v: f32, mute: Option<bool>) {
+    let clamped = v.clamp(0.0, 1.0);
+    let cached_ok = AUDIO_CACHE.with(|c| {
+        let borrow = c.borrow();
+        let Some(h) = borrow.as_ref() else {
+            return false;
+        };
+        let Some(list) = h.sessions.get(&target_pid) else {
+            return false;
+        };
+        if list.is_empty() {
+            return false;
+        }
+        let mut ok = true;
+        for vol in list {
+            unsafe {
+                ok &= vol.SetMasterVolume(clamped, &VOLUME_EVENT_CTX).is_ok();
+                if let Some(m) = mute {
+                    ok &= vol.SetMute(m, &VOLUME_EVENT_CTX).is_ok();
+                }
+            }
+        }
+        ok
+    });
+    if cached_ok {
+        return;
+    }
+    invalidate_audio_cache();
     unsafe {
         let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
             return;
         };
-        let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole) else {
+        let Ok(dev) = enm
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .or_else(|_| enm.GetDefaultAudioEndpoint(eRender, eMultimedia))
+        else {
             return;
         };
         let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
@@ -772,9 +878,9 @@ fn set_session_volume_and_mute(target_pid: u32, v: f32, mute: Option<bool>) {
                 && c2.GetProcessId().ok() == Some(target_pid)
                 && let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>()
             {
-                let _ = vol.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+                let _ = vol.SetMasterVolume(clamped, &VOLUME_EVENT_CTX);
                 if let Some(m) = mute {
-                    let _ = vol.SetMute(m, std::ptr::null());
+                    let _ = vol.SetMute(m, &VOLUME_EVENT_CTX);
                 }
             }
         }
@@ -782,11 +888,37 @@ fn set_session_volume_and_mute(target_pid: u32, v: f32, mute: Option<bool>) {
 }
 
 fn set_session_mute(target_pid: u32, muted: bool) {
+    let cached_ok = AUDIO_CACHE.with(|c| {
+        let borrow = c.borrow();
+        let Some(h) = borrow.as_ref() else {
+            return false;
+        };
+        let Some(list) = h.sessions.get(&target_pid) else {
+            return false;
+        };
+        if list.is_empty() {
+            return false;
+        }
+        let mut ok = true;
+        for vol in list {
+            unsafe {
+                ok &= vol.SetMute(muted, &VOLUME_EVENT_CTX).is_ok();
+            }
+        }
+        ok
+    });
+    if cached_ok {
+        return;
+    }
+    invalidate_audio_cache();
     unsafe {
         let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
             return;
         };
-        let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole) else {
+        let Ok(dev) = enm
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .or_else(|_| enm.GetDefaultAudioEndpoint(eRender, eMultimedia))
+        else {
             return;
         };
         let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
@@ -804,7 +936,7 @@ fn set_session_mute(target_pid: u32, muted: bool) {
                 && c2.GetProcessId().ok() == Some(target_pid)
                 && let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>()
             {
-                let _ = vol.SetMute(muted, std::ptr::null());
+                let _ = vol.SetMute(muted, &VOLUME_EVENT_CTX);
             }
         }
     }

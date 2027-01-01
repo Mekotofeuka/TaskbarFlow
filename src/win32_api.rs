@@ -1,7 +1,7 @@
 use crate::config::{RgbaColor, TaskbarStyleMode};
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -21,7 +21,12 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
 };
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, INFINITE, SetEvent,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     AccessibleChildren, AccessibleObjectFromWindow, IAccessible,
@@ -37,8 +42,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
     IDI_APPLICATION, IMAGE_ICON, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, LoadIconW, LoadImageW, MSG, MSGFLT_ALLOW, OBJID_CLIENT,
-    PM_REMOVE, PeekMessageW, PostMessageW, SM_CXICON, SM_CXSMICON, SW_HIDE,
+    LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, LoadIconW, LoadImageW, MSG, MSGFLT_ALLOW,
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_CLIENT, PM_REMOVE, PeekMessageW,
+    PostMessageW, QS_ALLINPUT, SM_CXICON, SM_CXSMICON, SW_HIDE,
     SW_SHOW, SW_SHOWMAXIMIZED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TranslateMessage,
@@ -566,6 +572,130 @@ pub fn trim_working_set() {
     // SAFETY: Trims unused cold pages from the daemon's working set without affecting live state.
     unsafe {
         let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// Hints Windows to treat cold pages of this background daemon as low-priority instead of
+/// forcing periodic `EmptyWorkingSet` page-fault storms on HDDs.
+pub fn set_low_memory_priority() {
+    #[repr(C)]
+    struct MemoryPriorityInformation {
+        memory_priority: u32,
+    }
+    const PROCESS_MEMORY_PRIORITY: u32 = 0;
+    const MEMORY_PRIORITY_LOW: u32 = 2;
+    unsafe extern "system" {
+        fn SetProcessInformation(
+            hprocess: HANDLE,
+            process_information_class: u32,
+            process_information: *const c_void,
+            process_information_size: u32,
+        ) -> i32;
+    }
+    let info = MemoryPriorityInformation {
+        memory_priority: MEMORY_PRIORITY_LOW,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_MEMORY_PRIORITY,
+            (&info as *const MemoryPriorityInformation).cast(),
+            std::mem::size_of::<MemoryPriorityInformation>() as u32,
+        );
+    }
+}
+
+/// Atomically replaces `dst` with `src` using `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
+pub fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> bool {
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .is_ok()
+    }
+}
+
+pub fn is_any_fullscreen_foreground() -> bool {
+    !monitors_with_fullscreen_windows().is_empty()
+}
+
+/// Lightweight auto-reset Win32 event allowing STA threads to sleep via `MsgWaitForMultipleObjectsEx`
+/// while still pumping COM/WinEvent/broadcast messages immediately with 0 idle polling.
+pub struct WakeEvent {
+    handle: HANDLE,
+}
+
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    pub fn new() -> Option<Self> {
+        let h = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?;
+        Some(Self { handle: h })
+    }
+
+    pub fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.handle);
+        }
+    }
+
+    /// Waits up to `timeout_ms` (`None` = `INFINITE`) for either this event or any Win32/COM message,
+    /// pumping messages immediately so STA threads never stall broadcasts or WinEvent callbacks.
+    pub fn wait_pumping(&self, timeout_ms: Option<u32>) {
+        let handles = [self.handle];
+        let limit = timeout_ms.unwrap_or(INFINITE);
+        let start = std::time::Instant::now();
+        loop {
+            pump_thread_messages();
+            let rem = if limit == INFINITE {
+                INFINITE
+            } else {
+                let elapsed = start.elapsed().as_millis().min(u128::from(limit)) as u32;
+                let left = limit.saturating_sub(elapsed);
+                if left == 0 {
+                    return;
+                }
+                left
+            };
+            let res = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    rem,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if res == windows::Win32::Foundation::WAIT_EVENT(1) {
+                pump_thread_messages();
+                continue;
+            }
+            return;
+        }
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
     }
 }
 

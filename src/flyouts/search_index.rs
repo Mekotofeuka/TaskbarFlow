@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,9 @@ use windows::Win32::System::Com::{
     CoUninitialize, IDispatch, IServiceProvider,
 };
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -809,6 +812,53 @@ struct QueryCacheEntry {
     results: Vec<SearchEntry>,
 }
 
+const INDEX_FRESH_MAX_AGE: Duration = Duration::from_secs(12 * 3600);
+const INDEX_STARTUP_DEFER: Duration = Duration::from_secs(30);
+
+struct ThreadBgPriorityGuard(bool);
+
+impl ThreadBgPriorityGuard {
+    fn enter() -> Self {
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok();
+        Self(ok)
+    }
+}
+
+impl Drop for ThreadBgPriorityGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        }
+    }
+}
+
+fn is_file_fresh(path: &Path, max_age: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < INDEX_HEADER_BYTES as u64 {
+        return false;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age < max_age)
+}
+
+/// Waits for a calm background window (no fullscreen game/app and not on battery) before disk crawl.
+/// Normal light usage such as watching YouTube in a windowed browser is intentionally allowed.
+fn wait_for_calm_crawl_window() {
+    thread::sleep(INDEX_STARTUP_DEFER);
+    for _ in 0..120 {
+        if !crate::win32_api::is_on_battery() && !crate::win32_api::is_any_fullscreen_foreground() {
+            return;
+        }
+        thread::sleep(Duration::from_secs(15));
+    }
+}
+
 #[derive(Clone)]
 pub struct SearchIndex {
     apps: Arc<RwLock<Vec<SearchEntry>>>,
@@ -820,6 +870,8 @@ pub struct SearchIndex {
     frecency: Arc<RwLock<HashMap<String, FrecencyRecord>>>,
     frecency_path: Arc<PathBuf>,
     query_cache: Arc<Mutex<Option<QueryCacheEntry>>>,
+    pending_layout_save: Arc<Mutex<Option<Vec<StartTileItem>>>>,
+    layout_save_running: Arc<AtomicBool>,
 }
 
 struct ComStaGuard(bool);
@@ -840,14 +892,18 @@ impl Drop for ComStaGuard {
 }
 
 impl SearchIndex {
-    pub fn spawn_background() -> Self {
+    pub fn spawn_background(start_enabled: bool) -> Self {
         let frecency_path = default_frecency_path();
         let layout_path = default_start_layout_path();
         let index_file_path = default_file_index_path();
         let initial_frecency = load_frecency_file(&frecency_path);
         let initial_layout = load_start_layout_file(&layout_path);
         let has_saved_layout = initial_layout.is_some();
-        let initial_mapped = MmapFileIndex::map_file(&index_file_path);
+        let initial_mapped = if start_enabled {
+            MmapFileIndex::map_file(&index_file_path)
+        } else {
+            None
+        };
         let idx = Self {
             apps: Arc::new(RwLock::new(Vec::new())),
             files: Arc::new(RwLock::new(initial_mapped)),
@@ -858,7 +914,12 @@ impl SearchIndex {
             frecency: Arc::new(RwLock::new(initial_frecency)),
             frecency_path: Arc::new(frecency_path),
             query_cache: Arc::new(Mutex::new(None)),
+            pending_layout_save: Arc::new(Mutex::new(None)),
+            layout_save_running: Arc::new(AtomicBool::new(false)),
         };
+        if !start_enabled {
+            return idx;
+        }
         let apps_ref = Arc::clone(&idx.apps);
         let files_ref = Arc::clone(&idx.files);
         let index_dst = (*idx.index_file_path).clone();
@@ -867,39 +928,51 @@ impl SearchIndex {
         let mru_ref = Arc::clone(&idx.recent_mru);
         let cache_ref = Arc::clone(&idx.query_cache);
         thread::spawn(move || {
-            let _com = ComStaGuard::enter();
+            {
+                // Keep STA COM scoped strictly to fast shell metadata queries so long file crawls
+                // never block OleMainThreadWnd broadcasts.
+                let _com = ComStaGuard::enter();
 
-            if !has_saved_layout {
-                let win_tiles: Vec<StartTileItem> = load_windows_pinned_tiles()
-                    .into_iter()
-                    .map(StartTileItem::App)
-                    .collect();
-                if !win_tiles.is_empty() {
-                    if let Ok(mut g) = tiles_ref.write()
-                        && g.is_empty()
-                    {
-                        *g = win_tiles.clone();
+                if !has_saved_layout {
+                    let win_tiles: Vec<StartTileItem> = load_windows_pinned_tiles()
+                        .into_iter()
+                        .map(StartTileItem::App)
+                        .collect();
+                    if !win_tiles.is_empty() {
+                        if let Ok(mut g) = tiles_ref.write()
+                            && g.is_empty()
+                        {
+                            *g = win_tiles.clone();
+                        }
+                        save_start_layout_file(&layout_dst, &win_tiles);
                     }
-                    save_start_layout_file(&layout_dst, &win_tiles);
+                }
+
+                let apps = scan_all_apps();
+                if let Ok(mut g) = apps_ref.write() {
+                    *g = apps;
+                }
+                if let Ok(mut c) = cache_ref.lock() {
+                    *c = None;
+                }
+
+                let mru = load_windows_recent_mru();
+                if !mru.is_empty()
+                    && let Ok(mut g) = mru_ref.write()
+                {
+                    *g = mru;
                 }
             }
 
-            let apps = scan_all_apps();
-            if let Ok(mut g) = apps_ref.write() {
-                *g = apps;
-            }
-            if let Ok(mut c) = cache_ref.lock() {
-                *c = None;
+            // Skip startup disk crawl when an existing on-disk index is still fresh (< 12h).
+            if is_file_fresh(&index_dst, INDEX_FRESH_MAX_AGE) {
+                return;
             }
 
-            let mru = load_windows_recent_mru();
-            if !mru.is_empty()
-                && let Ok(mut g) = mru_ref.write()
-            {
-                *g = mru;
-            }
+            wait_for_calm_crawl_window();
+            let _bg = ThreadBgPriorityGuard::enter();
 
-            // Build fresh flat SoA binary index and atomically swap `file_index.bin`, then mmap read-only (~0 MB Private RAM).
+            // Build fresh flat SoA binary index and atomically swap `file_index.bin`, then mmap read-only.
             let bytes = scan_fast_local_files(LOCAL_INDEX_MAX_ENTRIES).finish_bytes();
             if let Some(parent) = index_dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -911,12 +984,13 @@ impl SearchIndex {
             if wrote_file
                 && let Ok(mut g) = files_ref.write()
             {
-                // Release active mapping handle before replacing the file on Windows.
+                // Release active mapping handle before atomic replace; always re-map even on failure.
                 *g = None;
-                let _ = std::fs::remove_file(&index_dst);
-                if std::fs::rename(&tmp_path, &index_dst).is_ok() {
-                    *g = MmapFileIndex::map_file(&index_dst);
+                let replaced = crate::win32_api::atomic_replace_file(&tmp_path, &index_dst);
+                if !replaced {
+                    let _ = std::fs::remove_file(&tmp_path);
                 }
+                *g = MmapFileIndex::map_file(&index_dst);
             }
             if let Ok(mut c) = cache_ref.lock() {
                 *c = None;
@@ -977,9 +1051,39 @@ impl SearchIndex {
     }
 
     fn persist_layout_snapshot(&self, snapshot: Vec<StartTileItem>) {
+        // Single serialized latest-wins queue so rapid tile drags never race out of order.
+        if let Ok(mut slot) = self.pending_layout_save.lock() {
+            *slot = Some(snapshot);
+        }
+        if self
+            .layout_save_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pending = Arc::clone(&self.pending_layout_save);
+        let running = Arc::clone(&self.layout_save_running);
         let dst = (*self.layout_path).clone();
         thread::spawn(move || {
-            save_start_layout_file(&dst, &snapshot);
+            loop {
+                let next = pending.lock().ok().and_then(|mut s| s.take());
+                match next {
+                    Some(items) => save_start_layout_file(&dst, &items),
+                    None => {
+                        running.store(false, Ordering::Release);
+                        // Re-check once after clearing flag to close the race window.
+                        let has_more = pending.lock().ok().is_some_and(|s| s.is_some());
+                        if !has_more
+                            || running
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -3754,13 +3858,18 @@ fn scan_fast_local_files(max_entries: usize) -> IndexBuilder {
     }
     bfs_scan_queue(&mut user_queue, max_entries, &mut out);
 
-    // Phase 2: Breadth-first across all dynamically mounted non-system drives (D:, E:, F:, ...).
+    // Phase 2: Breadth-first across local fixed non-system drives only (never spin up USB/SMB drives).
     let mut drive_queue: VecDeque<(String, u32, u32)> = VecDeque::new();
     for drv in list_available_drives() {
-        if drv.letter == 'C' {
+        if drv.letter == 'C' || drv.removable {
             continue;
         }
         let root = format!("{}:\\", drv.letter);
+        let root_w = HSTRING::from(&root);
+        let kind = unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) };
+        if kind != DRIVE_FIXED_TYPE {
+            continue;
+        }
         let dir_id = out.intern_dir_path(&root);
         drive_queue.push_back((root, dir_id, 6));
     }
@@ -4218,8 +4327,11 @@ fn save_start_layout_file(path: &Path, items: &[StartTileItem]) {
     }
     if let Ok(json) = serde_json::to_string_pretty(items) {
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &json).is_ok() {
-            let _ = std::fs::rename(&tmp, path).or_else(|_| std::fs::write(path, &json));
+        if std::fs::write(&tmp, &json).is_ok()
+            && !crate::win32_api::atomic_replace_file(&tmp, path)
+        {
+            let _ = std::fs::write(path, &json);
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -4791,7 +4903,27 @@ mod tests {
             frecency: Arc::new(RwLock::new(HashMap::new())),
             frecency_path: Arc::new(base.join(format!("tf_test_frec_{pid}.json"))),
             query_cache: Arc::new(Mutex::new(None)),
+            pending_layout_save: Arc::new(Mutex::new(None)),
+            layout_save_running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[test]
+    fn fresh_index_helper_rejects_missing_and_tiny_files() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let missing = base.join("tf_missing_index_check.bin");
+        let _ = std::fs::remove_file(&missing);
+        assert!(!is_file_fresh(&missing, Duration::from_secs(3600)));
+
+        let tiny = base.join(format!("tf_tiny_index_{}.bin", std::process::id()));
+        std::fs::write(&tiny, b"short").unwrap();
+        assert!(!is_file_fresh(&tiny, Duration::from_secs(3600)));
+
+        let valid = base.join(format!("tf_valid_index_{}.bin", std::process::id()));
+        std::fs::write(&valid, vec![0u8; INDEX_HEADER_BYTES + 16]).unwrap();
+        assert!(is_file_fresh(&valid, Duration::from_secs(3600)));
+        let _ = std::fs::remove_file(&tiny);
+        let _ = std::fs::remove_file(&valid);
     }
 
     #[test]

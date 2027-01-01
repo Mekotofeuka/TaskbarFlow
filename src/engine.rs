@@ -121,15 +121,36 @@ impl Drop for ComGuard {
     }
 }
 
+#[derive(Clone)]
+pub struct EngineSender {
+    tx: Sender<EngineCommand>,
+    wake: Option<Arc<win32_api::WakeEvent>>,
+}
+
+impl EngineSender {
+    pub fn send(&self, cmd: EngineCommand) -> Result<(), mpsc::SendError<EngineCommand>> {
+        let res = self.tx.send(cmd);
+        if let Some(w) = &self.wake {
+            w.signal();
+        }
+        res
+    }
+}
+
 pub struct EngineHandle {
-    pub tx: Sender<EngineCommand>,
+    pub tx: EngineSender,
     pub telemetry: Arc<RwLock<EngineTelemetry>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl EngineHandle {
     pub fn spawn(initial_cfg: Config) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (raw_tx, rx) = mpsc::channel();
+        let wake = win32_api::WakeEvent::new().map(Arc::new);
+        let tx = EngineSender {
+            tx: raw_tx,
+            wake: wake.clone(),
+        };
         let telemetry = Arc::new(RwLock::new(EngineTelemetry {
             running: true,
             paused: initial_cfg.paused,
@@ -141,7 +162,7 @@ impl EngineHandle {
         let tx_engine = tx.clone();
         let join = thread::Builder::new()
             .name("taskbarflow-engine".to_string())
-            .spawn(move || run_engine(initial_cfg, tx_engine, rx, telemetry_clone))
+            .spawn(move || run_engine(initial_cfg, tx_engine, rx, wake, telemetry_clone))
             .expect("failed to spawn engine thread");
 
         Self {
@@ -161,8 +182,9 @@ impl EngineHandle {
 
 fn run_engine(
     mut cfg: Config,
-    engine_tx: Sender<EngineCommand>,
+    engine_tx: EngineSender,
     rx: Receiver<EngineCommand>,
+    wake: Option<Arc<win32_api::WakeEvent>>,
     telemetry_shared: Arc<RwLock<EngineTelemetry>>,
 ) {
     let _com = ComGuard::init_sta();
@@ -179,10 +201,10 @@ fn run_engine(
     let mut last_style_refresh = Instant::now() - Duration::from_secs(10);
     let mut last_legacy_check = Instant::now();
     let mut last_heartbeat = Instant::now();
-    let mut last_ram_trim = Instant::now();
     let mut last_policy_sig: Vec<(u64, TaskbarStyleMode, crate::config::RgbaColor)> = Vec::new();
     let mut session_locked = false;
 
+    win32_api::set_low_memory_priority();
     discover_taskbars(&mut taskbars);
     let win11_xaml = win32_api::is_win11_xaml_taskbar();
     if win11_xaml {
@@ -198,7 +220,6 @@ fn run_engine(
         &cfg,
         true,
     );
-    win32_api::trim_working_set();
     publish_telemetry(
         &taskbars,
         &cfg,
@@ -217,11 +238,11 @@ fn run_engine(
         } else {
             cfg.refresh_rate_ms
         };
-        // WinEvent hooks wake the engine in 16ms on real changes; stretch idle safety poll to >=2000ms.
-        let idle_poll_ms = u64::from(base_poll_ms).max(2000);
+        // WinEvent hooks wake the engine immediately on real changes; stretch idle safety poll to >=5000ms.
+        let idle_poll_ms = u64::from(base_poll_ms).max(5000);
         let live_poll_ms = glass.next_live_poll_ms(cfg.glass_fps, on_battery);
         let poll_ms = if session_locked {
-            2000
+            10_000
         } else if let Some(live_ms) = live_poll_ms {
             idle_poll_ms.min(live_ms)
         } else {
@@ -259,8 +280,26 @@ fn run_engine(
                 }
             }
         } else {
-            match rx.recv_timeout(Duration::from_millis(poll_ms)) {
+            let mut got_cmd = false;
+            let first = match rx.try_recv() {
+                Ok(cmd) => Ok(cmd),
+                Err(mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some(w) = &wake {
+                        w.wait_pumping(Some(poll_ms.min(u64::from(u32::MAX)) as u32));
+                        match rx.try_recv() {
+                            Ok(cmd) => Ok(cmd),
+                            Err(mpsc::TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
+                            Err(mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                        }
+                    } else {
+                        rx.recv_timeout(Duration::from_millis(poll_ms))
+                    }
+                }
+            };
+            match first {
                 Ok(cmd) => {
+                    got_cmd = true;
                     match handle_cmd(
                         cmd,
                         &mut cfg,
@@ -322,20 +361,12 @@ fn run_engine(
                     return;
                 }
             }
+            let _ = got_cmd;
         }
 
-        if last_heartbeat.elapsed() >= Duration::from_secs(1) {
+        if last_heartbeat.elapsed() >= Duration::from_secs(2) {
             hook.pulse_heartbeat();
             last_heartbeat = Instant::now();
-        }
-        // Only trim working set occasionally when RAM actually grew past 12 MB; periodic 60s
-        // EmptyWorkingSet causes unnecessary page-fault disk I/O spikes on next window event.
-        if !any_animating
-            && last_ram_trim.elapsed() >= Duration::from_secs(600)
-            && win32_api::current_process_ram_kb() > 12_288
-        {
-            win32_api::trim_working_set();
-            last_ram_trim = Instant::now();
         }
 
         if session_locked {
@@ -363,11 +394,11 @@ fn run_engine(
             .values()
             .any(|t| t.last_effective_style != TaskbarStyleMode::Default);
         let refresh_interval = if hook.is_hook_loaded() {
-            Duration::from_secs(5)
+            Duration::from_secs(30)
         } else if on_battery {
-            Duration::from_secs(1)
+            Duration::from_secs(2)
         } else {
-            Duration::from_millis(500)
+            Duration::from_secs(1)
         };
         if any_styled && last_style_refresh.elapsed() >= refresh_interval {
             force_style = true;
@@ -527,6 +558,7 @@ fn handle_cmd(
         }
         EngineCommand::SetSessionLocked(locked) => {
             *session_locked = locked;
+            flyouts.set_session_locked(locked);
             if locked {
                 tray_mirror.clear_all();
             } else {

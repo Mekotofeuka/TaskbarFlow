@@ -44,11 +44,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
-use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
-    GetCurrentProcess, GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_VM_OPERATION,
+    GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_VM_OPERATION,
     PROCESS_VM_READ, SetWaitableTimer,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -545,19 +544,25 @@ struct SharedFlyoutState {
     watchdog_armed: AtomicBool,
     manual_emergency_stop: AtomicBool,
     shutdown_requested: AtomicBool,
+    session_locked: AtomicBool,
+    hover_poll_active: AtomicBool,
     rects_dirty: AtomicBool,
     buttons_gen: AtomicU64,
+    rects_event: Option<win32_api::WakeEvent>,
     rects_sync_lock: Mutex<()>,
     rects_sync_cv: Condvar,
     backdrop: BackdropWorker,
     pending_context_menu: Mutex<Option<ContextMenuRequest>>,
     ready_jump_list: Mutex<Option<ReadyJumpListMenu>>,
-    engine_tx: Mutex<Option<std::sync::mpsc::Sender<EngineCommand>>>,
+    engine_tx: Mutex<Option<crate::engine::EngineSender>>,
 }
 
 impl SharedFlyoutState {
     fn request_rects_refresh(&self) {
         self.rects_dirty.store(true, Ordering::Release);
+        if let Some(ev) = &self.rects_event {
+            ev.signal();
+        }
         if let Ok(_g) = self.rects_sync_lock.lock() {
             self.rects_sync_cv.notify_one();
         }
@@ -694,7 +699,7 @@ pub struct FlyoutHandle {
 }
 
 impl FlyoutHandle {
-    pub fn spawn(initial_cfg: Config, engine_tx: std::sync::mpsc::Sender<EngineCommand>) -> Self {
+    pub fn spawn(initial_cfg: Config, engine_tx: crate::engine::EngineSender) -> Self {
         let initial_flags = pack_enabled_flags(&initial_cfg);
         let shared = SHARED
             .get_or_init(|| {
@@ -731,8 +736,11 @@ impl FlyoutHandle {
                     watchdog_armed: AtomicBool::new(false),
                     manual_emergency_stop: AtomicBool::new(false),
                     shutdown_requested: AtomicBool::new(false),
+                    session_locked: AtomicBool::new(false),
+                    hover_poll_active: AtomicBool::new(false),
                     rects_dirty: AtomicBool::new(true),
                     buttons_gen: AtomicU64::new(0),
+                    rects_event: win32_api::WakeEvent::new(),
                     rects_sync_lock: Mutex::new(()),
                     rects_sync_cv: Condvar::new(),
                     backdrop: BackdropWorker::default(),
@@ -858,6 +866,13 @@ impl FlyoutHandle {
         self.shared.request_rects_refresh();
     }
 
+    pub fn set_session_locked(&self, locked: bool) {
+        self.shared.session_locked.store(locked, Ordering::Release);
+        if !locked {
+            self.shared.request_rects_refresh();
+        }
+    }
+
     fn default_anchor_for(&self, kind: FlyoutKind) -> (i32, i32) {
         let work = monitor_work_area(960, 540);
         if let Ok(r) = self.shared.rects.read() {
@@ -883,6 +898,9 @@ impl FlyoutHandle {
         self.shared.shutdown_requested.store(true, Ordering::Release);
         self.shared.watchdog_armed.store(false, Ordering::Release);
         self.shared.backdrop.cv.notify_all();
+        if let Some(ev) = &self.shared.rects_event {
+            ev.signal();
+        }
         if let Ok(_g) = self.shared.rects_sync_lock.lock() {
             self.shared.rects_sync_cv.notify_all();
         }
@@ -1063,27 +1081,31 @@ fn run_rects_sync_thread(shared: Arc<SharedFlyoutState>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let mut last_full = Instant::now() - Duration::from_secs(10);
+    let mut last_full = Instant::now() - Duration::from_secs(20);
     while !shared.shutdown_requested.load(Ordering::Acquire) {
-        previews::pulse_thumbnail_heartbeat();
-        tray_overflow::pulse_overflow_heartbeat();
-        let dirty = shared.rects_dirty.swap(false, Ordering::AcqRel);
-        if dirty || last_full.elapsed() >= Duration::from_secs(2) {
-            if let Some(pid) = win32_api::find_explorer_pid() {
-                shared.explorer_pid.store(pid, Ordering::Release);
+        if !shared.session_locked.load(Ordering::Acquire) {
+            previews::pulse_thumbnail_heartbeat();
+            tray_overflow::pulse_overflow_heartbeat();
+            let dirty = shared.rects_dirty.swap(false, Ordering::AcqRel);
+            if dirty || last_full.elapsed() >= Duration::from_secs(15) {
+                if let Some(pid) = win32_api::find_explorer_pid() {
+                    shared.explorer_pid.store(pid, Ordering::Release);
+                }
+                refresh_hit_rects(&shared);
+                last_full = Instant::now();
             }
-            refresh_hit_rects(&shared);
-            last_full = Instant::now();
         }
         if shared.shutdown_requested.load(Ordering::Acquire) {
             break;
         }
-        if let Ok(guard) = shared.rects_sync_lock.lock()
-            && !shared.rects_dirty.load(Ordering::Acquire)
-        {
-            let _ = shared
-                .rects_sync_cv
-                .wait_timeout(guard, Duration::from_millis(1000));
+        if !shared.rects_dirty.load(Ordering::Acquire) {
+            if let Some(ev) = &shared.rects_event {
+                ev.wait_pumping(Some(15_000));
+            } else if let Ok(guard) = shared.rects_sync_lock.lock() {
+                let _ = shared
+                    .rects_sync_cv
+                    .wait_timeout(guard, Duration::from_secs(15));
+            }
         }
     }
     unsafe {
@@ -1243,13 +1265,6 @@ fn track_mouse_leave(hwnd: HWND) {
     }
 }
 
-fn trim_process_working_set() {
-    // SAFETY: Standard Win32 hint asking OS memory manager to trim cold pages to standby.
-    unsafe {
-        let _ = K32EmptyWorkingSet(GetCurrentProcess());
-    }
-}
-
 /// Hard watchdog: if the flyout UI thread stops pumping for >3.0s while hooks are live, unhook & recover.
 /// If the UI thread resumes pumping cleanly (3 fresh heartbeats), automatically re-install hooks (capped per session).
 fn run_watchdog_thread(shared: Arc<SharedFlyoutState>) {
@@ -1259,7 +1274,7 @@ fn run_watchdog_thread(shared: Arc<SharedFlyoutState>) {
     let mut fresh_hb_streak = 0u32;
 
     while !shared.shutdown_requested.load(Ordering::Acquire) {
-        thread::sleep(Duration::from_millis(350));
+        thread::sleep(Duration::from_millis(1000));
         if shared.shutdown_requested.load(Ordering::Acquire) {
             break;
         }
@@ -1590,7 +1605,8 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         unsafe { CoUninitialize(); }
         return;
     };
-    let search_index = SearchIndex::spawn_background();
+    let start_enabled = shared.cfg.read().map(|c| c.flyout_start).unwrap_or(true);
+    let search_index = SearchIndex::spawn_background(start_enabled);
     let search_worker = Arc::new(SearchWorker::default());
     {
         let sw_shared = Arc::clone(&shared);
@@ -1712,8 +1728,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
     };
 
     unsafe {
-        let _ = SetTimer(Some(flyout_hwnd), TIMER_HOVER_POLL, 60, None);
-        let _ = SetTimer(Some(flyout_hwnd), TIMER_HEARTBEAT, 250, None);
+        let _ = SetTimer(Some(flyout_hwnd), TIMER_HEARTBEAT, 1000, None);
     }
 
     shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
@@ -1775,7 +1790,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         } else {
             next_hres_due = None;
             unsafe {
-                let _ = MsgWaitForMultipleObjects(None, false, 400, QS_ALLINPUT);
+                let _ = MsgWaitForMultipleObjects(None, false, INFINITE, QS_ALLINPUT);
                 shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
             }
         }
@@ -2970,7 +2985,6 @@ impl UiThreadState {
         self.shared.backdrop.request_trim();
         self.renderer.release_idle_surface();
         self.search_index.release_idle_memory();
-        trim_process_working_set();
     }
 
     fn maybe_check_due_reminders(&mut self) {
@@ -3674,7 +3688,14 @@ unsafe extern "system" fn flyout_wnd_proc(
             LRESULT(0)
         }
         WM_CMD_HOVER_CHECK => {
-            let ops = with_ui(|st| st.poll_hover_preview()).unwrap_or_default();
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_HOVER_POLL, 60, None);
+            }
+            let ops = with_ui(|st| {
+                st.shared.hover_poll_active.store(true, Ordering::Release);
+                st.poll_hover_preview()
+            })
+            .unwrap_or_default();
             ops.execute();
             LRESULT(0)
         }
@@ -3784,10 +3805,33 @@ unsafe extern "system" fn flyout_wnd_proc(
                     DeferredWinOps::default()
                 }
                 TIMER_HOVER_POLL => {
+                    let volume_open = matches!(st.active, ActiveFlyout::Volume(_));
                     if let ActiveFlyout::Volume(v) = &mut st.active {
                         v.poll_pending_chime();
                     }
-                    st.poll_hover_preview()
+                    let ops = st.poll_hover_preview();
+                    let keep_polling = volume_open
+                        || st.shared.preview_visible.load(Ordering::Acquire)
+                        || st.hover_candidate.is_some()
+                        || st.switch_candidate.is_some()
+                        || st.tray_hover_candidate.is_some()
+                        || st.was_on_taskbar_icons
+                        || {
+                            let mut pt = POINT::default();
+                            unsafe { GetCursorPos(&mut pt) }.is_ok()
+                                && st.shared.hook_rects.try_read().is_some_and(|snap| {
+                                    snap.taskbar.contains(pt)
+                                        || snap.notify.contains(pt)
+                                        || snap.mirror.contains(pt)
+                                })
+                        };
+                    if !keep_polling {
+                        st.shared.hover_poll_active.store(false, Ordering::Release);
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_HOVER_POLL);
+                        }
+                    }
+                    ops
                 }
                 _ => DeferredWinOps::default(),
             })
@@ -4909,6 +4953,27 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         );
                     }
                     return LRESULT(1);
+                }
+            }
+        }
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    if msg_u32 == WM_MOUSEMOVE {
+        if let Some(shared) = SHARED.get()
+            && !shared.hover_poll_active.load(Ordering::Relaxed)
+            && (are_previews_enabled(shared) || shared.flyout_visible.load(Ordering::Relaxed))
+        {
+            let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let pt = ms.pt;
+            if shared.hook_rects.try_read().is_some_and(|snap| {
+                snap.taskbar.contains(pt) || snap.notify.contains(pt) || snap.mirror.contains(pt)
+            }) && !shared.hover_poll_active.swap(true, Ordering::AcqRel)
+            {
+                let hwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
+                if !hwnd.is_invalid() {
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_CMD_HOVER_CHECK, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
         }

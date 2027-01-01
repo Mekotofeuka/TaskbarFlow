@@ -792,14 +792,65 @@ unsafe fn is_overflow_wnd(hwnd: isize) -> bool {
     buf[..OVERFLOW_CLASS_W.len()] == *OVERFLOW_CLASS_W
 }
 
-unsafe fn get_tray_pref_cmd() -> Option<*mut SharedTrayPrefCmd> {
+static TRAY_PREF_OPEN_FAIL_TICK: AtomicU64 = AtomicU64::new(0);
+const TRAY_PREF_OPEN_RETRY_MS: u64 = 5000;
+
+struct AtomicFlagGuard(&'static AtomicBool);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Atomically writes 2 bytes using a single x86-64 16-bit store (avoids SMP torn patch).
+/// Caller MUST verify `((ptr as usize) & 63) != 63` so the store stays within one cache line.
+#[inline]
+unsafe fn atomic_write_u16(ptr: *mut u8, bytes: [u8; 2]) {
+    let val = u16::from_le_bytes(bytes);
+    unsafe {
+        core::arch::asm!(
+            "mov word ptr [{p}], {v:x}",
+            p = in(reg) ptr,
+            v = in(reg) val,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+struct PatchRestoreGuard {
+    patch_ptr: *mut u8,
+    orig: [u8; 2],
+    old_prot: u32,
+}
+
+impl Drop for PatchRestoreGuard {
+    fn drop(&mut self) {
+        unsafe {
+            atomic_write_u16(self.patch_ptr, self.orig);
+            let _ = FlushInstructionCache(GetCurrentProcess(), self.patch_ptr.cast(), 2);
+            let mut tmp: u32 = 0;
+            let _ = VirtualProtect(self.patch_ptr.cast(), 2, self.old_prot, &mut tmp);
+        }
+    }
+}
+
+unsafe fn get_tray_pref_cmd() -> Option<*const SharedTrayPrefCmd> {
     let existing = TRAY_PREF_MAP_VIEW.load(Ordering::Acquire);
     if existing != 0 {
-        return Some(existing as *mut SharedTrayPrefCmd);
+        return Some(existing as *const SharedTrayPrefCmd);
+    }
+    let last_fail = TRAY_PREF_OPEN_FAIL_TICK.load(Ordering::Acquire);
+    if last_fail != 0 {
+        let now = unsafe { GetTickCount64() };
+        if now.wrapping_sub(last_fail) < TRAY_PREF_OPEN_RETRY_MS {
+            return None;
+        }
     }
     unsafe {
         let h = OpenFileMappingW(FILE_MAP_READ_WRITE, 0, TRAY_PREF_MAPPING_NAME_W.as_ptr());
         if h.is_null() {
+            TRAY_PREF_OPEN_FAIL_TICK.store(GetTickCount64(), Ordering::Release);
             return None;
         }
         let view = MapViewOfFile(
@@ -811,26 +862,43 @@ unsafe fn get_tray_pref_cmd() -> Option<*mut SharedTrayPrefCmd> {
         );
         if view.is_null() {
             CloseHandle(h);
+            TRAY_PREF_OPEN_FAIL_TICK.store(GetTickCount64(), Ordering::Release);
             return None;
         }
-        let cmd = &*(view as *const SharedTrayPrefCmd);
-        if cmd.magic != TRAY_PREF_MAGIC || cmd.version != TRAY_PREF_VERSION {
+        let mut mbi: MemoryBasicInformation = core::mem::zeroed();
+        let queried = VirtualQuery(
+            view,
+            &mut mbi,
+            core::mem::size_of::<MemoryBasicInformation>(),
+        );
+        if queried == 0 || mbi.region_size < core::mem::size_of::<SharedTrayPrefCmd>() {
             UnmapViewOfFile(view);
             CloseHandle(h);
+            TRAY_PREF_OPEN_FAIL_TICK.store(GetTickCount64(), Ordering::Release);
             return None;
         }
+        let cmd_ptr = view as *const SharedTrayPrefCmd;
+        let magic = ptr::read_volatile(ptr::addr_of!((*cmd_ptr).magic));
+        let version = ptr::read_volatile(ptr::addr_of!((*cmd_ptr).version));
+        if magic != TRAY_PREF_MAGIC || version != TRAY_PREF_VERSION {
+            UnmapViewOfFile(view);
+            CloseHandle(h);
+            TRAY_PREF_OPEN_FAIL_TICK.store(GetTickCount64(), Ordering::Release);
+            return None;
+        }
+        TRAY_PREF_OPEN_FAIL_TICK.store(0, Ordering::Release);
         if TRAY_PREF_MAP_VIEW
             .compare_exchange(0, view as usize, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             TRAY_PREF_MAP_HANDLE.store(h as usize, Ordering::Release);
-            Some(view as *mut SharedTrayPrefCmd)
+            Some(cmd_ptr)
         } else {
             UnmapViewOfFile(view);
             CloseHandle(h);
             let cur = TRAY_PREF_MAP_VIEW.load(Ordering::Acquire);
             if cur != 0 {
-                Some(cur as *mut SharedTrayPrefCmd)
+                Some(cur as *const SharedTrayPrefCmd)
             } else {
                 None
             }
@@ -842,14 +910,15 @@ unsafe fn should_suppress_overflow() -> bool {
     let Some(ptr) = (unsafe { get_tray_pref_cmd() }) else {
         return false;
     };
-    let cmd = unsafe { &*ptr };
-    if cmd.magic != TRAY_PREF_MAGIC || cmd.version != TRAY_PREF_VERSION {
+    let magic = unsafe { ptr::read_volatile(ptr::addr_of!((*ptr).magic)) };
+    let version = unsafe { ptr::read_volatile(ptr::addr_of!((*ptr).version)) };
+    if magic != TRAY_PREF_MAGIC || version != TRAY_PREF_VERSION {
         return false;
     }
-    if cmd.suppress_overflow.load(Ordering::Acquire) == 0 {
+    if unsafe { (*ptr::addr_of!((*ptr).suppress_overflow)).load(Ordering::Acquire) } == 0 {
         return false;
     }
-    let hb = cmd.heartbeat_tick.load(Ordering::Acquire);
+    let hb = unsafe { (*ptr::addr_of!((*ptr).heartbeat_tick)).load(Ordering::Acquire) };
     let now = unsafe { GetTickCount64() };
     hb != 0 && now.wrapping_sub(hb) <= OVERFLOW_HEARTBEAT_TIMEOUT_MS
 }
@@ -863,8 +932,9 @@ unsafe fn sync_overflow_cloak(hwnd: isize) {
     {
         return;
     }
-    let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT) < 0 };
-    let want_cloak = !shift_held && unsafe { should_suppress_overflow() };
+    let _guard = AtomicFlagGuard(&IN_OVERFLOW_SYNC);
+    let suppress = unsafe { should_suppress_overflow() };
+    let want_cloak = suppress && unsafe { GetAsyncKeyState(VK_SHIFT) >= 0 };
     let mut cloaked: i32 = 0;
     let got_attr = unsafe {
         DwmGetWindowAttribute(
@@ -897,7 +967,6 @@ unsafe fn sync_overflow_cloak(hwnd: isize) {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_TRANSPARENT);
         }
     }
-    IN_OVERFLOW_SYNC.store(false, Ordering::Release);
 }
 
 unsafe fn is_in_main_exe(addr: usize) -> bool {
@@ -1059,18 +1128,65 @@ unsafe fn process_tray_pref_cmd() {
     {
         return;
     }
+    let _guard = AtomicFlagGuard(&IN_TRAY_PREF);
     let Some(cmd_ptr) = (unsafe { get_tray_pref_cmd() }) else {
-        IN_TRAY_PREF.store(false, Ordering::Release);
         return;
     };
-    let cmd = unsafe { &mut *cmd_ptr };
-    if cmd.magic != TRAY_PREF_MAGIC || cmd.version != TRAY_PREF_VERSION {
-        IN_TRAY_PREF.store(false, Ordering::Release);
+    let magic = unsafe { ptr::read_volatile(ptr::addr_of!((*cmd_ptr).magic)) };
+    let version = unsafe { ptr::read_volatile(ptr::addr_of!((*cmd_ptr).version)) };
+    if magic != TRAY_PREF_MAGIC || version != TRAY_PREF_VERSION {
         return;
     }
-    let seq = cmd.seq.load(Ordering::Acquire);
-    if seq == 0 || seq == cmd.done_seq.load(Ordering::Acquire) {
-        IN_TRAY_PREF.store(false, Ordering::Release);
+    let seq_ref = unsafe { &*ptr::addr_of!((*cmd_ptr).seq) };
+    let done_seq_ref = unsafe { &*ptr::addr_of!((*cmd_ptr).done_seq) };
+    let result_hr_ref = unsafe { &*ptr::addr_of!((*cmd_ptr).result_hr) };
+
+    let seq = seq_ref.load(Ordering::Acquire);
+    if seq == 0 || seq == done_seq_ref.load(Ordering::Acquire) {
+        return;
+    }
+
+    // Seqlock-style volatile snapshot so concurrent SHM writes can never produce a torn command.
+    let (
+        mut exe_buf,
+        mut txt_buf,
+        mut nid_buf,
+        owner_hwnd,
+        preference,
+        uid,
+        guid_data1,
+        guid_data2,
+        guid_data3,
+        guid_data4,
+        flags_a,
+        index_b,
+        callback_msg,
+        reserved_d,
+        reserved_e,
+        reserved_f,
+    ) = unsafe {
+        (
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).exe_name)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).icon_text)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).notification_id)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).owner_hwnd)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).preference)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).uid)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).guid_data1)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).guid_data2)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).guid_data3)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).guid_data4)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).flags_a)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).index_b)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).callback_msg)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).reserved_d)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).reserved_e)),
+            ptr::read_volatile(ptr::addr_of!((*cmd_ptr).reserved_f)),
+        )
+    };
+    core::sync::atomic::fence(Ordering::Acquire);
+    if seq_ref.load(Ordering::Acquire) != seq {
+        // Writer started a newer command mid-copy; discard torn snapshot.
         return;
     }
 
@@ -1087,9 +1203,6 @@ unsafe fn process_tray_pref_cmd() {
     let hr = if create_hr >= 0 && !raw_tn.is_null() {
         let tn = raw_tn as *mut ITrayNotifyWin8Raw;
         let vtbl = unsafe { &*(*tn).vtbl };
-        let mut exe_buf = cmd.exe_name;
-        let mut txt_buf = cmd.icon_text;
-        let mut nid_buf = cmd.notification_id;
         exe_buf[259] = 0;
         txt_buf[259] = 0;
         nid_buf[127] = 0;
@@ -1097,32 +1210,32 @@ unsafe fn process_tray_pref_cmd() {
             exe_name: exe_buf.as_mut_ptr(),
             icon_text: txt_buf.as_mut_ptr(),
             hicon: 0,
-            hwnd: cmd.owner_hwnd as usize as isize,
-            preference: cmd.preference,
-            uid: cmd.uid,
+            hwnd: owner_hwnd as usize as isize,
+            preference,
+            uid,
             guid_item: Guid {
-                data1: cmd.guid_data1,
-                data2: cmd.guid_data2,
-                data3: cmd.guid_data3,
-                data4: cmd.guid_data4,
+                data1: guid_data1,
+                data2: guid_data2,
+                data3: guid_data3,
+                data4: guid_data4,
             },
-            flags_a: cmd.flags_a,
-            index_b: cmd.index_b,
-            callback_msg: cmd.callback_msg,
-            reserved_d: cmd.reserved_d,
-            reserved_e: cmd.reserved_e,
+            flags_a,
+            index_b,
+            callback_msg,
+            reserved_d,
+            reserved_e,
             _pad1: 0,
             notification_id: if nid_buf[0] == 0 {
                 ptr::null_mut()
             } else {
                 nid_buf.as_mut_ptr()
             },
-            reserved_f: cmd.reserved_f,
+            reserved_f,
             _pad2: 0,
         };
 
         let set_pref_addr = vtbl.set_preference as usize;
-        let mut patched: Option<(*mut u8, [u8; 2], u32)> = None;
+        let mut _patch_guard: Option<PatchRestoreGuard> = None;
         if unsafe { is_in_main_exe(set_pref_addr) } {
             let fn_ptr = set_pref_addr as *const u8;
             let code_len = unsafe { readable_code_len(fn_ptr, 200) };
@@ -1133,49 +1246,48 @@ unsafe fn process_tray_pref_cmd() {
                     .wrapping_add(disp as isize) as *const u16;
                 unsafe { is_readable_immersive_pfn(target) }
             }) {
+                let target_off = patch_off + 2 + rel8 as usize;
                 let patch_ptr = unsafe { fn_ptr.add(patch_off) as *mut u8 };
-                let mut old_prot: u32 = 0;
-                if unsafe {
-                    VirtualProtect(
-                        patch_ptr.cast(),
-                        2,
-                        PAGE_EXECUTE_READWRITE,
-                        &mut old_prot,
-                    )
-                } != 0
-                {
-                    let orig = unsafe { [*patch_ptr, *patch_ptr.add(1)] };
-                    unsafe {
-                        ptr::write_volatile(patch_ptr, 0xEB);
-                        ptr::write_volatile(patch_ptr.add(1), rel8);
-                        let _ = FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), 2);
+                // Ensure the 16-bit write never crosses a 64-byte cache line and lands on `mov ebx, E_INVALIDARG`.
+                let same_cache_line = ((patch_ptr as usize) & 63) != 63;
+                let valid_target = target_off + 5 <= code.len()
+                    && code[target_off..target_off + 5] == [0xBB, 0x57, 0x00, 0x07, 0x80];
+                if same_cache_line && valid_target {
+                    let mut old_prot: u32 = 0;
+                    if unsafe {
+                        VirtualProtect(
+                            patch_ptr.cast(),
+                            2,
+                            PAGE_EXECUTE_READWRITE,
+                            &mut old_prot,
+                        )
+                    } != 0
+                    {
+                        let orig = unsafe { [*patch_ptr, *patch_ptr.add(1)] };
+                        unsafe {
+                            atomic_write_u16(patch_ptr, [0xEB, rel8]);
+                            let _ = FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), 2);
+                        }
+                        _patch_guard = Some(PatchRestoreGuard {
+                            patch_ptr,
+                            orig,
+                            old_prot,
+                        });
                     }
-                    patched = Some((patch_ptr, orig, old_prot));
                 }
             }
         }
 
         let call_hr = unsafe { (vtbl.set_preference)(raw_tn, &item) };
-
-        if let Some((patch_ptr, orig, old_prot)) = patched {
-            unsafe {
-                ptr::write_volatile(patch_ptr, orig[0]);
-                ptr::write_volatile(patch_ptr.add(1), orig[1]);
-                let _ = FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), 2);
-                let mut tmp: u32 = 0;
-                let _ = VirtualProtect(patch_ptr.cast(), 2, old_prot, &mut tmp);
-            }
-        }
-
+        drop(_patch_guard);
         unsafe { (vtbl.release)(raw_tn) };
         call_hr
     } else {
         create_hr
     };
 
-    cmd.result_hr.store(hr, Ordering::Release);
-    cmd.done_seq.store(seq, Ordering::Release);
-    IN_TRAY_PREF.store(false, Ordering::Release);
+    result_hr_ref.store(hr, Ordering::Release);
+    done_seq_ref.store(seq, Ordering::Release);
 }
 
 #[cfg(test)]

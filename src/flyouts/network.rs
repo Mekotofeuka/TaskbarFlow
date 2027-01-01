@@ -629,19 +629,17 @@ impl PortProto {
     }
 }
 
-static PORT_PROTO_CACHE: OnceLock<Mutex<HashMap<(u32, u16), PortProto>>> = OnceLock::new();
+struct PortProtoCacheState {
+    entries: HashMap<(u32, u16), (PortProto, Instant)>,
+    in_flight: std::collections::HashSet<(u32, u16)>,
+}
 
-/// Probes a local loopback listening TCP port once per `(pid, port)` with a 15ms timeout
-/// to distinguish real SOCKS5, HTTP, and Mixed (SOCKS5+HTTP) proxy ports.
-fn probe_local_port_proto(pid: u32, port: u16) -> PortProto {
-    let cache = PORT_PROTO_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = cache.lock()
-        && let Some(&p) = g.get(&(pid, port))
-    {
-        return p;
-    }
+static PORT_PROTO_CACHE: OnceLock<Mutex<PortProtoCacheState>> = OnceLock::new();
+const UNKNOWN_PROTO_TTL: Duration = Duration::from_secs(20);
+
+fn run_port_probe(port: u16) -> PortProto {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let timeout = Duration::from_millis(15);
+    let timeout = Duration::from_millis(25);
 
     let is_socks5 = TcpStream::connect_timeout(&addr, timeout)
         .ok()
@@ -655,12 +653,13 @@ fn probe_local_port_proto(pid: u32, port: u16) -> PortProto {
         })
         .unwrap_or(false);
 
+    // Use origin-form request so a real HTTP proxy answers locally instead of dialing 127.0.0.1:80.
     let is_http = TcpStream::connect_timeout(&addr, timeout)
         .ok()
         .and_then(|mut s| {
             let _ = s.set_read_timeout(Some(timeout));
             let _ = s.set_write_timeout(Some(timeout));
-            s.write_all(b"HEAD http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            s.write_all(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
                 .ok()?;
             let mut resp = [0u8; 5];
             s.read_exact(&mut resp).ok()?;
@@ -668,19 +667,52 @@ fn probe_local_port_proto(pid: u32, port: u16) -> PortProto {
         })
         .unwrap_or(false);
 
-    let proto = match (is_socks5, is_http) {
+    match (is_socks5, is_http) {
         (true, true) => PortProto::Mixed,
         (true, false) => PortProto::Socks5,
         (false, true) => PortProto::Http,
         (false, false) => PortProto::Unknown,
-    };
-    if let Ok(mut g) = cache.lock() {
-        if g.len() > 128 {
-            g.clear();
-        }
-        g.insert((pid, port), proto);
     }
-    proto
+}
+
+/// Non-blocking cache lookup for local proxy port type; schedules background probe on miss/TTL expiry
+/// so the flyout UI thread never blocks on loopback TCP timeouts.
+fn probe_local_port_proto(pid: u32, port: u16) -> PortProto {
+    let cache = PORT_PROTO_CACHE.get_or_init(|| {
+        Mutex::new(PortProtoCacheState {
+            entries: HashMap::new(),
+            in_flight: std::collections::HashSet::new(),
+        })
+    });
+    let mut should_spawn = false;
+    let mut cached_val = PortProto::Unknown;
+    if let Ok(mut g) = cache.lock() {
+        if let Some(&(proto, ts)) = g.entries.get(&(pid, port)) {
+            cached_val = proto;
+            let expired = proto == PortProto::Unknown && ts.elapsed() >= UNKNOWN_PROTO_TTL;
+            if !expired {
+                return proto;
+            }
+        }
+        if g.in_flight.len() < 16 && g.in_flight.insert((pid, port)) {
+            should_spawn = true;
+        }
+    }
+    if should_spawn {
+        std::thread::spawn(move || {
+            let proto = run_port_probe(port);
+            if let Some(c) = PORT_PROTO_CACHE.get()
+                && let Ok(mut g) = c.lock()
+            {
+                if g.entries.len() > 128 {
+                    g.entries.clear();
+                }
+                g.entries.insert((pid, port), (proto, Instant::now()));
+                g.in_flight.remove(&(pid, port));
+            }
+        });
+    }
+    cached_val
 }
 
 fn format_ports_and_badge(

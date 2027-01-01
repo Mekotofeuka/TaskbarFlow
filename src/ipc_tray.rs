@@ -147,7 +147,7 @@ struct DaemonCtx {
     config: RwLock<Config>,
     config_dirty: AtomicBool,
     config_path: PathBuf,
-    engine_tx: std::sync::mpsc::Sender<EngineCommand>,
+    engine_tx: crate::engine::EngineSender,
     telemetry: Arc<RwLock<EngineTelemetry>>,
     initial_telem_written: AtomicBool,
     last_telem_bytes: RwLock<Vec<u8>>,

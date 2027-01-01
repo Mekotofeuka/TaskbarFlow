@@ -355,6 +355,7 @@ pub fn emergency_restore_taskbars() {
         }
     }
     crate::flyouts::previews::set_native_thumbnail_cloaked(false);
+    crate::flyouts::tray_overflow::set_native_overflow_cloaked(false);
 }
 
 /// Returns true when an auto-hide taskbar is currently tucked off-screen (<= 6px visible inside monitor).

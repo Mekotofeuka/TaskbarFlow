@@ -2,15 +2,21 @@
 
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 const WCA_ACCENT_POLICY: u32 = 19;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const PAGE_NOACCESS: u32 = 0x01;
+const PAGE_GUARD: u32 = 0x100;
+const MEM_COMMIT: u32 = 0x1000;
 const FILE_MAP_READ_WRITE: u32 = 0x0006;
 const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0001;
 const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0002;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0004;
+const CLSCTX_INPROC_AND_LOCAL: u32 = 0x5;
+const VK_SHIFT: i32 = 0x10;
 
 pub const POLICY_MAGIC: u32 = 0x5446_5032; // "TFP2"
 pub const POLICY_VERSION: u32 = 2;
@@ -21,6 +27,12 @@ const THUMB_MAGIC: u32 = 0x5446_5431; // "TFT1"
 const THUMB_VERSION: u32 = 1;
 const THUMB_SYNC_MAGIC: usize = 0x5446_5448; // "TFTH"
 const THUMB_HEARTBEAT_TIMEOUT_MS: u64 = 5_000;
+
+const TRAY_PREF_MAGIC: u32 = 0x5446_5052; // "TFPR"
+const TRAY_PREF_VERSION: u32 = 1;
+const TRAY_PREF_SYNC_MAGIC: usize = 0x5446_5052; // "TFPR"
+const OVERFLOW_SYNC_MAGIC: usize = 0x5446_4F56; // "TFOV"
+const OVERFLOW_HEARTBEAT_TIMEOUT_MS: u64 = 5_000;
 
 const WM_NULL: u32 = 0x0000;
 const WM_SHOWWINDOW: u32 = 0x0018;
@@ -49,6 +61,110 @@ struct SharedThumbControl {
     _pad: u32,
     heartbeat_tick: AtomicU64,
 }
+
+#[repr(C)]
+struct SharedTrayPrefCmd {
+    magic: u32,
+    version: u32,
+    suppress_overflow: AtomicU32,
+    seq: AtomicU32,
+    done_seq: AtomicU32,
+    result_hr: AtomicI32,
+    heartbeat_tick: AtomicU64,
+    owner_hwnd: u64,
+    uid: u32,
+    preference: u32,
+    guid_data1: u32,
+    guid_data2: u16,
+    guid_data3: u16,
+    guid_data4: [u8; 8],
+    flags_a: u32,
+    index_b: u32,
+    callback_msg: u32,
+    reserved_d: u32,
+    reserved_e: u32,
+    reserved_f: u32,
+    exe_name: [u16; 260],
+    icon_text: [u16; 260],
+    notification_id: [u16; 128],
+}
+
+const _: () = assert!(core::mem::size_of::<SharedTrayPrefCmd>() == 1384);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NotifyItemRaw {
+    exe_name: *mut u16,
+    icon_text: *mut u16,
+    hicon: isize,
+    hwnd: isize,
+    preference: u32,
+    uid: u32,
+    guid_item: Guid,
+    flags_a: u32,
+    index_b: u32,
+    callback_msg: u32,
+    reserved_d: u32,
+    reserved_e: u32,
+    _pad1: u32,
+    notification_id: *mut u16,
+    reserved_f: u32,
+    _pad2: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<NotifyItemRaw>() == 96);
+
+#[repr(C)]
+struct ITrayNotifyWin8Vtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    register_callback: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32) -> i32,
+    unregister_callback: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    set_preference: unsafe extern "system" fn(*mut c_void, *const NotifyItemRaw) -> i32,
+}
+
+#[repr(C)]
+struct ITrayNotifyWin8Raw {
+    vtbl: *const ITrayNotifyWin8Vtbl,
+}
+
+#[repr(C)]
+struct MemoryBasicInformation {
+    base_address: *mut c_void,
+    allocation_base: *mut c_void,
+    allocation_protect: u32,
+    _pad0: u32,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    ty: u32,
+    _pad1: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<MemoryBasicInformation>() == 48);
+
+const CLSID_TRAY_NOTIFY: Guid = Guid {
+    data1: 0x25DE_AD04,
+    data2: 0x1EAC,
+    data3: 0x4911,
+    data4: [0x9E, 0x3A, 0xAD, 0x0A, 0x4A, 0xB5, 0x60, 0xFD],
+};
+const IID_ITRAY_NOTIFY_WIN8: Guid = Guid {
+    data1: 0xD133_CE13,
+    data2: 0x3537,
+    data3: 0x48BA,
+    data4: [0x93, 0xA7, 0xAF, 0xCD, 0x5D, 0x20, 0x53, 0xB4],
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -105,12 +221,15 @@ type NtUserSetWcaFn = unsafe extern "system" fn(isize, *mut WindowCompositionAtt
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
     fn GetCurrentProcessId() -> u32;
     fn GetModuleFileNameW(h_module: *mut c_void, buf: *mut u16, size: u32) -> u32;
     fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
     fn GetModuleHandleExW(flags: u32, module_name: *const u16, ph_module: *mut *mut c_void) -> i32;
     fn GetProcAddress(h_module: *mut c_void, proc_name: *const u8) -> *mut c_void;
     fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+    fn VirtualQuery(addr: *const c_void, buf: *mut MemoryBasicInformation, len: usize) -> usize;
+    fn FlushInstructionCache(h_process: *mut c_void, base_addr: *const c_void, size: usize) -> i32;
     fn OpenFileMappingW(desired_access: u32, inherit: i32, name: *const u16) -> *mut c_void;
     fn MapViewOfFile(mapping: *mut c_void, access: u32, off_hi: u32, off_lo: u32, bytes: usize) -> *mut c_void;
     fn UnmapViewOfFile(base: *const c_void) -> i32;
@@ -124,6 +243,18 @@ unsafe extern "system" {
     fn GetClassNameW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoCreateInstance(
+        rclsid: *const Guid,
+        p_unk_outer: *mut c_void,
+        dw_cls_context: u32,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> i32;
 }
 
 #[link(name = "dwmapi")]
@@ -140,6 +271,10 @@ static MAP_VIEW: AtomicUsize = AtomicUsize::new(0);
 static THUMB_MAP_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static THUMB_MAP_VIEW: AtomicUsize = AtomicUsize::new(0);
 static IN_THUMB_SYNC: AtomicBool = AtomicBool::new(false);
+static TRAY_PREF_MAP_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static TRAY_PREF_MAP_VIEW: AtomicUsize = AtomicUsize::new(0);
+static IN_TRAY_PREF: AtomicBool = AtomicBool::new(false);
+static IN_OVERFLOW_SYNC: AtomicBool = AtomicBool::new(false);
 
 // UTF-16 NUL-terminated constants.
 const USER32_W: &[u16] = &[
@@ -170,6 +305,26 @@ const THUMB_CLASS_W: &[u16] = &[
     b'b' as u16, b'n' as u16, b'a' as u16, b'i' as u16, b'l' as u16, b'W' as u16,
     b'n' as u16, b'd' as u16,
 ];
+const TRAY_PREF_MAPPING_NAME_W: &[u16] = &[
+    b'L' as u16, b'o' as u16, b'c' as u16, b'a' as u16, b'l' as u16, b'\\' as u16,
+    b'T' as u16, b'a' as u16, b's' as u16, b'k' as u16, b'b' as u16, b'a' as u16,
+    b'r' as u16, b'F' as u16, b'l' as u16, b'o' as u16, b'w' as u16, b'_' as u16,
+    b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, b'P' as u16, b'r' as u16,
+    b'e' as u16, b'f' as u16, b'_' as u16, b'v' as u16, b'1' as u16, 0,
+];
+const OVERFLOW_CLASS_W: &[u16] = &[
+    b'N' as u16, b'o' as u16, b't' as u16, b'i' as u16, b'f' as u16, b'y' as u16,
+    b'I' as u16, b'c' as u16, b'o' as u16, b'n' as u16, b'O' as u16, b'v' as u16,
+    b'e' as u16, b'r' as u16, b'f' as u16, b'l' as u16, b'o' as u16, b'w' as u16,
+    b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16,
+];
+const IMMERSIVE_PFN_PREFIX_W: &[u16] = &[
+    b'w' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16,
+    b's' as u16, b'.' as u16, b'i' as u16, b'm' as u16, b'm' as u16, b'e' as u16,
+    b'r' as u16, b's' as u16, b'i' as u16, b'v' as u16, b'e' as u16, b'c' as u16,
+    b'o' as u16, b'n' as u16, b't' as u16, b'r' as u16, b'o' as u16, b'l' as u16,
+    b'p' as u16, b'a' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+];
 const HOOK_DLL_SUBSTR: &[u16] = &[
     b't' as u16, b'a' as u16, b's' as u16, b'k' as u16, b'b' as u16, b'a' as u16,
     b'r' as u16, b'f' as u16, b'l' as u16, b'o' as u16, b'w' as u16, b'h' as u16,
@@ -191,11 +346,20 @@ pub unsafe extern "system" fn CallWndProcHook(code: i32, wparam: usize, lparam: 
     }
     if code >= 0 && lparam != 0 {
         let cwp = unsafe { &*(lparam as *const CwpStruct) };
-        let interesting = cwp.message == WM_SHOWWINDOW
+        if cwp.message == WM_NULL && cwp.wparam == TRAY_PREF_SYNC_MAGIC {
+            unsafe { process_tray_pref_cmd() };
+        }
+        let thumb_interesting = cwp.message == WM_SHOWWINDOW
             || cwp.message == WM_WINDOWPOSCHANGING
             || (cwp.message == WM_NULL && cwp.wparam == THUMB_SYNC_MAGIC);
-        if interesting && cwp.hwnd != 0 && unsafe { is_thumbnail_wnd(cwp.hwnd) } {
+        if thumb_interesting && cwp.hwnd != 0 && unsafe { is_thumbnail_wnd(cwp.hwnd) } {
             unsafe { sync_thumbnail_cloak(cwp.hwnd) };
+        }
+        let ov_interesting = cwp.message == WM_SHOWWINDOW
+            || cwp.message == WM_WINDOWPOSCHANGING
+            || (cwp.message == WM_NULL && cwp.wparam == OVERFLOW_SYNC_MAGIC);
+        if ov_interesting && cwp.hwnd != 0 && unsafe { is_overflow_wnd(cwp.hwnd) } {
+            unsafe { sync_overflow_cloak(cwp.hwnd) };
         }
     }
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
@@ -617,4 +781,434 @@ unsafe fn sync_thumbnail_cloak(hwnd: isize) {
         }
     }
     IN_THUMB_SYNC.store(false, Ordering::Release);
+}
+
+unsafe fn is_overflow_wnd(hwnd: isize) -> bool {
+    let mut buf = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len as usize != OVERFLOW_CLASS_W.len() {
+        return false;
+    }
+    buf[..OVERFLOW_CLASS_W.len()] == *OVERFLOW_CLASS_W
+}
+
+unsafe fn get_tray_pref_cmd() -> Option<*mut SharedTrayPrefCmd> {
+    let existing = TRAY_PREF_MAP_VIEW.load(Ordering::Acquire);
+    if existing != 0 {
+        return Some(existing as *mut SharedTrayPrefCmd);
+    }
+    unsafe {
+        let h = OpenFileMappingW(FILE_MAP_READ_WRITE, 0, TRAY_PREF_MAPPING_NAME_W.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(
+            h,
+            FILE_MAP_READ_WRITE,
+            0,
+            0,
+            core::mem::size_of::<SharedTrayPrefCmd>(),
+        );
+        if view.is_null() {
+            CloseHandle(h);
+            return None;
+        }
+        let cmd = &*(view as *const SharedTrayPrefCmd);
+        if cmd.magic != TRAY_PREF_MAGIC || cmd.version != TRAY_PREF_VERSION {
+            UnmapViewOfFile(view);
+            CloseHandle(h);
+            return None;
+        }
+        if TRAY_PREF_MAP_VIEW
+            .compare_exchange(0, view as usize, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            TRAY_PREF_MAP_HANDLE.store(h as usize, Ordering::Release);
+            Some(view as *mut SharedTrayPrefCmd)
+        } else {
+            UnmapViewOfFile(view);
+            CloseHandle(h);
+            let cur = TRAY_PREF_MAP_VIEW.load(Ordering::Acquire);
+            if cur != 0 {
+                Some(cur as *mut SharedTrayPrefCmd)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+unsafe fn should_suppress_overflow() -> bool {
+    let Some(ptr) = (unsafe { get_tray_pref_cmd() }) else {
+        return false;
+    };
+    let cmd = unsafe { &*ptr };
+    if cmd.magic != TRAY_PREF_MAGIC || cmd.version != TRAY_PREF_VERSION {
+        return false;
+    }
+    if cmd.suppress_overflow.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let hb = cmd.heartbeat_tick.load(Ordering::Acquire);
+    let now = unsafe { GetTickCount64() };
+    hb != 0 && now.wrapping_sub(hb) <= OVERFLOW_HEARTBEAT_TIMEOUT_MS
+}
+
+/// Applies in-process DWMWA_CLOAK + WS_EX_TRANSPARENT on `NotifyIconOverflowWindow` while our
+/// Liquid Glass tray overflow is enabled (Shift bypasses so native fallback stays accessible).
+unsafe fn sync_overflow_cloak(hwnd: isize) {
+    if IN_OVERFLOW_SYNC
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT) < 0 };
+    let want_cloak = !shift_held && unsafe { should_suppress_overflow() };
+    let mut cloaked: i32 = 0;
+    let got_attr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut i32).cast(),
+            core::mem::size_of::<i32>() as u32,
+        )
+    };
+    if got_attr != 0 || (cloaked != 0) != want_cloak {
+        let val: i32 = if want_cloak { 1 } else { 0 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&val as *const i32).cast(),
+                core::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if want_cloak {
+        if (ex & WS_EX_TRANSPARENT) == 0 {
+            unsafe {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT);
+            }
+        }
+    } else if (ex & WS_EX_TRANSPARENT) != 0 {
+        unsafe {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_TRANSPARENT);
+        }
+    }
+    IN_OVERFLOW_SYNC.store(false, Ordering::Release);
+}
+
+unsafe fn is_in_main_exe(addr: usize) -> bool {
+    let exe = unsafe { GetModuleHandleW(ptr::null()) };
+    if exe.is_null() {
+        return false;
+    }
+    let mut hmod: *mut c_void = ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr as *const u16,
+            &mut hmod,
+        )
+    };
+    ok != 0 && hmod == exe
+}
+
+unsafe fn is_readable_immersive_pfn(addr: *const u16) -> bool {
+    let mut mbi = MemoryBasicInformation {
+        base_address: ptr::null_mut(),
+        allocation_base: ptr::null_mut(),
+        allocation_protect: 0,
+        _pad0: 0,
+        region_size: 0,
+        state: 0,
+        protect: 0,
+        ty: 0,
+        _pad1: 0,
+    };
+    let queried = unsafe {
+        VirtualQuery(
+            addr.cast(),
+            &mut mbi,
+            core::mem::size_of::<MemoryBasicInformation>(),
+        )
+    };
+    if queried == 0 || mbi.state != MEM_COMMIT {
+        return false;
+    }
+    if (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+        return false;
+    }
+    let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+    let need_bytes = IMMERSIVE_PFN_PREFIX_W.len() * 2;
+    if (addr as usize).saturating_add(need_bytes) > region_end {
+        return false;
+    }
+    for (i, &want) in IMMERSIVE_PFN_PREFIX_W.iter().enumerate() {
+        let mut ch = unsafe { ptr::read_unaligned(addr.add(i)) };
+        if (b'A' as u16..=b'Z' as u16).contains(&ch) {
+            ch += 32;
+        }
+        if ch != want {
+            return false;
+        }
+    }
+    true
+}
+
+/// Dynamically locates the Win10 22H2 `windows.immersivecontrolpanel` PFN guard inside
+/// `CTrayNotify::SetPreference` without hardcoded RVAs. Returns `(call_offset, short_jmp_rel8)`.
+fn find_pfn_gate_offsets(
+    code: &[u8],
+    is_immersive_str_at: impl Fn(usize, i32) -> bool,
+) -> Option<(usize, u8)> {
+    let scan_end = code.len().min(180);
+    if scan_end < 16 {
+        return None;
+    }
+    for i in 0..scan_end.saturating_sub(7) {
+        let b0 = code[i];
+        let b1 = code[i + 1];
+        let b2 = code[i + 2];
+        if (b0 == 0x48 || b0 == 0x4C) && b1 == 0x8D && (b2 & 0xC7) == 0x05 {
+            let disp = i32::from_le_bytes([code[i + 3], code[i + 4], code[i + 5], code[i + 6]]);
+            if !is_immersive_str_at(i + 7, disp) {
+                continue;
+            }
+            // Locate `cmp eax, 2; je rel8` (`83 F8 02 74 <rel8>`) following the PFN string load.
+            let fwd_end = (i + 48).min(code.len().saturating_sub(5));
+            let mut allowed_off: Option<usize> = None;
+            for j in (i + 7)..=fwd_end {
+                if code[j] == 0x83
+                    && code[j + 1] == 0xF8
+                    && code[j + 2] == 0x02
+                    && code[j + 3] == 0x74
+                {
+                    let rel = code[j + 4] as i8 as isize;
+                    let target = (j as isize) + 5 + rel;
+                    if target > j as isize && (target as usize) < code.len() {
+                        allowed_off = Some(target as usize);
+                        break;
+                    }
+                }
+            }
+            let allowed = allowed_off?;
+            // Locate the preceding `call GetPackageFamilyName` (`E8 <rel32>`) right before `test eax, eax; jns`.
+            let back_start = i.saturating_sub(48);
+            for k in (back_start..i.saturating_sub(7)).rev() {
+                if code[k] != 0xE8 {
+                    continue;
+                }
+                let ok_tail = (k + 10 <= i
+                    && code[k + 5] == 0x8B
+                    && code[k + 6] == 0xD8
+                    && code[k + 7] == 0x85
+                    && code[k + 8] == 0xC0
+                    && code[k + 9] == 0x79)
+                    || (k + 8 <= i
+                        && code[k + 5] == 0x85
+                        && code[k + 6] == 0xC0
+                        && code[k + 7] == 0x79);
+                if ok_tail {
+                    let delta = (allowed as isize) - (k as isize + 2);
+                    if (1..=127).contains(&delta) {
+                        return Some((k, delta as u8));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn readable_code_len(addr: *const u8, max_len: usize) -> usize {
+    let mut mbi = MemoryBasicInformation {
+        base_address: ptr::null_mut(),
+        allocation_base: ptr::null_mut(),
+        allocation_protect: 0,
+        _pad0: 0,
+        region_size: 0,
+        state: 0,
+        protect: 0,
+        ty: 0,
+        _pad1: 0,
+    };
+    let queried = unsafe {
+        VirtualQuery(
+            addr.cast(),
+            &mut mbi,
+            core::mem::size_of::<MemoryBasicInformation>(),
+        )
+    };
+    if queried == 0 || mbi.state != MEM_COMMIT || (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+        return 0;
+    }
+    let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+    region_end.saturating_sub(addr as usize).min(max_len)
+}
+
+/// Executes `ITrayNotifyWin8::SetPreference` directly on Explorer's taskbar STA thread.
+/// If the Win10 22H2 UWP PFN gate is present, temporarily skips it for the duration of this
+/// synchronous single-thread call and immediately restores the original 2 bytes before returning.
+unsafe fn process_tray_pref_cmd() {
+    if IN_TRAY_PREF
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let Some(cmd_ptr) = (unsafe { get_tray_pref_cmd() }) else {
+        IN_TRAY_PREF.store(false, Ordering::Release);
+        return;
+    };
+    let cmd = unsafe { &mut *cmd_ptr };
+    if cmd.magic != TRAY_PREF_MAGIC || cmd.version != TRAY_PREF_VERSION {
+        IN_TRAY_PREF.store(false, Ordering::Release);
+        return;
+    }
+    let seq = cmd.seq.load(Ordering::Acquire);
+    if seq == 0 || seq == cmd.done_seq.load(Ordering::Acquire) {
+        IN_TRAY_PREF.store(false, Ordering::Release);
+        return;
+    }
+
+    let mut raw_tn: *mut c_void = ptr::null_mut();
+    let create_hr = unsafe {
+        CoCreateInstance(
+            &CLSID_TRAY_NOTIFY,
+            ptr::null_mut(),
+            CLSCTX_INPROC_AND_LOCAL,
+            &IID_ITRAY_NOTIFY_WIN8,
+            &mut raw_tn,
+        )
+    };
+    let hr = if create_hr >= 0 && !raw_tn.is_null() {
+        let tn = raw_tn as *mut ITrayNotifyWin8Raw;
+        let vtbl = unsafe { &*(*tn).vtbl };
+        let mut exe_buf = cmd.exe_name;
+        let mut txt_buf = cmd.icon_text;
+        let mut nid_buf = cmd.notification_id;
+        exe_buf[259] = 0;
+        txt_buf[259] = 0;
+        nid_buf[127] = 0;
+        let item = NotifyItemRaw {
+            exe_name: exe_buf.as_mut_ptr(),
+            icon_text: txt_buf.as_mut_ptr(),
+            hicon: 0,
+            hwnd: cmd.owner_hwnd as usize as isize,
+            preference: cmd.preference,
+            uid: cmd.uid,
+            guid_item: Guid {
+                data1: cmd.guid_data1,
+                data2: cmd.guid_data2,
+                data3: cmd.guid_data3,
+                data4: cmd.guid_data4,
+            },
+            flags_a: cmd.flags_a,
+            index_b: cmd.index_b,
+            callback_msg: cmd.callback_msg,
+            reserved_d: cmd.reserved_d,
+            reserved_e: cmd.reserved_e,
+            _pad1: 0,
+            notification_id: if nid_buf[0] == 0 {
+                ptr::null_mut()
+            } else {
+                nid_buf.as_mut_ptr()
+            },
+            reserved_f: cmd.reserved_f,
+            _pad2: 0,
+        };
+
+        let set_pref_addr = vtbl.set_preference as usize;
+        let mut patched: Option<(*mut u8, [u8; 2], u32)> = None;
+        if unsafe { is_in_main_exe(set_pref_addr) } {
+            let fn_ptr = set_pref_addr as *const u8;
+            let code_len = unsafe { readable_code_len(fn_ptr, 200) };
+            let code = unsafe { core::slice::from_raw_parts(fn_ptr, code_len) };
+            if let Some((patch_off, rel8)) = find_pfn_gate_offsets(code, |next_off, disp| {
+                let target = (set_pref_addr as isize)
+                    .wrapping_add(next_off as isize)
+                    .wrapping_add(disp as isize) as *const u16;
+                unsafe { is_readable_immersive_pfn(target) }
+            }) {
+                let patch_ptr = unsafe { fn_ptr.add(patch_off) as *mut u8 };
+                let mut old_prot: u32 = 0;
+                if unsafe {
+                    VirtualProtect(
+                        patch_ptr.cast(),
+                        2,
+                        PAGE_EXECUTE_READWRITE,
+                        &mut old_prot,
+                    )
+                } != 0
+                {
+                    let orig = unsafe { [*patch_ptr, *patch_ptr.add(1)] };
+                    unsafe {
+                        ptr::write_volatile(patch_ptr, 0xEB);
+                        ptr::write_volatile(patch_ptr.add(1), rel8);
+                        let _ = FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), 2);
+                    }
+                    patched = Some((patch_ptr, orig, old_prot));
+                }
+            }
+        }
+
+        let call_hr = unsafe { (vtbl.set_preference)(raw_tn, &item) };
+
+        if let Some((patch_ptr, orig, old_prot)) = patched {
+            unsafe {
+                ptr::write_volatile(patch_ptr, orig[0]);
+                ptr::write_volatile(patch_ptr.add(1), orig[1]);
+                let _ = FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), 2);
+                let mut tmp: u32 = 0;
+                let _ = VirtualProtect(patch_ptr.cast(), 2, old_prot, &mut tmp);
+            }
+        }
+
+        unsafe { (vtbl.release)(raw_tn) };
+        call_hr
+    } else {
+        create_hr
+    };
+
+    cmd.result_hr.store(hr, Ordering::Release);
+    cmd.done_seq.store(seq, Ordering::Release);
+    IN_TRAY_PREF.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pfn_gate_scanner_matches_win10_22h2_set_preference_and_rejects_junk() {
+        // Real prologue bytes from Win10 22H2 19045.7807 explorer.exe CTrayNotify::SetPreference.
+        let sample: [u8; 192] = [
+            0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7c, 0x24, 0x20, 0x55,
+            0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8b, 0xec, 0x48, 0x83, 0xec, 0x50, 0x48,
+            0x8b, 0xfa, 0x4c, 0x8b, 0xf9, 0x48, 0x83, 0x65, 0xe0, 0x00, 0x48, 0x83, 0x65, 0xe8, 0x00, 0x48,
+            0x83, 0x65, 0xf0, 0x00, 0x48, 0x8d, 0x4d, 0xe0, 0xe8, 0xef, 0xdb, 0xe1, 0xff, 0x48, 0x83, 0xce,
+            0xff, 0x48, 0x89, 0x75, 0xe8, 0x48, 0x89, 0x75, 0xf0, 0x48, 0x8d, 0x4d, 0xe0, 0xe8, 0xce, 0x30,
+            0x09, 0x00, 0x8b, 0xd8, 0x85, 0xc0, 0x79, 0x0a, 0x44, 0x8b, 0xc8, 0xba, 0xed, 0x01, 0x00, 0x00,
+            0xeb, 0x36, 0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, 0x44, 0x8b, 0xce, 0x4c, 0x8d, 0x05,
+            0xac, 0x97, 0x17, 0x00, 0x8b, 0xd6, 0x48, 0x8b, 0x4d, 0xe0, 0x48, 0xff, 0x15, 0x2f, 0xa4, 0x13,
+            0x00, 0x0f, 0x1f, 0x44, 0x00, 0x00, 0x83, 0xf8, 0x02, 0x74, 0x22, 0xbb, 0x05, 0x00, 0x07, 0x80,
+            0x44, 0x8b, 0xcb, 0xba, 0xf1, 0x01, 0x00, 0x00, 0x4c, 0x8d, 0x05, 0xd1, 0x1f, 0x14, 0x00, 0x48,
+            0x8b, 0x4d, 0x28, 0xe8, 0xd4, 0xec, 0xdf, 0xff, 0xe9, 0xd3, 0x01, 0x00, 0x00, 0xbb, 0x57, 0x00,
+            0x07, 0x80, 0x44, 0x8b, 0x77, 0x20, 0x41, 0x81, 0xfe, 0x00, 0x80, 0x00, 0x00, 0x75, 0x19, 0x49,
+        ];
+        let found = find_pfn_gate_offsets(&sample, |_next, disp| disp == 0x0017_97ac);
+        assert_eq!(found, Some((0x4d, 0x5e)));
+        // Target offset 0x4d + 2 + 0x5e == 0xad (`mov ebx, E_INVALIDARG`).
+        let (off, rel) = found.unwrap();
+        let target = off + 2 + rel as usize;
+        assert_eq!(target, 0xad);
+        assert_eq!(&sample[target..target + 5], &[0xbb, 0x57, 0x00, 0x07, 0x80]);
+
+        // Must never match if the string check fails or bytes are unrelated.
+        assert_eq!(find_pfn_gate_offsets(&sample, |_, _| false), None);
+        assert_eq!(find_pfn_gate_offsets(&[0x90; 192], |_, _| true), None);
+    }
 }

@@ -64,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_OBJECT_SHOW, FindWindowExW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetShellWindow, GetWindowThreadProcessId, HCURSOR, HHOOK, HWND_TOPMOST, ICONINFO, IDC_ARROW,
-    IDC_IBEAM, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG, MSLLHOOKSTRUCT,
+    IDC_HAND, IDC_IBEAM, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG, MSLLHOOKSTRUCT,
     MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
     RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
@@ -624,6 +624,7 @@ fn emergency_recovery_now(shared: &SharedFlyoutState, reason: &str) {
     emergency_unhook_all();
     previews::deactivate_live_preview();
     previews::set_native_thumbnail_cloaked(false);
+    tray_overflow::set_native_overflow_cloaked(false);
     win32_api::emergency_restore_taskbars();
     let fhwnd = HWND(shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
     if !fhwnd.is_invalid() {
@@ -887,6 +888,7 @@ impl FlyoutHandle {
         }
         emergency_unhook_all();
         previews::set_native_thumbnail_cloaked(false);
+        tray_overflow::set_native_overflow_cloaked(false);
         let hwnd = HWND(self.shared.flyout_hwnd.load(Ordering::Acquire) as *mut c_void);
         if !hwnd.is_invalid() {
             unsafe {
@@ -1051,6 +1053,11 @@ fn are_previews_enabled(shared: &SharedFlyoutState) -> bool {
     (flags & FLAG_PAUSED) == 0 && (flags & FLAG_PREVIEWS) != 0
 }
 
+fn are_overflow_enabled(shared: &SharedFlyoutState) -> bool {
+    let flags = shared.enabled_flags.load(Ordering::Acquire);
+    (flags & FLAG_PAUSED) == 0 && (flags & FLAG_OVERFLOW) != 0
+}
+
 /// Dedicated STA background thread for taskbar hit-rect & MSAA button scanning so Explorer IPC never stalls UI or hooks.
 fn run_rects_sync_thread(shared: Arc<SharedFlyoutState>) {
     unsafe {
@@ -1059,6 +1066,7 @@ fn run_rects_sync_thread(shared: Arc<SharedFlyoutState>) {
     let mut last_full = Instant::now() - Duration::from_secs(10);
     while !shared.shutdown_requested.load(Ordering::Acquire) {
         previews::pulse_thumbnail_heartbeat();
+        tray_overflow::pulse_overflow_heartbeat();
         let dirty = shared.rects_dirty.swap(false, Ordering::AcqRel);
         if dirty || last_full.elapsed() >= Duration::from_secs(2) {
             if let Some(pid) = win32_api::find_explorer_pid() {
@@ -1670,9 +1678,12 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         }
     });
 
-    // Proactively enable in-process DWMWA_CLOAK on Explorer's TaskListThumbnailWnd when previews are enabled.
+    // Proactively enable in-process DWMWA_CLOAK on Explorer's TaskListThumbnailWnd / NotifyIconOverflowWindow.
     if are_previews_enabled(&shared) {
         previews::set_native_thumbnail_cloaked(true);
+    }
+    if are_overflow_enabled(&shared) {
+        tray_overflow::set_native_overflow_cloaked(true);
     }
 
     // Install lightweight EVENT_OBJECT_SHOW-only hook for Explorer `tooltips_class32` suppression.
@@ -1787,6 +1798,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
             let _ = UnhookWinEvent(tooltip_hook);
         }
         previews::set_native_thumbnail_cloaked(false);
+        tray_overflow::set_native_overflow_cloaked(false);
         let _ = DestroyWindow(preview_hwnd);
         let _ = DestroyWindow(flyout_hwnd);
         if !owner_hwnd.is_invalid() {
@@ -3278,6 +3290,9 @@ impl UiThreadState {
         if !self.was_on_taskbar_icons {
             self.was_on_taskbar_icons = true;
             previews::set_native_thumbnail_cloaked(true);
+            if are_overflow_enabled(&self.shared) {
+                tray_overflow::set_native_overflow_cloaked(true);
+            }
             if self.last_buttons_refresh_req.elapsed() >= Duration::from_millis(400) {
                 self.last_buttons_refresh_req = Instant::now();
                 self.shared.request_rects_refresh();
@@ -3494,13 +3509,17 @@ unsafe extern "system" fn flyout_wnd_proc(
                     && !info.owner_hwnd.is_invalid()
                     && classify_tray_tooltip(&info.tooltip).is_none()
                 {
-                    tray_overflow::set_tray_icon_promoted_async(
+                    let shared_cb = Arc::clone(shared);
+                    tray_overflow::set_tray_icon_promoted_async_with_callback(
                         info.owner_hwnd,
                         info.uid,
                         info.exe_path,
                         false,
+                        25,
+                        Some(Box::new(move || {
+                            shared_cb.request_rects_refresh();
+                        })),
                     );
-                    shared.request_rects_refresh();
                 }
             }
             LRESULT(0)
@@ -3619,6 +3638,8 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let mut ops = DeferredWinOps::default();
                 let previews_on = !cfg.paused && cfg.flyout_previews;
                 previews::set_native_thumbnail_cloaked(previews_on);
+                let overflow_on = !cfg.paused && cfg.flyout_tray_overflow;
+                tray_overflow::set_native_overflow_cloaked(overflow_on);
                 if !previews_on {
                     ops = st.close_preview();
                 }
@@ -3705,6 +3726,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                     shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
                 }
                 previews::pulse_thumbnail_heartbeat();
+                tray_overflow::pulse_overflow_heartbeat();
                 let _ = with_ui(|st| {
                     st.maybe_prewarm_start_icons();
                     st.maybe_check_due_reminders();
@@ -3775,8 +3797,7 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = unpack_xy(lparam);
-            let mut native_drag: Option<(isize, u32, i32, i32)> = None;
-            let ops = with_ui(|st| {
+            let _ = with_ui(|st| {
                 if !st.flyout_tracking_mouse {
                     st.flyout_tracking_mouse = true;
                     track_mouse_leave(hwnd);
@@ -3796,44 +3817,19 @@ unsafe extern "system" fn flyout_wnd_proc(
                     }
                     ActiveFlyout::Network(s) => { s.on_mouse_move(x, y); true }
                     ActiveFlyout::TrayOverflow(s) => {
-                        let c = s.on_mouse_move(
-                            x,
-                            y,
-                            st.active_rect.left + x,
-                            st.active_rect.top + y,
-                        );
-                        native_drag = s.take_pending_native_drag();
-                        c
+                        s.on_mouse_move(x, y, st.active_rect.left + x, st.active_rect.top + y)
                     }
                     ActiveFlyout::StartMenu(s) => s.on_mouse_move(x, y, w, Some(&st.renderer)),
                     ActiveFlyout::Language(s) => { s.on_mouse_move(x, y); true }
                     ActiveFlyout::ContextMenu(s) => s.on_mouse_move(x, y),
                     ActiveFlyout::None => false,
                 };
-                if native_drag.is_some() {
-                    st.shared.flyout_captured.store(false, Ordering::Release);
-                    let mut close_ops = st.close_flyout();
-                    close_ops.release_capture = true;
-                    st.shared.request_rects_refresh();
-                    return close_ops;
-                }
                 if resized {
                     st.relayout_and_redraw_active();
                 } else if changed && st.anim_start.is_none() {
                     st.redraw_active(255, 0);
                 }
-                DeferredWinOps::default()
-            })
-            .unwrap_or_default();
-            ops.execute();
-            if let Some((owner_raw, uid, sx, sy)) = native_drag {
-                tray_overflow::handoff_native_overflow_drag(
-                    HWND(owner_raw as *mut c_void),
-                    uid,
-                    sx,
-                    sy,
-                );
-            }
+            });
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -4094,14 +4090,23 @@ unsafe extern "system" fn flyout_wnd_proc(
                         let _ = unsafe { GetCursorPos(&mut pt) };
                         let dropped_on_tray = !pt_in_rect(pt, st.active_rect)
                             && (st.shared.rects.try_read().ok().is_some_and(|r| {
-                                r.notify_rects.iter().any(|&rc| pt_in_rect(pt, rc))
-                                    || r.taskbar_rects.iter().any(|&rc| pt_in_rect(pt, rc))
+                                let over_chevron = r.chevron_rects.iter().any(|&rc| pt_in_rect(pt, rc));
+                                !over_chevron
+                                    && (r.notify_rects.iter().any(|&rc| pt_in_rect(pt, rc))
+                                        || r.taskbar_rects.iter().any(|&rc| pt_in_rect(pt, rc)))
                             }) || crate::tray_mirror::current_mirror_rects()
                                 .iter()
                                 .any(|&rc| pt_in_rect(pt, rc)));
                         st.shared.flyout_captured.store(false, Ordering::Release);
                         ops.release_capture = true;
-                        match s.on_mouse_up(pt.x, pt.y, dropped_on_tray) {
+                        let shared_cb = Arc::clone(&st.shared);
+                        let on_promoted: Option<Box<dyn FnOnce() + Send>> = dropped_on_tray
+                            .then(|| {
+                                Box::new(move || {
+                                    shared_cb.request_rects_refresh();
+                                }) as Box<dyn FnOnce() + Send>
+                            });
+                        match s.on_mouse_up(pt.x, pt.y, dropped_on_tray, on_promoted) {
                             TrayOverflowAction::Promoted => {
                                 st.shared.request_rects_refresh();
                                 let mut close_ops = st.close_flyout();
@@ -4467,6 +4472,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                     }
                     ActiveFlyout::Clock(s) if have_pt && s.is_over_text_input_at(lx, ly, w) => {
                         return (None, IDC_IBEAM);
+                    }
+                    ActiveFlyout::TrayOverflow(s) if s.drag_active => {
+                        return (None, IDC_HAND);
                     }
                     _ => {}
                 }
@@ -4853,10 +4861,10 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let sx = TRAY_DRAG_START_X.load(Ordering::Acquire);
             let sy = TRAY_DRAG_START_Y.load(Ordering::Acquire);
             if ((pt.x - sx).abs() > 10 || (pt.y - sy).abs() > 10)
-                && shared
-                    .hook_rects
-                    .try_read()
-                    .is_some_and(|snap| snap.chevron.contains(pt))
+                && shared.hook_rects.try_read().is_some_and(|snap| {
+                    snap.chevron.contains(pt)
+                        || (!snap.taskbar.contains(pt) && !snap.notify.contains(pt))
+                })
             {
                 shared.tray_demote_x.store(sx, Ordering::Release);
                 shared.tray_demote_y.store(sy, Ordering::Release);

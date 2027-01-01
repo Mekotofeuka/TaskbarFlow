@@ -252,6 +252,7 @@ impl HookBridge {
                     self.hooks.insert(key, (hhook, hwnd));
                     // Wake Explorer's message loop so TaskbarFlowHook.dll loads & installs immediately.
                     ping_window(hwnd);
+                    crate::flyouts::tray_overflow::resync_native_overflow_cloak();
                 }
             }
         }

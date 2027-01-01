@@ -1582,6 +1582,10 @@ impl MixerState {
                 self.mic.toggle_mute(cfg.mic_mute_all);
                 return MixerAction::Redraw;
             }
+            if lay.hit_listen(xf, yf) {
+                self.mic.toggle_listen();
+                return MixerAction::Redraw;
+            }
             if yf >= lay.y + 18.0
                 && yf <= lay.y + MIC_STRIP_H
                 && xf >= lay.slider_x - 8.0

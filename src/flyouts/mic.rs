@@ -1,11 +1,20 @@
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
 use crate::flyouts::volume::{device_friendly_name, draw_slider, snap_volume_and_mute};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications,
-    eConsole,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioCaptureClient,
+    IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
@@ -143,6 +152,272 @@ pub struct MicToggleResult {
     pub device_model: String,
 }
 
+/// Maps a linear Core Audio peak (`0.0..=1.0`) onto a human-readable dBFS bar (`0.0..=1.0`)
+/// spanning `-50 dB..0 dB` (matching OBS / Discord voice meters).
+/// Normal speech (`-24..-12 dBFS`, linear `0.06..0.25`) reads cleanly at `52%..76%`.
+pub fn linear_peak_to_meter(raw: f32) -> f32 {
+    // 10^(-50/20) = 0.0031622777
+    if !raw.is_finite() || raw <= 0.003_162_3 {
+        return 0.0;
+    }
+    let db = 20.0 * raw.min(1.0).log10();
+    ((db + 50.0) / 50.0).clamp(0.0, 1.0)
+}
+
+/// Self-monitoring WASAPI loopback: captures the default microphone and plays it back to the
+/// default speakers/headphones with low latency (~20-30 ms) while active.
+/// Automatically stops and releases all audio resources on `Drop` (e.g. when closing the flyout).
+struct MicMonitor {
+    stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    peak_bits: Arc<AtomicU32>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MicMonitor {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+        let peak_bits = Arc::new(AtomicU32::new(0));
+        let stop_w = Arc::clone(&stop);
+        let run_w = Arc::clone(&running);
+        let peak_w = Arc::clone(&peak_bits);
+        let handle = thread::Builder::new()
+            .name("tf-mic-listen".into())
+            .spawn(move || {
+                run_mic_monitor_loop(&stop_w, &peak_w);
+                run_w.store(false, Ordering::Release);
+            })
+            .ok();
+        if handle.is_none() {
+            running.store(false, Ordering::Release);
+        }
+        Self {
+            stop,
+            running,
+            peak_bits,
+            handle,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire) && !self.stop.load(Ordering::Relaxed)
+    }
+
+    fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits.swap(0, Ordering::Relaxed))
+    }
+}
+
+impl Drop for MicMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.handle.take();
+    }
+}
+
+struct CoMemGuard(*mut WAVEFORMATEX);
+impl Drop for CoMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CoTaskMemFree(Some(self.0 as *const std::ffi::c_void)) };
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SampleFmt {
+    Float32,
+    Int16,
+    Other,
+}
+
+unsafe fn detect_sample_fmt(fmt_ptr: *const WAVEFORMATEX) -> SampleFmt {
+    let fmt = unsafe { std::ptr::read_unaligned(fmt_ptr) };
+    let tag = fmt.wFormatTag;
+    let bits = fmt.wBitsPerSample;
+    if tag == 3 && bits == 32 {
+        return SampleFmt::Float32;
+    }
+    if tag == 1 && bits == 16 {
+        return SampleFmt::Int16;
+    }
+    // WAVE_FORMAT_EXTENSIBLE (0xFFFE): SubFormat GUID starts at byte offset 24;
+    // Data1 == 3 is KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, Data1 == 1 is KSDATAFORMAT_SUBTYPE_PCM.
+    if tag == 0xFFFE && fmt.cbSize >= 22 {
+        let base = fmt_ptr as *const u8;
+        let data1 = unsafe { std::ptr::read_unaligned(base.add(24) as *const u32) };
+        if data1 == 3 && bits == 32 {
+            return SampleFmt::Float32;
+        }
+        if data1 == 1 && bits == 16 {
+            return SampleFmt::Int16;
+        }
+    }
+    SampleFmt::Other
+}
+
+unsafe fn measure_buffer_peak(data: *const u8, byte_len: usize, sfmt: SampleFmt) -> f32 {
+    if data.is_null() || byte_len == 0 {
+        return 0.0;
+    }
+    match sfmt {
+        SampleFmt::Float32 => {
+            let mut max_v = 0.0f32;
+            let count = byte_len / 4;
+            for i in 0..count {
+                let v = unsafe { std::ptr::read_unaligned((data as *const f32).add(i)) }.abs();
+                if v.is_finite() && v > max_v {
+                    max_v = v;
+                }
+            }
+            max_v.clamp(0.0, 1.0)
+        }
+        SampleFmt::Int16 => {
+            let mut max_v = 0.0f32;
+            let count = byte_len / 2;
+            for i in 0..count {
+                let s = unsafe { std::ptr::read_unaligned((data as *const i16).add(i)) };
+                let v = (f32::from(s) / 32768.0).abs();
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            max_v.clamp(0.0, 1.0)
+        }
+        SampleFmt::Other => 0.0,
+    }
+}
+
+fn run_mic_monitor_loop(stop: &AtomicBool, peak_bits: &AtomicU32) {
+    struct MtaGuard(bool);
+    impl Drop for MtaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let init_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    let _mta = MtaGuard(init_ok);
+
+    unsafe {
+        let Ok(enm): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return;
+        };
+        let Ok(cap_dev) = enm
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .or_else(|_| enm.GetDefaultAudioEndpoint(eCapture, eCommunications))
+        else {
+            return;
+        };
+        let Ok(ren_dev) = enm
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .or_else(|_| enm.GetDefaultAudioEndpoint(eRender, eMultimedia))
+        else {
+            return;
+        };
+        let Ok(cap_client) = cap_dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+            return;
+        };
+        let Ok(ren_client) = ren_dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+            return;
+        };
+        let Ok(fmt_ptr) = cap_client.GetMixFormat() else {
+            return;
+        };
+        let _fmt_guard = CoMemGuard(fmt_ptr);
+        let fmt = std::ptr::read_unaligned(fmt_ptr);
+        let block_align = usize::from(fmt.nBlockAlign.max(1));
+        let sfmt = detect_sample_fmt(fmt_ptr);
+
+        // 30 ms capture buffer, 50 ms auto-converted render buffer (handles mono->stereo and sample-rate match natively).
+        if cap_client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 300_000, 0, fmt_ptr, None)
+            .is_err()
+        {
+            return;
+        }
+        let ren_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if ren_client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, ren_flags, 500_000, 0, fmt_ptr, None)
+            .is_err()
+        {
+            return;
+        }
+
+        let Ok(cap_svc) = cap_client.GetService::<IAudioCaptureClient>() else {
+            return;
+        };
+        let Ok(ren_svc) = ren_client.GetService::<IAudioRenderClient>() else {
+            return;
+        };
+        let Ok(ren_buf_frames) = ren_client.GetBufferSize() else {
+            return;
+        };
+        if cap_client.Start().is_err() || ren_client.Start().is_err() {
+            let _ = cap_client.Stop();
+            let _ = ren_client.Stop();
+            return;
+        }
+
+        let silent_flag = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
+        while !stop.load(Ordering::Relaxed) {
+            loop {
+                let pkt = match cap_svc.GetNextPacketSize() {
+                    Ok(n) if n > 0 => n,
+                    _ => break,
+                };
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut frames: u32 = 0;
+                let mut flags: u32 = 0;
+                if cap_svc
+                    .GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)
+                    .is_err()
+                {
+                    break;
+                }
+                if frames > 0 {
+                    let is_silent = (flags & silent_flag) != 0 || data_ptr.is_null();
+                    let byte_len = (frames as usize).saturating_mul(block_align);
+                    if !is_silent {
+                        let p = measure_buffer_peak(data_ptr, byte_len, sfmt);
+                        let prev = f32::from_bits(peak_bits.load(Ordering::Relaxed));
+                        if p > prev {
+                            peak_bits.store(p.to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                    // Anti-drift cap: drop excess packets if render queue exceeds half buffer (~25 ms).
+                    if let Ok(padding) = ren_client.GetCurrentPadding()
+                        && padding <= ren_buf_frames / 2
+                    {
+                        let avail = ren_buf_frames.saturating_sub(padding);
+                        let write_frames = frames.min(avail);
+                        if write_frames > 0
+                            && let Ok(dst) = ren_svc.GetBuffer(write_frames)
+                        {
+                            let copy_bytes = (write_frames as usize).saturating_mul(block_align);
+                            if is_silent {
+                                std::ptr::write_bytes(dst, 0, copy_bytes);
+                            } else {
+                                std::ptr::copy_nonoverlapping(data_ptr, dst, copy_bytes);
+                            }
+                            let _ = ren_svc.ReleaseBuffer(write_frames, 0);
+                        }
+                    }
+                }
+                let _ = cap_svc.ReleaseBuffer(frames.max(pkt.min(frames)));
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+
+        let _ = cap_client.Stop();
+        let _ = ren_client.Stop();
+    }
+}
+
 #[derive(Default)]
 pub struct MicState {
     pub available: bool,
@@ -155,11 +430,13 @@ pub struct MicState {
     default_endpoint: Option<IAudioEndpointVolume>,
     all_endpoints: Vec<IAudioEndpointVolume>,
     meter: Option<IAudioMeterInformation>,
+    monitor: Option<MicMonitor>,
 }
 
 impl MicState {
     pub fn refresh(&mut self) {
         let prev_smooth = self.smooth_peak;
+        let was_listening = self.is_listening();
         unsafe {
             let Ok(enm): windows::core::Result<IMMDeviceEnumerator> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -205,6 +482,9 @@ impl MicState {
                 self.default_endpoint = ep;
                 self.all_endpoints = all_eps;
                 self.meter = meter;
+                if was_listening {
+                    self.monitor = Some(MicMonitor::start());
+                }
             } else {
                 self.clear();
             }
@@ -222,6 +502,23 @@ impl MicState {
         self.default_endpoint = None;
         self.all_endpoints.clear();
         self.meter = None;
+        self.monitor = None;
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.monitor.as_ref().is_some_and(MicMonitor::is_running)
+    }
+
+    pub fn toggle_listen(&mut self) {
+        if !self.available {
+            self.monitor = None;
+            return;
+        }
+        if self.is_listening() {
+            self.monitor = None;
+        } else {
+            self.monitor = Some(MicMonitor::start());
+        }
     }
 
     /// Samples live voice peak (~30 Hz while flyout is open; zero work when closed).
@@ -229,23 +526,30 @@ impl MicState {
         if !self.available {
             return false;
         }
+        if self.monitor.as_ref().is_some_and(|m| !m.is_running()) {
+            self.monitor = None;
+        }
         let raw = if self.muted {
             0.0
         } else {
-            self.meter
+            let meter_raw = self
+                .meter
                 .as_ref()
                 .and_then(|m| unsafe { m.GetPeakValue().ok() })
                 .unwrap_or(0.0)
-                .clamp(0.0, 1.0)
+                .clamp(0.0, 1.0);
+            let mon_raw = self.monitor.as_ref().map_or(0.0, MicMonitor::take_peak);
+            meter_raw.max(mon_raw).clamp(0.0, 1.0)
         };
-        let next = if raw > self.smooth_peak {
-            self.smooth_peak + (raw - self.smooth_peak) * 0.55
+        let level = linear_peak_to_meter(raw);
+        let next = if level > self.smooth_peak {
+            self.smooth_peak + (level - self.smooth_peak) * 0.62
         } else {
-            (self.smooth_peak * 0.80).max(raw)
+            (self.smooth_peak * 0.84).max(level)
         };
-        let next = if next < 0.006 { 0.0 } else { next };
-        if (next - self.smooth_peak).abs() > 0.004 || (raw == 0.0 && self.smooth_peak > 0.0) {
-            self.peak = raw;
+        let next = if next < 0.008 { 0.0 } else { next };
+        if (next - self.smooth_peak).abs() > 0.004 || (level == 0.0 && self.smooth_peak > 0.0) {
+            self.peak = level;
             self.smooth_peak = next;
             true
         } else {
@@ -388,6 +692,27 @@ pub fn draw_mic_glyph(
     }
 }
 
+/// Draws an unmistakable headphones silhouette (headband arc + two earcups) for mic self-monitoring.
+pub fn draw_headphones_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, color: RgbaF) {
+    let rad = 5.4f32;
+    let arc_cy = cy + 0.4;
+    let pts: [(f32, f32); 7] = [
+        (cx - rad, arc_cy),
+        (cx - rad * 0.866, arc_cy - rad * 0.5),
+        (cx - rad * 0.5, arc_cy - rad * 0.866),
+        (cx, arc_cy - rad),
+        (cx + rad * 0.5, arc_cy - rad * 0.866),
+        (cx + rad * 0.866, arc_cy - rad * 0.5),
+        (cx + rad, arc_cy),
+    ];
+    for w in pts.windows(2) {
+        r.draw_line(w[0].0, w[0].1, w[1].0, w[1].1, 1.45, color);
+    }
+    // Left and right earcups
+    r.fill_rounded_rect(cx - 6.8, cy - 0.3, 2.8, 6.0, 1.4, color);
+    r.fill_rounded_rect(cx + 4.0, cy - 0.3, 2.8, 6.0, 1.4, color);
+}
+
 #[derive(Debug, Clone)]
 pub struct MicStripLayout {
     pub x: f32,
@@ -396,6 +721,9 @@ pub struct MicStripLayout {
     pub mute_x: f32,
     pub mute_y: f32,
     pub mute_size: f32,
+    pub listen_x: f32,
+    pub listen_y: f32,
+    pub listen_size: f32,
     pub slider_x: f32,
     pub slider_y: f32,
     pub slider_w: f32,
@@ -410,10 +738,20 @@ impl MicStripLayout {
             mute_x: x + 8.0,
             mute_y: y + 20.0,
             mute_size: 28.0,
-            slider_x: x + 44.0,
+            listen_x: x + 38.0,
+            listen_y: y + 21.0,
+            listen_size: 26.0,
+            slider_x: x + 70.0,
             slider_y: y + 34.0,
-            slider_w: (w - 98.0).max(60.0),
+            slider_w: (w - 124.0).max(60.0),
         }
+    }
+
+    pub fn hit_listen(&self, xf: f32, yf: f32) -> bool {
+        xf >= self.listen_x - 2.0
+            && xf <= self.listen_x + self.listen_size + 2.0
+            && yf >= self.listen_y - 2.0
+            && yf <= self.listen_y + self.listen_size + 2.0
     }
 }
 
@@ -510,29 +848,75 @@ pub fn render_mic_strip(
         pal.danger,
     );
 
-    // Live voice peak bar right beneath slider
+    // Self-monitoring (listen to mic) button
+    let listening = mic.is_listening();
+    let listen_hov = hx >= layout.listen_x
+        && hx <= layout.listen_x + layout.listen_size
+        && hy >= layout.listen_y
+        && hy <= layout.listen_y + layout.listen_size;
+    if listening || listen_hov {
+        r.fill_rounded_rect(
+            layout.listen_x,
+            layout.listen_y,
+            layout.listen_size,
+            layout.listen_size,
+            7.0,
+            if listening {
+                RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.22)
+            } else {
+                pal.card_hover
+            },
+        );
+        if listening {
+            r.stroke_rounded_rect(
+                layout.listen_x,
+                layout.listen_y,
+                layout.listen_size,
+                layout.listen_size,
+                7.0,
+                1.0,
+                RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.55),
+            );
+        }
+    }
+    draw_headphones_glyph(
+        r,
+        layout.listen_x + layout.listen_size * 0.5,
+        layout.listen_y + layout.listen_size * 0.5,
+        if listening {
+            pal.accent
+        } else if listen_hov {
+            pal.text
+        } else {
+            pal.muted
+        },
+    );
+
+    // Live voice dBFS level bar right beneath slider (green = normal, amber = loud, red = clipping)
     let clamped_peak = mic.smooth_peak.clamp(0.0, 1.0);
     r.fill_rounded_rect(
         layout.slider_x,
-        layout.slider_y + 7.0,
+        layout.slider_y + 7.5,
         layout.slider_w,
-        2.0,
-        1.0,
-        RgbaF::new(pal.track_bg.r, pal.track_bg.g, pal.track_bg.b, pal.track_bg.a * 0.45),
+        3.0,
+        1.5,
+        RgbaF::new(pal.track_bg.r, pal.track_bg.g, pal.track_bg.b, pal.track_bg.a * 0.50),
     );
     let peak_fill = (layout.slider_w * clamped_peak).max(0.0);
-    if peak_fill > 1.0 && !mic.muted {
-        let pcol = if clamped_peak > 0.85 {
+    if peak_fill > 1.5 && !mic.muted {
+        let pcol = if clamped_peak >= 0.96 {
             pal.danger
+        } else if clamped_peak >= 0.82 {
+            RgbaF::new(0.94, 0.66, 0.12, 1.0)
         } else {
             pal.success
         };
         r.fill_rounded_rect(
             layout.slider_x,
-            layout.slider_y + 7.0,
+            layout.slider_y + 7.5,
             peak_fill,
-            2.0,
-            1.0,
+            3.0,
+            1.5,
             pcol,
         );
     }
@@ -587,6 +971,19 @@ pub fn render_mic_strip(
             (true, true) => base.to_string(),
         };
         Some((layout.mute_x, layout.mute_y, tip))
+    } else if listen_hov {
+        let tip = if listening {
+            if ru {
+                "Остановить прослушивание"
+            } else {
+                "Stop listening"
+            }
+        } else if ru {
+            "Прослушать себя (проверка громкости)"
+        } else {
+            "Listen to mic (test volume)"
+        };
+        Some((layout.listen_x, layout.listen_y, tip.to_string()))
     } else {
         None
     }
@@ -790,5 +1187,20 @@ mod tests {
             format_mic_title("Microphone (FIFINE K669)", true, 2, true),
             "Все микрофоны (2) · FIFINE K669"
         );
+    }
+
+    #[test]
+    fn linear_peak_to_meter_maps_speech_perceptually() {
+        assert_eq!(linear_peak_to_meter(0.0), 0.0);
+        assert_eq!(linear_peak_to_meter(0.002), 0.0);
+        assert_eq!(linear_peak_to_meter(f32::NAN), 0.0);
+        // -24 dBFS (~0.063 linear, quiet speech) should read near half bar (~0.52)
+        let quiet = linear_peak_to_meter(0.0631);
+        assert!((quiet - 0.52).abs() < 0.02, "quiet={quiet}");
+        // -12 dBFS (~0.251 linear, normal speech) should read around 0.76
+        let normal = linear_peak_to_meter(0.2512);
+        assert!((normal - 0.76).abs() < 0.02, "normal={normal}");
+        assert_eq!(linear_peak_to_meter(1.0), 1.0);
+        assert_eq!(linear_peak_to_meter(1.5), 1.0);
     }
 }

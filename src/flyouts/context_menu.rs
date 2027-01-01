@@ -428,7 +428,7 @@ pub fn build_volume_menu(ru: bool, use_custom_mixer: bool, r: &FlyoutRenderer) -
             action: mixer_action,
         },
         ContextMenuRow::Item {
-            label: if ru { "Звуки и устройства (mmsys.cpl)" } else { "Sounds & devices (mmsys.cpl)" }.into(),
+            label: if ru { "Звуки и устройства" } else { "Sounds & devices" }.into(),
             icon_path: None,
             glyph: Some(MenuGlyph::Volume),
             checked: None,

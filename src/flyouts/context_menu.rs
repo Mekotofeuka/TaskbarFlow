@@ -43,6 +43,7 @@ pub enum ContextMenuAction {
     ToggleSearchMode,
     ToggleTouchKeyboard,
     OpenTaskbarFlowStudio,
+    OpenVolumeMixer,
     PromoteTrayIcon {
         owner_hwnd: isize,
         uid: u32,
@@ -400,7 +401,15 @@ pub fn build_taskbar_menu(ru: bool, r: &FlyoutRenderer) -> ContextMenuState {
 }
 
 /// Builds the Volume tray icon right-click Liquid Glass context menu.
-pub fn build_volume_menu(ru: bool, r: &FlyoutRenderer) -> ContextMenuState {
+pub fn build_volume_menu(ru: bool, use_custom_mixer: bool, r: &FlyoutRenderer) -> ContextMenuState {
+    let mixer_action = if use_custom_mixer {
+        ContextMenuAction::OpenVolumeMixer
+    } else {
+        ContextMenuAction::LaunchExe {
+            target: "sndvol.exe".into(),
+            args: None,
+        }
+    };
     let rows = vec![
         ContextMenuRow::Item {
             label: if ru { "Открыть параметры звука" } else { "Open Sound settings" }.into(),
@@ -416,10 +425,7 @@ pub fn build_volume_menu(ru: bool, r: &FlyoutRenderer) -> ContextMenuState {
             glyph: Some(MenuGlyph::Settings),
             checked: None,
             danger: false,
-            action: ContextMenuAction::LaunchExe {
-                target: "sndvol.exe".into(),
-                args: None,
-            },
+            action: mixer_action,
         },
         ContextMenuRow::Item {
             label: if ru { "Звуки и устройства (mmsys.cpl)" } else { "Sounds & devices (mmsys.cpl)" }.into(),
@@ -888,6 +894,9 @@ pub fn execute_context_action(action: ContextMenuAction) {
         }
         ContextMenuAction::OpenTaskbarFlowStudio => {
             crate::ipc_tray::spawn_ui_process();
+        }
+        ContextMenuAction::OpenVolumeMixer => {
+            // Handled directly inside flyout_wnd_proc to open FlyoutKind::Mixer in-place.
         }
         ContextMenuAction::PromoteTrayIcon {
             owner_hwnd,

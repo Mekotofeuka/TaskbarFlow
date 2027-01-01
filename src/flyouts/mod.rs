@@ -2,6 +2,7 @@ pub mod clock;
 pub mod context_menu;
 pub mod jump_list;
 pub mod language;
+pub mod mixer;
 pub mod network;
 pub mod previews;
 pub mod search_index;
@@ -18,6 +19,7 @@ use crate::win32_api;
 use clock::{ClockAction, ClockState};
 use context_menu::{ContextMenuAction, ContextMenuRow, ContextMenuState};
 use language::LanguageState;
+use mixer::{MixerAction, MixerState};
 use network::{NetworkAction, NetworkState};
 use previews::{PreviewClickResult, PreviewMenuAction, PreviewState};
 use search_index::{SearchEntry, SearchFilter, SearchIndex, SearchSort};
@@ -140,11 +142,13 @@ const FLAG_OVERFLOW: u32 = 1 << 4;
 const FLAG_START: u32 = 1 << 5;
 const FLAG_LANGUAGE: u32 = 1 << 6;
 const FLAG_PREVIEWS: u32 = 1 << 7;
+const FLAG_MIXER: u32 = 1 << 8;
 
 fn pack_enabled_flags(cfg: &Config) -> u32 {
     let mut f = 0u32;
     if cfg.paused { f |= FLAG_PAUSED; }
     if cfg.flyout_volume { f |= FLAG_VOLUME; }
+    if cfg.flyout_mixer { f |= FLAG_MIXER; }
     if cfg.flyout_clock { f |= FLAG_CLOCK; }
     if cfg.flyout_network { f |= FLAG_NETWORK; }
     if cfg.flyout_tray_overflow { f |= FLAG_OVERFLOW; }
@@ -157,6 +161,7 @@ fn pack_enabled_flags(cfg: &Config) -> u32 {
 fn kind_flag(kind: FlyoutKind) -> u32 {
     match kind {
         FlyoutKind::Volume => FLAG_VOLUME,
+        FlyoutKind::Mixer => FLAG_MIXER,
         FlyoutKind::Clock => FLAG_CLOCK,
         FlyoutKind::Network => FLAG_NETWORK,
         FlyoutKind::TrayOverflow => FLAG_OVERFLOW,
@@ -339,6 +344,7 @@ pub enum FlyoutKind {
     TrayOverflow = 4,
     StartMenu = 5,
     Language = 6,
+    Mixer = 7,
 }
 
 impl FlyoutKind {
@@ -350,6 +356,7 @@ impl FlyoutKind {
             4 => Some(Self::TrayOverflow),
             5 => Some(Self::StartMenu),
             6 => Some(Self::Language),
+            7 => Some(Self::Mixer),
             _ => None,
         }
     }
@@ -357,6 +364,7 @@ impl FlyoutKind {
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "volume" | "audio" => Some(Self::Volume),
+            "mixer" | "volume_mixer" | "app_mixer" => Some(Self::Mixer),
             "clock" | "calendar" => Some(Self::Clock),
             "network" | "net" => Some(Self::Network),
             "tray_overflow" | "overflow" | "chevron" => Some(Self::TrayOverflow),
@@ -889,7 +897,7 @@ impl FlyoutHandle {
                 FlyoutKind::StartMenu => r.start_rects.first(),
                 FlyoutKind::Clock => r.clock_rects.first(),
                 FlyoutKind::TrayOverflow => r.chevron_rects.first(),
-                FlyoutKind::Volume => r.volume_rects.first(),
+                FlyoutKind::Volume | FlyoutKind::Mixer => r.volume_rects.first(),
                 FlyoutKind::Network => r.network_rects.first(),
                 FlyoutKind::Language => r.language_rects.first(),
             };
@@ -1358,6 +1366,7 @@ fn run_watchdog_thread(shared: Arc<SharedFlyoutState>) {
 enum ActiveFlyout {
     None,
     Volume(VolumeState),
+    Mixer(MixerState),
     Clock(ClockState),
     Network(NetworkState),
     TrayOverflow(TrayOverflowState),
@@ -1371,6 +1380,7 @@ impl ActiveFlyout {
         match self {
             Self::None | Self::ContextMenu(_) => None,
             Self::Volume(_) => Some(FlyoutKind::Volume),
+            Self::Mixer(_) => Some(FlyoutKind::Mixer),
             Self::Clock(_) => Some(FlyoutKind::Clock),
             Self::Network(_) => Some(FlyoutKind::Network),
             Self::TrayOverflow(_) => Some(FlyoutKind::TrayOverflow),
@@ -1753,6 +1763,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
 
     shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
     shared.watchdog_armed.store(true, Ordering::Release);
+    mixer::preload_lock_state();
 
     let mut msg = MSG::default();
     let mut running = !shared.shutdown_requested.load(Ordering::Acquire);
@@ -2007,6 +2018,11 @@ impl UiThreadState {
 
         self.active = match kind {
             FlyoutKind::Volume => ActiveFlyout::Volume(VolumeState::refresh_new()),
+            FlyoutKind::Mixer => {
+                let st = MixerState::open_fresh(ru);
+                st.prewarm_icons(&mut self.renderer);
+                ActiveFlyout::Mixer(st)
+            }
             FlyoutKind::Clock => ActiveFlyout::Clock(ClockState::new()),
             FlyoutKind::Network => ActiveFlyout::Network(NetworkState::refresh_new()),
             FlyoutKind::TrayOverflow => {
@@ -2067,7 +2083,11 @@ impl UiThreadState {
         ops.notify_engine = true;
         if matches!(
             kind,
-            FlyoutKind::Clock | FlyoutKind::Network | FlyoutKind::Volume | FlyoutKind::TrayOverflow
+            FlyoutKind::Clock
+                | FlyoutKind::Network
+                | FlyoutKind::Volume
+                | FlyoutKind::Mixer
+                | FlyoutKind::TrayOverflow
         ) {
             ops.start_live_timer = Some(self.flyout_hwnd);
         } else {
@@ -2120,7 +2140,8 @@ impl UiThreadState {
                 self.open_context_menu_state(menu, sx, sy)
             }
             ContextMenuRequest::Volume { sx, sy } => {
-                let menu = context_menu::build_volume_menu(ru, &self.renderer);
+                let custom_mixer = self.cfg().flyout_mixer;
+                let menu = context_menu::build_volume_menu(ru, custom_mixer, &self.renderer);
                 self.open_context_menu_state(menu, sx, sy)
             }
             ContextMenuRequest::Language { sx, sy } => {
@@ -2139,7 +2160,8 @@ impl UiThreadState {
                             return self.open_context_menu_state(menu, sx, sy);
                         }
                         Some(FlyoutKind::Volume) => {
-                            let menu = context_menu::build_volume_menu(ru, &self.renderer);
+                            let custom_mixer = self.cfg().flyout_mixer;
+                            let menu = context_menu::build_volume_menu(ru, custom_mixer, &self.renderer);
                             return self.open_context_menu_state(menu, sx, sy);
                         }
                         _ => {}
@@ -2349,6 +2371,9 @@ impl UiThreadState {
         if matches!(&self.active, ActiveFlyout::StartMenu(s) if s.is_scrolling()) {
             return Some(8); // ~125Hz frame-paced layered scroll (zero DWM/CPU saturation)
         }
+        if matches!(&self.active, ActiveFlyout::Mixer(_)) {
+            return Some(33); // ~30 FPS live audio peak meters only while mixer is open
+        }
         if !matches!(self.active, ActiveFlyout::None) {
             return Some(50); // ~20 FPS async Liquid Glass backdrop updates while open
         }
@@ -2456,6 +2481,12 @@ impl UiThreadState {
         if let ActiveFlyout::Volume(v) = &mut self.active {
             v.poll_pending_chime();
         }
+        if let ActiveFlyout::Mixer(m) = &mut self.active {
+            m.poll_pending_chime();
+            if m.tick_meters() {
+                self.redraw_active(255, 0);
+            }
+        }
 
         if self.last_live_bg.elapsed() < LIVE_BG_INTERVAL {
             return ops;
@@ -2474,6 +2505,7 @@ impl UiThreadState {
     fn layout_active(&mut self, ax: i32, ay: i32) {
         let (w, h) = match &self.active {
             ActiveFlyout::Volume(s) => s.desired_size(),
+            ActiveFlyout::Mixer(s) => s.desired_size(),
             ActiveFlyout::Clock(s) => s.desired_size(),
             ActiveFlyout::Network(s) => s.desired_size(),
             ActiveFlyout::TrayOverflow(s) => s.desired_size(),
@@ -2664,6 +2696,7 @@ impl UiThreadState {
         }
         match &self.active {
             ActiveFlyout::Volume(s) => s.render(&mut self.renderer, &cfg, w, h),
+            ActiveFlyout::Mixer(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::Clock(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::Network(s) => s.render(&mut self.renderer, &cfg, w, h),
             ActiveFlyout::TrayOverflow(s) => s.render(&mut self.renderer, &cfg, w, h),
@@ -3764,11 +3797,13 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_TIMER => {
             let id = wparam.0;
             if id == TIMER_HEARTBEAT {
+                let now_ms = mono_ms();
                 if let Some(shared) = SHARED.get() {
-                    shared.ui_heartbeat_ms.store(mono_ms(), Ordering::Release);
+                    shared.ui_heartbeat_ms.store(now_ms, Ordering::Release);
                 }
                 previews::pulse_thumbnail_heartbeat();
                 tray_overflow::pulse_overflow_heartbeat();
+                mixer::enforce_locked_volumes_if_any(now_ms);
                 let _ = with_ui(|st| {
                     st.maybe_prewarm_start_icons();
                     st.maybe_check_due_reminders();
@@ -3778,6 +3813,7 @@ unsafe extern "system" fn flyout_wnd_proc(
             }
             let ops = with_ui(|st| match id {
                 TIMER_LIVE_TICK => {
+                    let ru = st.cfg().ui_lang == "ru";
                     match &mut st.active {
                         ActiveFlyout::Clock(_) => st.redraw_active(255, 0),
                         ActiveFlyout::Network(net) => {
@@ -3796,6 +3832,16 @@ unsafe extern "system" fn flyout_wnd_proc(
                         ActiveFlyout::Volume(vol) if vol.drag_target.is_none() => {
                             vol.refresh();
                             st.redraw_active(255, 0);
+                        }
+                        ActiveFlyout::Mixer(mix) if !mix.is_dragging() => {
+                            let prev_sz = mix.desired_size();
+                            mix.refresh(ru);
+                            mix.prewarm_icons(&mut st.renderer);
+                            if mix.desired_size() != prev_sz {
+                                st.relayout_and_redraw_active();
+                            } else {
+                                st.redraw_active(255, 0);
+                            }
                         }
                         ActiveFlyout::TrayOverflow(ov) => {
                             let prev_sz = ov.desired_size();
@@ -3826,9 +3872,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                     DeferredWinOps::default()
                 }
                 TIMER_HOVER_POLL => {
-                    let volume_open = matches!(st.active, ActiveFlyout::Volume(_));
+                    let volume_open = matches!(st.active, ActiveFlyout::Volume(_) | ActiveFlyout::Mixer(_));
                     if let ActiveFlyout::Volume(v) = &mut st.active {
                         v.poll_pending_chime();
+                    } else if let ActiveFlyout::Mixer(m) = &mut st.active {
+                        m.poll_pending_chime();
                     }
                     let ops = st.poll_hover_preview();
                     let keep_polling = volume_open
@@ -3873,6 +3921,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let mut resized = false;
                 let changed = match &mut st.active {
                     ActiveFlyout::Volume(s) => s.on_mouse_move(x, y, w),
+                    ActiveFlyout::Mixer(s) => s.on_mouse_move(x, y, w, h),
                     ActiveFlyout::Clock(s) => {
                         let c = s.on_mouse_move(x, y, w, ru);
                         if s.desired_size().1 != h {
@@ -3903,6 +3952,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let changed = match &mut st.active {
                     ActiveFlyout::StartMenu(s) => s.clear_hover(),
                     ActiveFlyout::Volume(s) if s.drag_target.is_none() => {
+                        let had = s.hover_x != -1 || s.hover_y != -1;
+                        s.hover_x = -1;
+                        s.hover_y = -1;
+                        had
+                    }
+                    ActiveFlyout::Mixer(s) if !s.is_dragging() => {
                         let had = s.hover_x != -1 || s.hover_y != -1;
                         s.hover_x = -1;
                         s.hover_y = -1;
@@ -3952,27 +4007,46 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let h = st.active_rect.bottom - st.active_rect.top;
                 let sx = st.active_rect.left + x;
                 let sy = st.active_rect.top + y;
-                let ru = st.cfg().ui_lang == "ru";
+                let cfg_snap = st.cfg();
+                let ru = cfg_snap.ui_lang == "ru";
+                let mixer_enabled = cfg_snap.flyout_mixer;
                 match &mut st.active {
-                    ActiveFlyout::Volume(s) if !right => match s.on_mouse_down(x, y, w, h) {
-                        VolumeAction::Redraw => {
-                            if s.drag_target.is_some() {
+                    ActiveFlyout::Volume(s) if !right => {
+                        match s.on_mouse_down(x, y, w, h, mixer_enabled) {
+                            VolumeAction::Redraw => {
+                                if s.drag_target.is_some() {
+                                    st.shared.flyout_captured.store(true, Ordering::Release);
+                                    ops.set_capture = Some(hwnd);
+                                }
+                                st.redraw_active(255, 0);
+                            }
+                            VolumeAction::ResizeRedraw => {
+                                st.relayout_and_redraw_active();
+                            }
+                            VolumeAction::OpenMixer => {
+                                return st.open_flyout(FlyoutKind::Mixer);
+                            }
+                            VolumeAction::Close => return st.close_flyout(),
+                            VolumeAction::None => {}
+                        }
+                    }
+                    ActiveFlyout::Mixer(s) if !right => match s.on_mouse_down(x, y, w, h, ru) {
+                        MixerAction::Redraw => {
+                            if s.is_dragging() {
                                 st.shared.flyout_captured.store(true, Ordering::Release);
                                 ops.set_capture = Some(hwnd);
                             }
                             st.redraw_active(255, 0);
                         }
-                        VolumeAction::ResizeRedraw => {
-                            let ax = st.shared.anchor_x.load(Ordering::Acquire);
-                            let ay = st.shared.anchor_y.load(Ordering::Acquire);
-                            st.layout_active(ax, ay);
-                            st.prepare_instant_active_bg(false);
-                            st.active_bg_gen = st.active_bg_gen.wrapping_add(1);
-                            st.request_backdrop(SLOT_FLYOUT, true);
-                            st.redraw_active(255, 0);
+                        MixerAction::ResizeRedraw => {
+                            s.prewarm_icons(&mut st.renderer);
+                            st.relayout_and_redraw_active();
                         }
-                        VolumeAction::Close => return st.close_flyout(),
-                        VolumeAction::None => {}
+                        MixerAction::OpenVolume => {
+                            return st.open_flyout(FlyoutKind::Volume);
+                        }
+                        MixerAction::Close => return st.close_flyout(),
+                        MixerAction::None => {}
                     },
                     ActiveFlyout::Clock(s) => {
                         match s.on_mouse_down(x, y, w, right, dbl, shift, ru) {
@@ -4097,6 +4171,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                     }
                     ActiveFlyout::ContextMenu(s) if !right => {
                         if let Some(action) = s.on_click(x, y) {
+                            if matches!(action, ContextMenuAction::OpenVolumeMixer) {
+                                return st.open_flyout(FlyoutKind::Mixer);
+                            }
                             let mut close_ops = st.close_flyout();
                             close_ops.context_action = Some(action);
                             st.shared.request_rects_refresh();
@@ -4116,6 +4193,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let mut ops = DeferredWinOps::default();
                 match &mut st.active {
                     ActiveFlyout::Volume(s) => {
+                        s.on_mouse_up();
+                        st.shared.flyout_captured.store(false, Ordering::Release);
+                        ops.release_capture = true;
+                        st.redraw_active(255, 0);
+                    }
+                    ActiveFlyout::Mixer(s) => {
                         s.on_mouse_up();
                         st.shared.flyout_captured.store(false, Ordering::Release);
                         ops.release_capture = true;
@@ -4275,6 +4358,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                         s.on_wheel(delta);
                         st.redraw_active(255, 0);
                     }
+                    ActiveFlyout::Mixer(s) => {
+                        let h = st.active_rect.bottom - st.active_rect.top;
+                        if s.on_wheel(delta, ly, h) {
+                            st.redraw_active(255, 0);
+                        }
+                    }
                     ActiveFlyout::Clock(s) => {
                         s.on_wheel(delta);
                         st.redraw_active(255, 0);
@@ -4324,6 +4413,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                             st.relayout_and_redraw_active();
                             return ops;
                         }
+                    } else if let ActiveFlyout::Mixer(s) = &mut st.active
+                        && s.close_dropdowns()
+                    {
+                        st.relayout_and_redraw_active();
+                        return DeferredWinOps::default();
                     } else if let ActiveFlyout::Network(s) = &mut st.active
                         && s.close_context_menu()
                     {
@@ -4435,6 +4529,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                         && let Some(idx) = s.hover_idx
                         && let Some(ContextMenuRow::Item { action, .. }) = s.rows.get(idx).cloned()
                     {
+                        if matches!(action, ContextMenuAction::OpenVolumeMixer) {
+                            return st.open_flyout(FlyoutKind::Mixer);
+                        }
                         let mut close_ops = st.close_flyout();
                         close_ops.context_action = Some(action);
                         st.shared.request_rects_refresh();
@@ -4487,6 +4584,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                 match &mut st.active {
                     ActiveFlyout::Volume(s) => {
                         if s.drag_target.is_some() {
+                            s.on_mouse_up();
+                            changed = true;
+                        }
+                    }
+                    ActiveFlyout::Mixer(s) => {
+                        if s.is_dragging() {
                             s.on_mouse_up();
                             changed = true;
                         }

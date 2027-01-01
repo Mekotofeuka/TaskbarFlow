@@ -283,27 +283,64 @@ impl VolumeState {
             }
         }
 
-        // Footer: open Windows sound settings
+        // Footer: optional Volume Mixer button + Windows sound settings
         let fy = (h - 38) as f32;
         r.draw_line(18.0, fy - 4.0, wf - 18.0, fy - 4.0, 1.0, pal.divider);
-        let foot_hov = self.hit_rect(14.0, fy, wf - 28.0, 28.0);
-        if foot_hov {
-            r.fill_rounded_rect(14.0, fy, wf - 28.0, 28.0, 8.0, pal.card_hover);
-            r.stroke_rounded_rect(14.0, fy, wf - 28.0, 28.0, 8.0, 1.0, pal.border);
+        if cfg.flyout_mixer {
+            let btn_w = (wf - 36.0) * 0.5;
+            let mix_x = 14.0;
+            let set_x = mix_x + btn_w + 8.0;
+            let mix_hov = self.hit_rect(mix_x, fy, btn_w, 28.0);
+            if mix_hov {
+                r.fill_rounded_rect(mix_x, fy, btn_w, 28.0, 8.0, pal.card_hover);
+                r.stroke_rounded_rect(mix_x, fy, btn_w, 28.0, 8.0, 1.0, pal.border);
+            }
+            r.draw_text(
+                if ru { "Микшер громкости" } else { "Volume mixer" },
+                mix_x + 8.0,
+                fy,
+                btn_w - 16.0,
+                28.0,
+                FontKind::Sm,
+                TextAlign::Left,
+                if mix_hov { pal.text } else { pal.muted },
+            );
+
+            let set_hov = self.hit_rect(set_x, fy, btn_w, 28.0);
+            if set_hov {
+                r.fill_rounded_rect(set_x, fy, btn_w, 28.0, 8.0, pal.card_hover);
+                r.stroke_rounded_rect(set_x, fy, btn_w, 28.0, 8.0, 1.0, pal.border);
+            }
+            r.draw_text(
+                if ru { "Параметры звука" } else { "Sound settings" },
+                set_x + 8.0,
+                fy,
+                btn_w - 16.0,
+                28.0,
+                FontKind::Sm,
+                TextAlign::Right,
+                if set_hov { pal.text } else { pal.muted },
+            );
+        } else {
+            let foot_hov = self.hit_rect(14.0, fy, wf - 28.0, 28.0);
+            if foot_hov {
+                r.fill_rounded_rect(14.0, fy, wf - 28.0, 28.0, 8.0, pal.card_hover);
+                r.stroke_rounded_rect(14.0, fy, wf - 28.0, 28.0, 8.0, 1.0, pal.border);
+            }
+            r.draw_text(
+                if ru { "Параметры звука" } else { "Sound settings" },
+                22.0,
+                fy,
+                wf - 44.0,
+                28.0,
+                FontKind::Sm,
+                TextAlign::Left,
+                if foot_hov { pal.text } else { pal.muted },
+            );
         }
-        r.draw_text(
-            if ru { "Параметры звука" } else { "Sound settings" },
-            22.0,
-            fy,
-            wf - 44.0,
-            28.0,
-            FontKind::Sm,
-            TextAlign::Left,
-            if foot_hov { pal.text } else { pal.muted },
-        );
     }
 
-    pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, h: i32) -> VolumeAction {
+    pub fn on_mouse_down(&mut self, x: i32, y: i32, w: i32, h: i32, mixer_enabled: bool) -> VolumeAction {
         let wf = w as f32;
         let xf = x as f32;
         let yf = y as f32;
@@ -376,11 +413,22 @@ impl VolumeState {
             }
         }
 
-        // Footer settings button
+        // Footer buttons
         let fy = (h - 38) as f32;
-        if yf >= fy && yf <= fy + 30.0 && xf >= 14.0 && xf <= wf - 14.0 {
-            open_shell_uri("ms-settings:sound");
-            return VolumeAction::Close;
+        if yf >= fy && yf <= fy + 30.0 {
+            if mixer_enabled {
+                let btn_w = (wf - 36.0) * 0.5;
+                if xf >= 14.0 && xf <= 14.0 + btn_w {
+                    return VolumeAction::OpenMixer;
+                }
+                if xf >= 22.0 + btn_w && xf <= wf - 14.0 {
+                    open_shell_uri("ms-settings:sound");
+                    return VolumeAction::Close;
+                }
+            } else if xf >= 14.0 && xf <= wf - 14.0 {
+                open_shell_uri("ms-settings:sound");
+                return VolumeAction::Close;
+            }
         }
         VolumeAction::None
     }
@@ -481,7 +529,7 @@ unsafe extern "system" {
 
 /// Plays Windows' native volume feedback chime (`SystemDefault` / `Windows Background.wav`),
 /// immediately interrupting any previous chime so rapid slider adjustments respond like SndVolSSO.
-fn play_volume_feedback(vol_pct: i32, force: bool) {
+pub(crate) fn play_volume_feedback(vol_pct: i32, force: bool) {
     if vol_pct <= 0 {
         return;
     }
@@ -523,10 +571,11 @@ pub enum VolumeAction {
     None,
     Redraw,
     ResizeRedraw,
+    OpenMixer,
     Close,
 }
 
-fn draw_slider(
+pub(crate) fn draw_slider(
     r: &FlyoutRenderer,
     x: f32,
     cy: f32,
@@ -547,7 +596,7 @@ fn draw_slider(
     r.fill_circle(kx, cy, kr - 2.0, pal.accent);
 }
 
-fn draw_speaker_glyph(
+pub(crate) fn draw_speaker_glyph(
     r: &FlyoutRenderer,
     cx: f32,
     cy: f32,
@@ -658,7 +707,7 @@ fn query_audio_state() -> (f32, bool, Vec<AudioDevice>, Vec<AppSession>) {
     }
 }
 
-unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
+pub(crate) unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
     let pw: PWSTR = unsafe { dev.GetId().ok()? };
     let s = unsafe { pw.to_string().ok() };
     unsafe {
@@ -667,7 +716,7 @@ unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
     s
 }
 
-unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
+pub(crate) unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
     let store = unsafe { dev.OpenPropertyStore(STGM_READ).ok()? };
     let pv = unsafe { store.GetValue(&PKEY_Device_FriendlyName).ok()? };
     let pw = unsafe { PropVariantToStringAlloc(&pv).ok()? };
@@ -706,7 +755,7 @@ unsafe fn enumerate_sessions_with_handles(
         let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
             continue;
         };
-        if unsafe { ctrl2.IsSystemSoundsSession() }.is_ok() {
+        if unsafe { ctrl2.IsSystemSoundsSession() } == windows::Win32::Foundation::S_OK {
             continue;
         }
         let Ok(pid) = (unsafe { ctrl2.GetProcessId() }) else {
@@ -758,7 +807,7 @@ fn process_friendly_name(pid: u32) -> Option<String> {
 /// Snaps a raw slider scalar to Windows integer percent (`0..=100`) and derives mute state:
 /// `0%` sets scalar `0.0` + `muted = true` (Core Audio `0.0` only attenuates to endpoint `min_db`,
 /// not silence), while any `>= 1%` unmutes immediately.
-fn snap_volume_and_mute(raw: f32) -> (f32, bool) {
+pub(crate) fn snap_volume_and_mute(raw: f32) -> (f32, bool) {
     let pct = (raw.clamp(0.0, 1.0) * 100.0).round() as u8;
     if pct == 0 {
         (0.0, true)
@@ -967,7 +1016,7 @@ impl Drop for PolicyConfigGuard {
     }
 }
 
-fn set_default_audio_device(dev_id: &str) -> bool {
+pub(crate) fn set_default_audio_device(dev_id: &str) -> bool {
     let wide: Vec<u16> = dev_id.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: Standard COM activation of PolicyConfigClient + SetDefaultEndpoint for Console/Multimedia roles.
     unsafe {

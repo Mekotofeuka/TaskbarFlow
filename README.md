@@ -175,7 +175,7 @@ TaskbarFlow is designed to be **100% controllable without a mouse, GUI, or scree
 | `TaskbarFlow.exe --get [key] [--json]` | Read a single setting or the entire `config.toml`. Unknown keys exit with code `2` and return a closest-key suggestion. |
 | `TaskbarFlow.exe --set k=v [k2=v2 ...] [--json]` | Strictly validate and apply one or more settings. Saves `config.toml` atomically and pushes live updates to the running daemon over IPC. Invalid keys or out-of-range values exit with code `2` without modifying `config.toml`. |
 | `TaskbarFlow.exe --recheck-os [--json]` | Force re-detection of Windows 10 / Windows 11 and rewrite `os_profile.json` (normally cached once on first launch). |
-| `TaskbarFlow.exe --open-flyout <kind>` | Open or close a flyout (`volume`, `clock`, `network`, `start`, `language`, `tray_overflow`, `previews`, `close`). |
+| `TaskbarFlow.exe --open-flyout <kind>` | Open or close a flyout (`volume`, `mixer`, `clock`, `network`, `start`, `language`, `tray_overflow`, `previews`, `close`). |
 | `TaskbarFlow.exe --daemon` | Start only the background daemon (no WebView2 UI window). |
 | `TaskbarFlow.exe --ui` | Open the Settings Studio UI window for the running daemon. |
 | `TaskbarFlow.exe --stop` | Stop the daemon cleanly and restore native Windows taskbar state. |
@@ -190,7 +190,7 @@ Every optional module can be toggled at runtime via `--set` or by editing `confi
 | `styling` | `taskbar_style=default` | Restores native taskbar composition and detaches Explorer hook if unused. |
 | `liquid_glass` | `taskbar_style` (`liquid_glass`) | Destroys optical glass overlay windows and frees DIB buffers. |
 | `tray_mirror` | `mirror_tray_to_secondary=false` | Terminates `tf-tray-mirror` thread and destroys secondary mirror windows. |
-| `flyout_*` (all 7) | `flyout_start`, `flyout_volume`, `flyout_clock`, `flyout_network`, `flyout_tray_overflow`, `flyout_language`, `flyout_previews` | When all 7 are `false`, terminates all flyout UI/hook/search/watchdog threads and unhooks mouse/keyboard hooks completely. |
+| `flyout_*` & `volume_mixer` (all 8) | `flyout_start`, `flyout_volume`, `flyout_mixer`, `flyout_clock`, `flyout_network`, `flyout_tray_overflow`, `flyout_language`, `flyout_previews` | When all 8 are `false`, terminates all flyout UI/hook/search/watchdog threads and unhooks mouse/keyboard hooks completely. |
 | `night_light` | `night_light_enabled=false` | Restores default display gamma ramp. |
 
 ### Direct `config.toml` editing (live auto-reload)

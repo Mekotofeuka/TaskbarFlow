@@ -117,7 +117,7 @@ HEADLESS / AI AUTOMATION COMMANDS (no mouse or screenshots needed):
   TaskbarFlow.exe --get [key] [--json]       Read one setting or the entire config.toml
   TaskbarFlow.exe --set k=v [k2=v2] [--json] Validate, save config.toml, and apply live to daemon
   TaskbarFlow.exe --recheck-os [--json]      Re-detect Windows 10/11 version and refresh os_profile.json
-  TaskbarFlow.exe --open-flyout <kind>       Open/close flyout (volume|clock|network|start|language|tray_overflow|close)
+  TaskbarFlow.exe --open-flyout <kind>       Open/close flyout (volume|mixer|clock|network|start|language|tray_overflow|close)
   TaskbarFlow.exe --version [--json]         Print TaskbarFlow version and cached OS info
   TaskbarFlow.exe --help                     Show this help message
 
@@ -368,6 +368,9 @@ pub fn config_schema() -> Vec<ConfigFieldSpec> {
         spec("flyout_volume", "bool", "flyout_volume", json!(d.flyout_volume), None, None, None,
             "Enable custom Liquid Glass Volume flyout",
             "Включить своё окно громкости"),
+        spec("flyout_mixer", "bool", "volume_mixer", json!(d.flyout_mixer), None, None, None,
+            "Enable custom Liquid Glass per-app Volume Mixer with output device routing",
+            "Включить свой микшер громкости с выбором устройства вывода на программу"),
         spec("flyout_clock", "bool", "flyout_clock", json!(d.flyout_clock), None, None, None,
             "Enable custom Liquid Glass Clock & Calendar flyout",
             "Включить свои часы и календарь"),
@@ -440,7 +443,7 @@ fn handle_schema(wants_json: bool) -> i32 {
                 "--get [key] [--json]",
                 "--set <key>=<value> [...] [--json]",
                 "--recheck-os [--json]",
-                "--open-flyout <volume|clock|network|start|language|tray_overflow|close>",
+                "--open-flyout <volume|mixer|clock|network|start|language|tray_overflow|close>",
                 "--daemon",
                 "--ui",
                 "--stop",
@@ -708,6 +711,7 @@ pub fn apply_single_setting(cfg: &mut Config, key: &str, raw: &str) -> Result<()
         "night_light_warmth" => cfg.night_light_warmth = parse_u32_range(raw, 0, 100)?,
         "night_light_brightness" => cfg.night_light_brightness = parse_u32_range(raw, 40, 100)?,
         "flyout_volume" => cfg.flyout_volume = parse_bool(raw)?,
+        "flyout_mixer" => cfg.flyout_mixer = parse_bool(raw)?,
         "flyout_clock" => cfg.flyout_clock = parse_bool(raw)?,
         "flyout_network" => cfg.flyout_network = parse_bool(raw)?,
         "flyout_tray_overflow" => cfg.flyout_tray_overflow = parse_bool(raw)?,

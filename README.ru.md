@@ -165,7 +165,7 @@ TaskbarFlow полностью управляется **без мышки, ок�
 | `TaskbarFlow.exe --get [ключ] [--json]` | Прочитать один параметр или весь `config.toml`. При опечатке в имени ключа возвращает код возврата `2` и подсказку ближайшего имени. |
 | `TaskbarFlow.exe --set к=з [к2=з2 ...] [--json]` | Проверить значения, атомарно сохранить `config.toml` и сразу применить настройки в работающем демоне. При ошибке в ключе или диапазоне ничего не портит и возвращает код `2`. |
 | `TaskbarFlow.exe --recheck-os [--json]` | Принудительно перепроверить версию Windows 10/11 и обновить файл `os_profile.json` (в обычной работе проверка идёт только 1 раз при первом запуске). |
-| `TaskbarFlow.exe --open-flyout <имя>` | Открыть или закрыть всплывающее окно (`volume`, `clock`, `network`, `start`, `language`, `tray_overflow`, `previews`, `close`). |
+| `TaskbarFlow.exe --open-flyout <имя>` | Открыть или закрыть всплывающее окно (`volume`, `mixer`, `clock`, `network`, `start`, `language`, `tray_overflow`, `previews`, `close`). |
 | `TaskbarFlow.exe --daemon` | Запустить только фоновый движок без окна настроек. |
 | `TaskbarFlow.exe --ui` | Открыть окно настроек Studio UI для уже работающего движка. |
 | `TaskbarFlow.exe --stop` | Корректно остановить движок и вернуть стандартную панель Windows. |
@@ -180,7 +180,7 @@ TaskbarFlow полностью управляется **без мышки, ок�
 | `styling` | `taskbar_style=default` | Возвращает стандартный вид панели и отключает хук Проводника, если он больше никому не нужен. |
 | `liquid_glass` | `taskbar_style` (`liquid_glass`) | Удаляет стеклянные слои и освобождает графические буферы. |
 | `tray_mirror` | `mirror_tray_to_secondary=false` | Полностью останавливает поток зеркала трея и закрывает окна на доп. мониторах. |
-| `flyout_*` (все 7) | `flyout_start`, `flyout_volume`, `flyout_clock`, `flyout_network`, `flyout_tray_overflow`, `flyout_language`, `flyout_previews` | Если выключены все 7 — полностью закрываются все фоновые потоки всплывающих окон, поиска и перехвата кликов. |
+| `flyout_*` и `volume_mixer` (все 8) | `flyout_start`, `flyout_volume`, `flyout_mixer`, `flyout_clock`, `flyout_network`, `flyout_tray_overflow`, `flyout_language`, `flyout_previews` | Если выключены все 8 — полностью закрываются все фоновые потоки всплывающих окон, поиска и перехвата кликов. |
 | `night_light` | `night_light_enabled=false` | Сбрасывает цветовую гамму мониторов в стандарт. |
 
 ### Прямое редактирование `config.toml` (автоподхват на лету)

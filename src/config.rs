@@ -112,6 +112,7 @@ pub struct Config {
     pub night_light_brightness: u32,
 
     pub flyout_volume: bool,
+    pub flyout_mixer: bool,
     pub flyout_clock: bool,
     pub flyout_network: bool,
     pub flyout_tray_overflow: bool,
@@ -175,6 +176,7 @@ impl Default for Config {
             night_light_brightness: 100,
 
             flyout_volume: true,
+            flyout_mixer: true,
             flyout_clock: true,
             flyout_network: true,
             flyout_tray_overflow: true,

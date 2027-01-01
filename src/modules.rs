@@ -44,6 +44,7 @@ pub fn needs_tray_mirror(cfg: &Config) -> bool {
 pub fn needs_flyouts(cfg: &Config) -> bool {
     !cfg.paused
         && (cfg.flyout_volume
+            || cfg.flyout_mixer
             || cfg.flyout_clock
             || cfg.flyout_network
             || cfg.flyout_tray_overflow
@@ -329,15 +330,14 @@ pub fn describe_modules(cfg: &Config, daemon_running: bool) -> Vec<ModuleStatus>
             "Native gamma-ramp Night Light warmth and brightness",
             "Нативный Ночной свет и яркость через цветовую гамму",
         ),
-        // Planned future modules reserved in the registry (0 threads, 0 memory).
         m(
             "volume_mixer",
-            ModuleStage::Planned,
-            false,
-            false,
-            &[],
-            "Per-app volume mixer and audio output router (planned)",
-            "Микшер громкости и выбор наушников/колонок для каждой программы (в планах)",
+            ModuleStage::Available,
+            cfg.flyout_mixer,
+            active(cfg.flyout_mixer),
+            &["flyout_mixer"],
+            "Custom Liquid Glass per-app volume mixer, live meters, output router, and volume lock",
+            "Свой микшер громкости с выбором наушников/колонок на программу, живыми уровнями и фиксацией",
         ),
         m(
             "mic_and_battery",
@@ -398,6 +398,7 @@ mod tests {
             default_style_on_maximized: false,
             mirror_tray_to_secondary: false,
             flyout_volume: false,
+            flyout_mixer: false,
             flyout_clock: false,
             flyout_network: false,
             flyout_tray_overflow: false,

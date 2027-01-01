@@ -1508,6 +1508,13 @@
               </div>
               <div class="row">
                 <div class="row-info">
+                  <span class="row-label" data-i18n="flyout_mixer_label"></span>
+                  <span class="row-hint" data-i18n="flyout_mixer_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="flyoutMixer" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
                   <span class="row-label" data-i18n="flyout_clock_label"></span>
                   <span class="row-hint" data-i18n="flyout_clock_hint"></span>
                 </div>
@@ -1901,6 +1908,7 @@ const I18N = {
     flyouts_card_title: 'Liquid Flyouts — всплывающие окна',
     flyouts_card_desc: 'Собственные стеклянные окна без правки файлов Windows. Shift+клик всегда открывает родное окно системы',
     flyout_vol_label: 'Громкость и микшер', flyout_vol_hint: 'Общая громкость, выбор устройства и ползунки приложений',
+    flyout_mixer_label: 'Свой микшер громкости', flyout_mixer_hint: 'Отдельный микшер с выбором наушников/колонок на программу и фиксацией уровня',
     flyout_clock_label: 'Часы и календарь', flyout_clock_hint: 'Живые часы с секундами и календарь по месяцам',
     flyout_net_label: 'Сеть и трафик RX/TX', flyout_net_hint: 'Адаптеры, IP-адреса и скорость приёма/отдачи в реальном времени',
     flyout_tray_label: 'Скрытый трей (^)', flyout_tray_hint: 'Сетка скрытых иконок трея в стиле панели',
@@ -2028,6 +2036,7 @@ const I18N = {
     flyouts_card_title: 'Liquid Flyouts',
     flyouts_card_desc: 'Native glass flyouts without modifying Windows files. Hold Shift+click to open native Windows flyouts anytime',
     flyout_vol_label: 'Volume & app mixer', flyout_vol_hint: 'Master volume, output device switcher, and per-app sliders',
+    flyout_mixer_label: 'Custom volume mixer', flyout_mixer_hint: 'Per-app volume mixer with output device routing, live meters, and volume lock',
     flyout_clock_label: 'Clock & calendar', flyout_clock_hint: 'Live seconds clock and scrollable monthly calendar',
     flyout_net_label: 'Network & live RX/TX', flyout_net_hint: 'Active adapters, IP addresses, and live throughput',
     flyout_tray_label: 'Hidden tray overflow (^)', flyout_tray_hint: 'Glass grid of hidden notification icons',
@@ -3597,6 +3606,7 @@ function hydrateControls() {
   setVal('nightLightWarmth', cfg.night_light_warmth ?? 45);
   setVal('nightLightBrightness', cfg.night_light_brightness ?? 100);
   setChk('flyoutVolume', cfg.flyout_volume ?? true);
+  setChk('flyoutMixer', cfg.flyout_mixer ?? true);
   setChk('flyoutClock', cfg.flyout_clock ?? true);
   setChk('flyoutNetwork', cfg.flyout_network ?? true);
   setChk('flyoutTrayOverflow', cfg.flyout_tray_overflow ?? true);
@@ -3869,6 +3879,7 @@ function bindEvents() {
   bindCheck('pauseFullscreen', 'pause_on_fullscreen');
   bindCheck('showTrayIcon', 'show_tray_icon');
   bindCheck('flyoutVolume', 'flyout_volume');
+  bindCheck('flyoutMixer', 'flyout_mixer');
   bindCheck('flyoutClock', 'flyout_clock');
   bindCheck('flyoutNetwork', 'flyout_network');
   bindCheck('flyoutTrayOverflow', 'flyout_tray_overflow');

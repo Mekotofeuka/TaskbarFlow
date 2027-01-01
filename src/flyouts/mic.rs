@@ -140,6 +140,7 @@ fn parse_virtual_key(token: &str) -> Option<(u32, String, bool)> {
 pub struct MicToggleResult {
     pub muted: bool,
     pub affected_count: usize,
+    pub device_model: String,
 }
 
 #[derive(Default)]
@@ -343,10 +344,15 @@ pub fn toggle_mic_mute_global(mute_all: bool) -> Option<MicToggleResult> {
             affected = 1;
         }
 
+        let default_model = device_friendly_name(&default_dev)
+            .map(|n| extract_mic_model(&n))
+            .unwrap_or_default();
+
         if affected > 0 {
             Some(MicToggleResult {
                 muted: next,
                 affected_count: affected,
+                device_model: default_model,
             })
         } else {
             None
@@ -445,28 +451,16 @@ pub fn render_mic_strip(
         },
     );
 
-    // Top micro-label: device name + hotkey hint if configured
-    let title = if mute_all && mic.device_count > 1 {
-        if ru {
-            format!("Все микрофоны ({})", mic.device_count)
-        } else {
-            format!("All microphones ({})", mic.device_count)
-        }
-    } else if !mic.name.is_empty() {
-        short_mic_label(&mic.name)
-    } else if ru {
-        "Микрофон".to_string()
-    } else {
-        "Microphone".to_string()
-    };
+    // Top micro-label: clear "Микрофон · <Model>" so user always knows which mic is targeted
+    let title = format_mic_title(&mic.name, mute_all, mic.device_count, ru);
 
     let hk_clean = hotkey.trim();
-    let right_reserve = if hk_clean.is_empty() { 48.0 } else { 96.0 };
+    let right_reserve = if hk_clean.is_empty() { 12.0 } else { 96.0 };
     r.draw_text(
         &title,
         x + 12.0,
         y + 3.0,
-        (w - right_reserve - 16.0).max(60.0),
+        (w - right_reserve - 12.0).max(60.0),
         17.0,
         FontKind::Xs,
         TextAlign::Left,
@@ -585,10 +579,12 @@ pub fn render_mic_strip(
         } else {
             "Mute microphone"
         };
-        let tip = if hk_clean.is_empty() {
-            base.to_string()
-        } else {
-            format!("{base} ({hk_clean})")
+        let model = extract_mic_model(&mic.name);
+        let tip = match (model.is_empty(), hk_clean.is_empty()) {
+            (false, false) => format!("{base}: {model} ({hk_clean})"),
+            (false, true) => format!("{base}: {model}"),
+            (true, false) => format!("{base} ({hk_clean})"),
+            (true, true) => base.to_string(),
         };
         Some((layout.mute_x, layout.mute_y, tip))
     } else {
@@ -637,14 +633,87 @@ pub fn draw_tooltip_pill(
     );
 }
 
-fn short_mic_label(full: &str) -> String {
-    let trimmed = full.trim();
-    if let Some(idx) = trimmed.find(" (")
-        && idx >= 3
-    {
-        return trimmed[..idx].trim().to_string();
+fn strip_windows_device_index(s: &str) -> &str {
+    let trimmed = s.trim();
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 && trimmed.as_bytes().get(digit_len) == Some(&b'-') {
+        let rest = trimmed[digit_len + 1..].trim_start();
+        if !rest.is_empty() {
+            return rest;
+        }
     }
-    trimmed.to_string()
+    trimmed
+}
+
+fn is_generic_mic_prefix(prefix: &str) -> bool {
+    let lower = prefix.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "mic"
+            | "microphone"
+            | "microphone array"
+            | "headset microphone"
+            | "internal microphone"
+            | "digital microphone"
+            | "desktop microphone"
+            | "микрофон"
+            | "микрофонный массив"
+            | "микрофон гарнитуры"
+            | "встроенный микрофон"
+            | "цифровой микрофон"
+    )
+}
+
+/// Extracts the recognizable microphone model/hardware name from a Windows Core Audio
+/// FriendlyName like `"Microphone (2- FIFINE K669)"` or `"Микрофон (Realtek(R) Audio)"`.
+pub fn extract_mic_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(open_idx) = trimmed.find(" (")
+        && trimmed.ends_with(')')
+    {
+        let prefix = trimmed[..open_idx].trim();
+        let inner = strip_windows_device_index(&trimmed[open_idx + 2..trimmed.len() - 1]);
+        if is_generic_mic_prefix(prefix) {
+            return inner.to_string();
+        }
+        return trimmed.to_string();
+    }
+    if is_generic_mic_prefix(trimmed) {
+        return String::new();
+    }
+    strip_windows_device_index(trimmed).to_string()
+}
+
+/// Formats the microphone card header so the user always sees both that this is a mic
+/// and which specific device is active/muted (e.g. `"Микрофон · FIFINE K669"`).
+pub fn format_mic_title(raw_name: &str, mute_all: bool, device_count: usize, ru: bool) -> String {
+    let model = extract_mic_model(raw_name);
+    if mute_all && device_count > 1 {
+        let base = if ru {
+            format!("Все микрофоны ({device_count})")
+        } else {
+            format!("All mics ({device_count})")
+        };
+        return if model.is_empty() {
+            base
+        } else {
+            format!("{base} · {model}")
+        };
+    }
+
+    let label = if ru { "Микрофон" } else { "Mic" };
+    if model.is_empty() {
+        if ru {
+            "Микрофон".to_string()
+        } else {
+            "Microphone".to_string()
+        }
+    } else {
+        format!("{label} · {model}")
+    }
 }
 
 #[cfg(test)]
@@ -687,5 +756,39 @@ mod tests {
             "Ctrl+Shift+M"
         );
         assert!(normalize_hotkey_or_empty("bare_key").is_err());
+    }
+
+    #[test]
+    fn format_mic_title_preserves_device_model() {
+        assert_eq!(
+            format_mic_title("Microphone (HyperX QuadCast)", false, 1, true),
+            "Микрофон · HyperX QuadCast"
+        );
+        assert_eq!(
+            format_mic_title("Microphone (HyperX QuadCast)", false, 1, false),
+            "Mic · HyperX QuadCast"
+        );
+        assert_eq!(
+            format_mic_title("Микрофон (2- Realtek(R) Audio)", false, 1, true),
+            "Микрофон · Realtek(R) Audio"
+        );
+        assert_eq!(
+            format_mic_title("Headset Microphone (HyperX Cloud II)", false, 1, true),
+            "Микрофон · HyperX Cloud II"
+        );
+        assert_eq!(
+            format_mic_title("Blue Yeti Stereo Microphone", false, 1, true),
+            "Микрофон · Blue Yeti Stereo Microphone"
+        );
+        assert_eq!(
+            format_mic_title("CABLE Output (VB-Audio Virtual Cable)", false, 1, true),
+            "Микрофон · CABLE Output (VB-Audio Virtual Cable)"
+        );
+        assert_eq!(format_mic_title("", false, 1, true), "Микрофон");
+        assert_eq!(format_mic_title("Microphone", false, 1, false), "Microphone");
+        assert_eq!(
+            format_mic_title("Microphone (FIFINE K669)", true, 2, true),
+            "Все микрофоны (2) · FIFINE K669"
+        );
     }
 }

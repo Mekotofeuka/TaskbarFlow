@@ -2017,24 +2017,26 @@ impl UiThreadState {
         }
     }
 
-    fn show_mic_toast(&mut self, muted: bool, affected_count: usize) {
+    fn show_mic_toast(&mut self, res: &mic::MicToggleResult) {
         let cfg = self.cfg();
         let ru = cfg.ui_lang == "ru";
+        let muted = res.muted;
         let label = if muted {
-            if cfg.mic_mute_all && affected_count > 1 {
+            if cfg.mic_mute_all && res.affected_count > 1 {
                 if ru { "Все микрофоны выкл." } else { "All microphones muted" }
             } else if ru {
                 "Микрофон выключен"
             } else {
                 "Microphone muted"
             }
-        } else if cfg.mic_mute_all && affected_count > 1 {
+        } else if cfg.mic_mute_all && res.affected_count > 1 {
             if ru { "Все микрофоны вкл." } else { "All microphones live" }
         } else if ru {
             "Микрофон включён"
         } else {
             "Microphone live"
         };
+        let has_model = !res.device_model.is_empty();
 
         if self.mic_toast_hwnd.is_invalid() {
             let hwnd = unsafe {
@@ -2073,8 +2075,8 @@ impl UiThreadState {
             return;
         };
 
-        let w = 236i32;
-        let h = 44i32;
+        let w = if has_model { 268i32 } else { 236i32 };
+        let h = if has_model { 52i32 } else { 44i32 };
         let mut pt = POINT::default();
         let _ = unsafe { GetCursorPos(&mut pt) };
         let work = monitor_work_area(pt.x, pt.y);
@@ -2108,16 +2110,39 @@ impl UiThreadState {
                 ),
             );
             mic::draw_mic_glyph(r, 26.0, (h as f32) * 0.5, muted, pal.success, pal.danger);
-            r.draw_text(
-                label,
-                46.0,
-                0.0,
-                (w - 58) as f32,
-                h as f32,
-                crate::flyout_canvas::FontKind::BodyBold,
-                crate::flyout_canvas::TextAlign::Left,
-                pal.text,
-            );
+            if has_model {
+                r.draw_text(
+                    label,
+                    46.0,
+                    6.0,
+                    (w - 58) as f32,
+                    20.0,
+                    crate::flyout_canvas::FontKind::BodyBold,
+                    crate::flyout_canvas::TextAlign::Left,
+                    pal.text,
+                );
+                r.draw_text(
+                    &res.device_model,
+                    46.0,
+                    26.0,
+                    (w - 58) as f32,
+                    18.0,
+                    crate::flyout_canvas::FontKind::Xs,
+                    crate::flyout_canvas::TextAlign::Left,
+                    pal.muted,
+                );
+            } else {
+                r.draw_text(
+                    label,
+                    46.0,
+                    0.0,
+                    (w - 58) as f32,
+                    h as f32,
+                    crate::flyout_canvas::FontKind::BodyBold,
+                    crate::flyout_canvas::TextAlign::Left,
+                    pal.text,
+                );
+            }
             r.end_and_present(self.mic_toast_hwnd, x, y, 255);
         }
 
@@ -3955,7 +3980,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                             }
                             _ => {}
                         }
-                        st.show_mic_toast(res.muted, res.affected_count);
+                        st.show_mic_toast(&res);
                     }
                 });
             }

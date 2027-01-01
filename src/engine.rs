@@ -533,6 +533,7 @@ fn handle_cmd(
         }
         EngineCommand::InvalidateWallpaper => {
             modules.glass.invalidate_wallpaper();
+            *force_style = true;
             CmdAction::Continue
         }
         EngineCommand::ReenumerateTaskbars => {

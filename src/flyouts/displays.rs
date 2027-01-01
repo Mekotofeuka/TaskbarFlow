@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::display_mgr;
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
 use crate::flyouts::brightness::{
-    self, KeepAwakeMode, KeepAwakeStatus, MonitorBrightnessInfo,
+    self, BrightnessBackend, KeepAwakeMode, KeepAwakeStatus, MonitorBrightnessInfo,
 };
 use crate::flyouts::volume;
 use std::f32::consts::TAU;
@@ -34,6 +34,7 @@ enum DragTarget {
 enum HoverItem {
     LinkAll,
     Refresh,
+    ModeToggle(usize),
     NightToggle,
     TopoInfo,
     Topo(usize),
@@ -135,6 +136,21 @@ impl DisplaysState {
             let _ = self.sync_from_probe();
             changed = true;
         }
+        if self.drag.is_none() {
+            let cached = brightness::cached_monitor_list();
+            for m in &mut self.monitors {
+                if let Some(c) = cached.iter().find(|c| c.device_name == m.device_name)
+                    && (c.ddc_locked != m.ddc_locked
+                        || (c.ddc_locked && c.brightness != m.brightness))
+                {
+                    m.ddc_locked = c.ddc_locked;
+                    if c.ddc_locked {
+                        m.brightness = c.brightness;
+                    }
+                    changed = true;
+                }
+            }
+        }
         let cur_awake = brightness::keep_awake_status();
         if cur_awake != self.awake {
             self.awake = cur_awake;
@@ -192,6 +208,10 @@ impl DisplaysState {
 
     fn night_toggle_rect(&self, wf: f32, night_y: f32) -> (f32, f32, f32, f32) {
         (wf - PAD_X - 42.0, night_y + 10.0, 42.0, 24.0)
+    }
+
+    fn monitor_mode_btn_rect(&self, wf: f32, row_y: f32) -> (f32, f32, f32, f32) {
+        (wf - PAD_X - 60.0 - 62.0, row_y + 3.0, 58.0, 19.0)
     }
 
     fn monitor_slider_rect(&self, wf: f32, row_y: f32) -> (f32, f32, f32) {
@@ -344,8 +364,21 @@ impl DisplaysState {
                 let row_y = mon_y + idx as f32 * MONITOR_ROW_H;
                 draw_monitor_glyph(r, PAD_X + 9.0, row_y + 13.0, pal.muted);
 
-                let badge = m.backend.badge_label(is_ru);
-                let name_max_w = wf - PAD_X * 2.0 - 88.0 - if badge.is_some() { 76.0 } else { 0.0 };
+                let can_toggle = matches!(
+                    m.backend,
+                    BrightnessBackend::DdcCi | BrightnessBackend::Software
+                );
+                let badge = if can_toggle {
+                    None
+                } else {
+                    m.backend.badge_label(is_ru)
+                };
+                let reserve_right = if can_toggle || badge.is_some() {
+                    126.0
+                } else {
+                    60.0
+                };
+                let name_max_w = wf - PAD_X * 2.0 - 24.0 - reserve_right;
                 let label = format_monitor_label(&m.friendly_name, idx, self.monitors.len());
                 r.draw_text(
                     &label,
@@ -358,15 +391,67 @@ impl DisplaysState {
                     pal.text,
                 );
 
-                if let Some(badge_txt) = badge {
-                    let bx = wf - PAD_X - 64.0 - 74.0;
-                    r.fill_rounded_rect(bx, row_y + 4.0, 68.0, 18.0, 6.0, pal.card_bg);
+                if can_toggle {
+                    let (bx, by, bw, bh) = self.monitor_mode_btn_rect(wf, row_y);
+                    let hov = self.hover == Some(HoverItem::ModeToggle(idx));
+                    let is_sw = m.backend == BrightnessBackend::Software;
+                    let amber = RgbaF::new(1.0, 0.72, 0.25, 1.0);
+                    let (bg, border, txt_col, txt) = if m.ddc_locked {
+                        (
+                            RgbaF::new(amber.r, amber.g, amber.b, if hov { 0.28 } else { 0.18 }),
+                            Some(RgbaF::new(amber.r, amber.g, amber.b, 0.75)),
+                            amber,
+                            if is_ru { "Заблок." } else { "Locked" },
+                        )
+                    } else if is_sw {
+                        (
+                            RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, if hov { 0.28 } else { 0.18 }),
+                            Some(RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.65)),
+                            pal.text,
+                            if is_ru { "Прогр." } else { "Soft" },
+                        )
+                    } else {
+                        (
+                            if hov { pal.card_hover } else { pal.card_bg },
+                            None,
+                            if hov { pal.text } else { pal.muted },
+                            "DDC",
+                        )
+                    };
+                    r.fill_rounded_rect(bx, by, bw, bh, 6.0, bg);
+                    if let Some(bc) = border {
+                        r.stroke_rounded_rect(bx, by, bw, bh, 6.0, 1.0, bc);
+                    }
+                    r.draw_text(txt, bx, by, bw, bh, FontKind::Xs, TextAlign::Center, txt_col);
+                    if hov {
+                        let tip = if m.ddc_locked {
+                            if is_ru {
+                                "Монитор не принял команду яркости (часто при MPRT). Нажмите для безопасного программного режима"
+                            } else {
+                                "Monitor rejected brightness (often MPRT). Click for safe software mode"
+                            }
+                        } else if is_sw {
+                            if is_ru {
+                                "Безопасная программная яркость (не трогает MPRT и меню монитора). Нажмите, чтобы вернуть DDC"
+                            } else {
+                                "Safe software dimming (leaves MPRT & OSD untouched). Click to restore DDC"
+                            }
+                        } else if is_ru {
+                            "Аппаратная яркость (DDC/CI). Нажмите для программного режима — безопасно при MPRT"
+                        } else {
+                            "Hardware brightness (DDC/CI). Click for software mode — safe with MPRT"
+                        };
+                        tooltip = Some((bx + bw * 0.5, by + bh + 6.0, tip.to_string()));
+                    }
+                } else if let Some(badge_txt) = badge {
+                    let bx = wf - PAD_X - 60.0 - 62.0;
+                    r.fill_rounded_rect(bx, row_y + 3.0, 58.0, 19.0, 6.0, pal.card_bg);
                     r.draw_text(
                         badge_txt,
                         bx,
-                        row_y + 4.0,
-                        68.0,
-                        18.0,
+                        row_y + 3.0,
+                        58.0,
+                        19.0,
                         FontKind::Xs,
                         TextAlign::Center,
                         pal.muted,
@@ -380,9 +465,9 @@ impl DisplaysState {
                 };
                 r.draw_text(
                     &pct_txt,
-                    wf - PAD_X - 62.0,
+                    wf - PAD_X - 58.0,
                     row_y + 2.0,
-                    62.0,
+                    58.0,
                     22.0,
                     FontKind::Num,
                     TextAlign::Right,
@@ -661,9 +746,25 @@ impl DisplaysState {
             return DisplaysAction::Redraw;
         }
 
-        // Monitor brightness sliders
+        // Monitor mode toggle & brightness sliders
         for idx in 0..self.monitors.len().min(5) {
             let row_y = mon_y + idx as f32 * MONITOR_ROW_H;
+            let can_toggle = matches!(
+                self.monitors[idx].backend,
+                BrightnessBackend::DdcCi | BrightnessBackend::Software
+            );
+            if can_toggle && hit(x, y, self.monitor_mode_btn_rect(wf, row_y)) {
+                let dev = self.monitors[idx].device_name.clone();
+                let now_sw = brightness::toggle_monitor_software_mode(&dev);
+                if now_sw {
+                    self.monitors[idx].backend = BrightnessBackend::Software;
+                    self.monitors[idx].brightness = 100;
+                    self.monitors[idx].ddc_locked = false;
+                } else {
+                    self.trigger_rescan();
+                }
+                return DisplaysAction::Redraw;
+            }
             let (sx, sy, sw) = self.monitor_slider_rect(wf, row_y);
             if x >= sx - 10.0 && x <= sx + sw + 10.0 && (y - sy).abs() <= 16.0 {
                 let pct = (((x - sx) / sw.max(1.0)).clamp(0.0, 1.0) * 100.0).round() as u8;
@@ -770,6 +871,13 @@ impl DisplaysState {
             next_hover = Some(HoverItem::LinkAll);
         } else if hit(x, y, self.refresh_btn_rect(wf)) {
             next_hover = Some(HoverItem::Refresh);
+        } else if let Some(idx) = (0..self.monitors.len().min(5)).find(|&i| {
+            matches!(
+                self.monitors[i].backend,
+                BrightnessBackend::DdcCi | BrightnessBackend::Software
+            ) && hit(x, y, self.monitor_mode_btn_rect(wf, mon_y + i as f32 * MONITOR_ROW_H))
+        }) {
+            next_hover = Some(HoverItem::ModeToggle(idx));
         } else if hit(x, y, self.night_toggle_rect(wf, night_y)) {
             next_hover = Some(HoverItem::NightToggle);
         } else if let Some(ty) = topo_y

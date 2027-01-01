@@ -895,9 +895,15 @@ impl SearchIndex {
     pub fn spawn_background(start_enabled: bool) -> Self {
         let frecency_path = default_frecency_path();
         let layout_path = default_start_layout_path();
+        let apps_cache_path = default_apps_cache_path();
         let index_file_path = default_file_index_path();
         let initial_frecency = load_frecency_file(&frecency_path);
         let initial_layout = load_start_layout_file(&layout_path);
+        let initial_apps = if start_enabled {
+            load_apps_cache_file(&apps_cache_path)
+        } else {
+            Vec::new()
+        };
         let has_saved_layout = initial_layout.is_some();
         let initial_mapped = if start_enabled {
             MmapFileIndex::map_file(&index_file_path)
@@ -905,7 +911,7 @@ impl SearchIndex {
             None
         };
         let idx = Self {
-            apps: Arc::new(RwLock::new(Vec::new())),
+            apps: Arc::new(RwLock::new(initial_apps)),
             files: Arc::new(RwLock::new(initial_mapped)),
             index_file_path: Arc::new(index_file_path),
             tile_items: Arc::new(RwLock::new(initial_layout.unwrap_or_default())),
@@ -928,6 +934,7 @@ impl SearchIndex {
         let mru_ref = Arc::clone(&idx.recent_mru);
         let cache_ref = Arc::clone(&idx.query_cache);
         thread::spawn(move || {
+            let mut needs_retry_apps = false;
             {
                 // Keep STA COM scoped strictly to fast shell metadata queries so long file crawls
                 // never block OleMainThreadWnd broadcasts.
@@ -948,12 +955,18 @@ impl SearchIndex {
                     }
                 }
 
+                let cached_len = apps_ref.read().map(|g| g.len()).unwrap_or(0);
                 let apps = scan_all_apps();
-                if let Ok(mut g) = apps_ref.write() {
-                    *g = apps;
-                }
-                if let Ok(mut c) = cache_ref.lock() {
-                    *c = None;
+                if should_accept_app_scan(cached_len, apps.len()) {
+                    save_apps_cache_file(&apps_cache_path, &apps);
+                    if let Ok(mut g) = apps_ref.write() {
+                        *g = apps;
+                    }
+                    if let Ok(mut c) = cache_ref.lock() {
+                        *c = None;
+                    }
+                } else {
+                    needs_retry_apps = true;
                 }
 
                 let mru = load_windows_recent_mru();
@@ -961,6 +974,23 @@ impl SearchIndex {
                     && let Ok(mut g) = mru_ref.write()
                 {
                     *g = mru;
+                }
+            }
+
+            // Early logon can run before Shell/AppsFolder finishes initializing; retry once cleanly.
+            if needs_retry_apps {
+                thread::sleep(Duration::from_secs(6));
+                let _com = ComStaGuard::enter();
+                let cached_len = apps_ref.read().map(|g| g.len()).unwrap_or(0);
+                let apps = scan_all_apps();
+                if should_accept_app_scan(cached_len, apps.len()) {
+                    save_apps_cache_file(&apps_cache_path, &apps);
+                    if let Ok(mut g) = apps_ref.write() {
+                        *g = apps;
+                    }
+                    if let Ok(mut c) = cache_ref.lock() {
+                        *c = None;
+                    }
                 }
             }
 
@@ -4281,6 +4311,76 @@ fn collect_system_tools_list(ru: bool) -> Vec<SearchEntry> {
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedAppEntry {
+    name: String,
+    path: String,
+    keywords: String,
+}
+
+fn default_apps_cache_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local)
+            .join("TaskbarFlow")
+            .join("apps_cache.json")
+    } else {
+        std::env::temp_dir().join("taskbarflow_apps_cache.json")
+    }
+}
+
+/// Guards against early-boot Shell/AppsFolder scans overwriting a healthy on-disk cache
+/// with an empty or stub-only list before Windows finishes starting Shell services.
+fn should_accept_app_scan(cached_len: usize, fresh_len: usize) -> bool {
+    if fresh_len == 0 {
+        return false;
+    }
+    if cached_len >= 25 && fresh_len * 3 < cached_len {
+        return false;
+    }
+    true
+}
+
+fn load_apps_cache_file(path: &Path) -> Vec<SearchEntry> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(entries): Result<Vec<CachedAppEntry>, _> = serde_json::from_str(&raw) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter(|e| !e.name.trim().is_empty() && !e.path.trim().is_empty())
+        .map(|e| SearchEntry::new(e.name, e.path, &e.keywords, EntryKind::App, 0, 0))
+        .collect()
+}
+
+fn save_apps_cache_file(path: &Path, apps: &[SearchEntry]) {
+    if apps.is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let slim: Vec<CachedAppEntry> = apps
+        .iter()
+        .filter(|e| e.kind == EntryKind::App)
+        .map(|e| CachedAppEntry {
+            name: e.name.clone(),
+            path: e.path.clone(),
+            keywords: e.keywords_norm.clone(),
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string(&slim) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok()
+            && !crate::win32_api::atomic_replace_file(&tmp, path)
+        {
+            let _ = std::fs::write(path, &json);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 fn default_start_layout_path() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         PathBuf::from(local)
@@ -5424,5 +5524,43 @@ mod tests {
             }
             other => panic!("expected old folder at 1 without C, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn apps_cache_roundtrip_and_early_boot_guard() {
+        assert!(!should_accept_app_scan(0, 0));
+        assert!(should_accept_app_scan(0, 12));
+        assert!(!should_accept_app_scan(80, 10));
+        assert!(should_accept_app_scan(80, 75));
+
+        let test_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir);
+        let tmp = test_dir.join(format!("tf_apps_cache_test_{}.json", std::process::id()));
+        let sample = vec![
+            SearchEntry::new(
+                "Telegram".to_string(),
+                r"C:\Apps\Telegram.exe".to_string(),
+                "telegram|телеграм",
+                EntryKind::App,
+                0,
+                0,
+            ),
+            SearchEntry::new(
+                "Brave".to_string(),
+                "shell:AppsFolder\\Brave".to_string(),
+                "brave|браузер",
+                EntryKind::App,
+                0,
+                0,
+            ),
+        ];
+        save_apps_cache_file(&tmp, &sample);
+        let loaded = load_apps_cache_file(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "Telegram");
+        assert_eq!(loaded[1].path, "shell:AppsFolder\\Brave");
     }
 }

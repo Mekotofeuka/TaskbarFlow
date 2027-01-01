@@ -48,8 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_COPYDATA,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::PCWSTR;
 
@@ -76,14 +76,6 @@ const MENU_TOGGLE_PAUSE: usize = 1002;
 const MENU_RESTART_ENGINE: usize = 1003;
 const MENU_REVERT_EXIT: usize = 1004;
 const MENU_OPEN_FOLDER: usize = 1005;
-const MENU_DISPLAYS_OPEN: usize = 1101;
-const MENU_DISPLAYS_LINK: usize = 1102;
-const MENU_DISPLAYS_NIGHT: usize = 1103;
-const MENU_DISPLAYS_AWAKE_OFF: usize = 1110;
-const MENU_DISPLAYS_AWAKE_30M: usize = 1111;
-const MENU_DISPLAYS_AWAKE_1H: usize = 1112;
-const MENU_DISPLAYS_AWAKE_2H: usize = 1113;
-const MENU_DISPLAYS_AWAKE_INF: usize = 1114;
 const UI_WINDOW_TITLE: PCWSTR = windows::core::w!("TaskbarFlow Studio");
 
 /// Opens Windows Explorer with the current `TaskbarFlow.exe` selected.
@@ -747,75 +739,6 @@ fn sync_displays_tray_icon(hwnd: HWND, ctx: &DaemonCtx, cfg: &Config) {
     }
 }
 
-fn show_displays_tray_menu(hwnd: HWND, ctx: &DaemonCtx) {
-    let (link_all, night_on, is_ru) = ctx
-        .config
-        .read()
-        .map(|c| (c.displays_link_all, c.night_light_enabled, c.ui_lang == "ru"))
-        .unwrap_or((false, false, false));
-    let awake = crate::flyouts::brightness::keep_awake_status();
-    unsafe {
-        let Ok(hmenu) = CreatePopupMenu() else { return };
-        let (l_open, l_link, l_night, l_off, l_30, l_1h, l_2h, l_inf, l_cfg) = if is_ru {
-            (
-                windows::core::w!("Открыть шторку «Экраны»"),
-                windows::core::w!("Связать все мониторы"),
-                windows::core::w!("Ночной свет"),
-                windows::core::w!("Не гасить экран: Выкл"),
-                windows::core::w!("Не гасить экран: 30 мин"),
-                windows::core::w!("Не гасить экран: 1 час"),
-                windows::core::w!("Не гасить экран: 2 часа"),
-                windows::core::w!("Не гасить экран: Пока не выключу"),
-                windows::core::w!("Настройки TaskbarFlow"),
-            )
-        } else {
-            (
-                windows::core::w!("Open Displays flyout"),
-                windows::core::w!("Link all monitors"),
-                windows::core::w!("Night Light"),
-                windows::core::w!("Keep screen on: Off"),
-                windows::core::w!("Keep screen on: 30 min"),
-                windows::core::w!("Keep screen on: 1 hour"),
-                windows::core::w!("Keep screen on: 2 hours"),
-                windows::core::w!("Keep screen on: Indefinite"),
-                windows::core::w!("TaskbarFlow Studio"),
-            )
-        };
-        let chk = |b: bool| MF_STRING | if b { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(hmenu, MF_STRING, MENU_DISPLAYS_OPEN, l_open);
-        let _ = AppendMenuW(hmenu, chk(link_all), MENU_DISPLAYS_LINK, l_link);
-        let _ = AppendMenuW(hmenu, chk(night_on), MENU_DISPLAYS_NIGHT, l_night);
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let is_off = awake.mode == crate::flyouts::brightness::KeepAwakeMode::Off;
-        let is_inf = awake.mode == crate::flyouts::brightness::KeepAwakeMode::Indefinite;
-        let is_t = |s: u64| {
-            awake.mode == crate::flyouts::brightness::KeepAwakeMode::Timed && awake.total_secs == s
-        };
-        let _ = AppendMenuW(hmenu, chk(is_off), MENU_DISPLAYS_AWAKE_OFF, l_off);
-        let _ = AppendMenuW(hmenu, chk(is_t(1800)), MENU_DISPLAYS_AWAKE_30M, l_30);
-        let _ = AppendMenuW(hmenu, chk(is_t(3600)), MENU_DISPLAYS_AWAKE_1H, l_1h);
-        let _ = AppendMenuW(hmenu, chk(is_t(7200)), MENU_DISPLAYS_AWAKE_2H, l_2h);
-        let _ = AppendMenuW(hmenu, chk(is_inf), MENU_DISPLAYS_AWAKE_INF, l_inf);
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(hmenu, MF_STRING, MENU_OPEN_UI, l_cfg);
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            hmenu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            Some(0),
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
-    }
-}
-
 fn show_tray_menu(hwnd: HWND, ctx: &DaemonCtx) {
     let (paused, is_ru) = ctx
         .config
@@ -1063,16 +986,27 @@ unsafe extern "system" fn daemon_wndproc(
                 let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
                 return LRESULT(0);
             }
+            WM_SYSCOLORCHANGE => {
+                let _ = ctx.engine_tx.send(EngineCommand::InvalidateWallpaper);
+                return LRESULT(0);
+            }
             WM_SETTINGCHANGE => {
                 if wparam.0 == SPI_SETDESKWALLPAPER {
                     let _ = ctx.engine_tx.send(EngineCommand::InvalidateWallpaper);
                 } else if wparam.0 == SPI_SETWORKAREA {
                     let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
-                } else if let Some(section) = unsafe { read_lparam_wide_str(lparam) }
-                    && (section.eq_ignore_ascii_case("TraySettings")
-                        || section.eq_ignore_ascii_case("ImmersiveColorSet"))
-                {
-                    let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+                } else if let Some(section) = unsafe { read_lparam_wide_str(lparam) } {
+                    if section.eq_ignore_ascii_case("TraySettings")
+                        || section.eq_ignore_ascii_case("ImmersiveColorSet")
+                    {
+                        let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+                    } else if section.eq_ignore_ascii_case("Desktop")
+                        || section.eq_ignore_ascii_case("Colors")
+                    {
+                        let _ = ctx.engine_tx.send(EngineCommand::InvalidateWallpaper);
+                    }
+                } else if wparam.0 == 0 {
+                    let _ = ctx.engine_tx.send(EngineCommand::InvalidateWallpaper);
                 }
                 return LRESULT(0);
             }
@@ -1158,7 +1092,9 @@ unsafe extern "system" fn daemon_wndproc(
                         .engine_tx
                         .send(EngineCommand::OpenFlyout("displays".to_string()));
                 } else if mouse_msg == WM_RBUTTONUP {
-                    show_displays_tray_menu(hwnd, ctx);
+                    let _ = ctx
+                        .engine_tx
+                        .send(EngineCommand::OpenFlyout("displays_menu".to_string()));
                 }
                 return LRESULT(0);
             }
@@ -1177,51 +1113,6 @@ unsafe extern "system" fn daemon_wndproc(
                     MENU_RESTART_ENGINE => handle_ipc(hwnd, ctx, IpcRequest::RestartEngine),
                     MENU_OPEN_FOLDER => open_app_folder(),
                     MENU_REVERT_EXIT => handle_ipc(hwnd, ctx, IpcRequest::StopDaemon),
-                    MENU_DISPLAYS_OPEN => {
-                        let _ = ctx
-                            .engine_tx
-                            .send(EngineCommand::OpenFlyout("displays".to_string()));
-                    }
-                    MENU_DISPLAYS_LINK => {
-                        if let Ok(mut g) = ctx.config.write() {
-                            g.displays_link_all = !g.displays_link_all;
-                            let next = g.clone();
-                            let _ = next.save(&ctx.config_path);
-                            ctx.config_dirty.store(false, Ordering::Release);
-                            let _ = ctx.engine_tx.send(EngineCommand::ApplyConfig(next));
-                        }
-                    }
-                    MENU_DISPLAYS_NIGHT => {
-                        if let Ok(mut g) = ctx.config.write() {
-                            g.night_light_enabled = !g.night_light_enabled;
-                            let next = g.clone();
-                            let _ = crate::flyouts::brightness::apply_night_light_preserving_software(
-                                next.night_light_enabled,
-                                next.night_light_warmth,
-                                next.night_light_brightness,
-                            );
-                            let _ = next.save(&ctx.config_path);
-                            ctx.config_dirty.store(false, Ordering::Release);
-                            let _ = ctx.engine_tx.send(EngineCommand::ApplyConfig(next));
-                        }
-                    }
-                    MENU_DISPLAYS_AWAKE_OFF => crate::flyouts::brightness::stop_keep_awake(),
-                    MENU_DISPLAYS_AWAKE_30M => crate::flyouts::brightness::set_keep_awake(
-                        crate::flyouts::brightness::KeepAwakeMode::Timed,
-                        Some(1800),
-                    ),
-                    MENU_DISPLAYS_AWAKE_1H => crate::flyouts::brightness::set_keep_awake(
-                        crate::flyouts::brightness::KeepAwakeMode::Timed,
-                        Some(3600),
-                    ),
-                    MENU_DISPLAYS_AWAKE_2H => crate::flyouts::brightness::set_keep_awake(
-                        crate::flyouts::brightness::KeepAwakeMode::Timed,
-                        Some(7200),
-                    ),
-                    MENU_DISPLAYS_AWAKE_INF => crate::flyouts::brightness::set_keep_awake(
-                        crate::flyouts::brightness::KeepAwakeMode::Indefinite,
-                        None,
-                    ),
                     _ => {}
                 }
                 return LRESULT(0);

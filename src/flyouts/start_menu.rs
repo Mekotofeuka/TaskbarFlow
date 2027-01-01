@@ -4908,10 +4908,7 @@ fn draw_folder_outline_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, col: RgbaF) {
 }
 
 fn draw_pencil_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, col: RgbaF) {
-    r.draw_line(cx - 4.5, cy + 4.5, cx + 3.5, cy - 3.5, 1.7, col);
-    r.draw_line(cx + 2.0, cy - 5.0, cx + 5.0, cy - 2.0, 1.6, col);
-    r.draw_line(cx - 5.5, cy + 5.5, cx - 2.5, cy + 5.0, 1.4, col);
-    r.draw_line(cx - 5.5, cy + 5.5, cx - 5.0, cy + 2.5, 1.4, col);
+    crate::flyouts::volume::draw_pencil_glyph(r, cx, cy, col);
 }
 
 fn draw_hamburger_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, col: RgbaF) {

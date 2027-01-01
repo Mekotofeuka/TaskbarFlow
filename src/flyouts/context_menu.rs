@@ -44,6 +44,10 @@ pub enum ContextMenuAction {
     ToggleTouchKeyboard,
     OpenTaskbarFlowStudio,
     OpenVolumeMixer,
+    OpenDisplaysFlyout,
+    ToggleDisplaysLink,
+    ToggleNightLight,
+    SetKeepAwake(Option<u64>),
     PromoteTrayIcon {
         owner_hwnd: isize,
         uid: u32,
@@ -103,6 +107,8 @@ pub enum MenuGlyph {
     EyeOff,
     Menu,
     Spark,
+    Sun,
+    Moon,
 }
 
 pub struct ContextMenuState {
@@ -458,6 +464,100 @@ pub fn build_volume_menu(ru: bool, use_custom_mixer: bool, r: &FlyoutRenderer) -
             checked: None,
             danger: false,
             action: ContextMenuAction::OpenUri("ms-settings:taskbar".into()),
+        },
+    ];
+    ContextMenuState::from_rows(rows, r)
+}
+
+/// Builds the Displays (sun) tray icon right-click Liquid Glass context menu.
+pub fn build_displays_menu(
+    ru: bool,
+    link_all: bool,
+    night_on: bool,
+    r: &FlyoutRenderer,
+) -> ContextMenuState {
+    let awake = crate::flyouts::brightness::keep_awake_status();
+    let is_off = awake.mode == crate::flyouts::brightness::KeepAwakeMode::Off;
+    let is_inf = awake.mode == crate::flyouts::brightness::KeepAwakeMode::Indefinite;
+    let is_timed = |secs: u64| {
+        awake.mode == crate::flyouts::brightness::KeepAwakeMode::Timed && awake.total_secs == secs
+    };
+    let rows = vec![
+        ContextMenuRow::Header(if ru { "Экраны и яркость" } else { "Displays & Brightness" }.into()),
+        ContextMenuRow::Item {
+            label: if ru { "Открыть шторку «Экраны»" } else { "Open Displays flyout" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Sun),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::OpenDisplaysFlyout,
+        },
+        ContextMenuRow::Item {
+            label: if ru { "Связать все мониторы" } else { "Link all monitors" }.into(),
+            icon_path: None,
+            glyph: None,
+            checked: Some(link_all),
+            danger: false,
+            action: ContextMenuAction::ToggleDisplaysLink,
+        },
+        ContextMenuRow::Item {
+            label: if ru { "Ночной свет" } else { "Night Light" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Moon),
+            checked: Some(night_on),
+            danger: false,
+            action: ContextMenuAction::ToggleNightLight,
+        },
+        ContextMenuRow::Separator,
+        ContextMenuRow::Header(if ru { "Не гасить экран" } else { "Keep screen on" }.into()),
+        ContextMenuRow::Item {
+            label: if ru { "Выкл" } else { "Off" }.into(),
+            icon_path: None,
+            glyph: None,
+            checked: Some(is_off),
+            danger: false,
+            action: ContextMenuAction::SetKeepAwake(None),
+        },
+        ContextMenuRow::Item {
+            label: if ru { "30 мин" } else { "30 min" }.into(),
+            icon_path: None,
+            glyph: None,
+            checked: Some(is_timed(1800)),
+            danger: false,
+            action: ContextMenuAction::SetKeepAwake(Some(1800)),
+        },
+        ContextMenuRow::Item {
+            label: if ru { "1 час" } else { "1 hour" }.into(),
+            icon_path: None,
+            glyph: None,
+            checked: Some(is_timed(3600)),
+            danger: false,
+            action: ContextMenuAction::SetKeepAwake(Some(3600)),
+        },
+        ContextMenuRow::Item {
+            label: if ru { "2 часа" } else { "2 hours" }.into(),
+            icon_path: None,
+            glyph: None,
+            checked: Some(is_timed(7200)),
+            danger: false,
+            action: ContextMenuAction::SetKeepAwake(Some(7200)),
+        },
+        ContextMenuRow::Item {
+            label: if ru { "Пока не выключу" } else { "Indefinite" }.into(),
+            icon_path: None,
+            glyph: None,
+            checked: Some(is_inf),
+            danger: false,
+            action: ContextMenuAction::SetKeepAwake(Some(0)),
+        },
+        ContextMenuRow::Separator,
+        ContextMenuRow::Item {
+            label: if ru { "Настройки TaskbarFlow" } else { "TaskbarFlow Studio" }.into(),
+            icon_path: None,
+            glyph: Some(MenuGlyph::Spark),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::OpenTaskbarFlowStudio,
         },
     ];
     ContextMenuState::from_rows(rows, r)
@@ -895,9 +995,23 @@ pub fn execute_context_action(action: ContextMenuAction) {
         ContextMenuAction::OpenTaskbarFlowStudio => {
             crate::ipc_tray::spawn_ui_process();
         }
-        ContextMenuAction::OpenVolumeMixer => {
-            // Handled directly inside flyout_wnd_proc to open FlyoutKind::Mixer in-place.
+        ContextMenuAction::OpenVolumeMixer
+        | ContextMenuAction::OpenDisplaysFlyout
+        | ContextMenuAction::ToggleDisplaysLink
+        | ContextMenuAction::ToggleNightLight => {
+            // Handled directly inside flyout_wnd_proc with live SharedFlyoutState access.
         }
+        ContextMenuAction::SetKeepAwake(mode) => match mode {
+            None => crate::flyouts::brightness::stop_keep_awake(),
+            Some(0) => crate::flyouts::brightness::set_keep_awake(
+                crate::flyouts::brightness::KeepAwakeMode::Indefinite,
+                None,
+            ),
+            Some(secs) => crate::flyouts::brightness::set_keep_awake(
+                crate::flyouts::brightness::KeepAwakeMode::Timed,
+                Some(secs),
+            ),
+        },
         ContextMenuAction::PromoteTrayIcon {
             owner_hwnd,
             uid,
@@ -1154,6 +1268,24 @@ fn draw_menu_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, g: MenuGlyph, c: RgbaF)
             r.draw_line(cx - 5.5, cy, cx + 5.5, cy, 1.4, c);
             r.draw_line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.1, c);
             r.draw_line(cx + 3.5, cy - 3.5, cx - 3.5, cy + 3.5, 1.1, c);
+        }
+        MenuGlyph::Sun => {
+            r.stroke_circle(cx, cy, 3.1, 1.3, c);
+            for (dx, dy) in [
+                (0.0, -5.8),
+                (0.0, 5.8),
+                (-5.8, 0.0),
+                (5.8, 0.0),
+                (-4.1, -4.1),
+                (4.1, -4.1),
+                (-4.1, 4.1),
+                (4.1, 4.1),
+            ] {
+                r.draw_line(cx + dx * 0.72, cy + dy * 0.72, cx + dx, cy + dy, 1.2, c);
+            }
+        }
+        MenuGlyph::Moon => {
+            r.fill_crescent_moon(cx, cy, 5.2, c);
         }
     }
 }

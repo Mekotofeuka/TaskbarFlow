@@ -484,7 +484,6 @@ pub fn lerp_rgba(a: RgbaF, b: RgbaF, t: f32) -> RgbaF {
 impl MicState {
     pub fn refresh(&mut self) {
         let prev_smooth = self.smooth_peak;
-        let was_listening = self.is_listening();
         unsafe {
             let Ok(enm): windows::core::Result<IMMDeviceEnumerator> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -530,12 +529,34 @@ impl MicState {
                 self.default_endpoint = ep;
                 self.all_endpoints = all_eps;
                 self.meter = meter;
-                if was_listening {
-                    self.monitor = Some(MicMonitor::start());
+                // Keep any active self-monitor thread running seamlessly across periodic refreshes.
+                if self.monitor.as_ref().is_some_and(|m| !m.is_running()) {
+                    self.monitor = None;
                 }
             } else {
                 self.clear();
             }
+        }
+    }
+
+    /// Lightweight live poll of volume & mute on already-open endpoints (no full COM re-enum).
+    pub fn poll_levels(&mut self) -> bool {
+        let Some(ref ep) = self.default_endpoint else {
+            return false;
+        };
+        unsafe {
+            let Ok(vol) = ep.GetMasterVolumeLevelScalar() else {
+                return false;
+            };
+            let Ok(muted) = ep.GetMute().map(|b| b.as_bool()) else {
+                return false;
+            };
+            self.volume = vol;
+            self.muted = muted;
+            if muted {
+                self.smooth_peak = 0.0;
+            }
+            true
         }
     }
 

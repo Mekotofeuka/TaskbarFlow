@@ -169,6 +169,7 @@ struct BackdropOverlay {
     wp_is_live: bool,
     wp_live_animating: bool,
     wp_static_streak: u8,
+    wp_black_streak: u8,
     wp_strip_hash: u64,
     last_wp_capture: Instant,
 
@@ -390,6 +391,7 @@ impl LiquidGlassManager {
                 wp_is_live: false,
                 wp_live_animating: false,
                 wp_static_streak: 0,
+                wp_black_streak: 0,
                 wp_strip_hash: 0,
                 last_wp_capture: Instant::now() - Duration::from_secs(10),
                 last_overlap_sig: Vec::new(),
@@ -725,6 +727,9 @@ fn capture_static_wallpaper_strip(tray_rect: RECT, out_bgra: &mut [u8]) -> bool 
             let _ = SetViewportOrgEx(mem_dc, -tray_rect.left, -tray_rect.top, None);
             if PaintDesktop(mem_dc).as_bool() {
                 std::ptr::copy_nonoverlapping(bits as *const u8, out_bgra.as_mut_ptr(), out_bgra.len());
+                for px in out_bgra.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
                 ok = true;
             }
             let _ = SelectObject(mem_dc, old);
@@ -910,6 +915,7 @@ fn compose_backdrop_strip(
             );
             ov.last_wp_capture = Instant::now();
             if ok {
+                ov.wp_black_streak = 0;
                 let h = fast_hash_pixels(&ov.wp_strip_buf);
                 if ov.wp_valid && h != ov.wp_strip_hash {
                     ov.wp_live_animating = true;
@@ -925,12 +931,23 @@ fn compose_backdrop_strip(
                 }
                 ov.wp_strip_hash = h;
                 ov.wp_valid = true;
-            } else if !ov.wp_valid
-                && capture_static_wallpaper_strip(tray_rect, &mut ov.wp_strip_buf)
-                && has_nonblack_pixels(&ov.wp_strip_buf)
-            {
-                ov.wp_valid = true;
-                wp_updated = true;
+            } else {
+                ov.wp_black_streak = ov.wp_black_streak.saturating_add(1);
+                // Live wallpaper stopped/turned solid black (3 consecutive blank captures) or first frame:
+                // fall back to the real desktop background instead of freezing the stale frame forever.
+                if !ov.wp_valid || ov.wp_black_streak >= 3 {
+                    let mut probe_buf = vec![0u8; ov.wp_strip_buf.len()];
+                    if capture_static_wallpaper_strip(tray_rect, &mut probe_buf) {
+                        let h = fast_hash_pixels(&probe_buf);
+                        if !ov.wp_valid || h != ov.wp_strip_hash {
+                            ov.wp_strip_buf.copy_from_slice(&probe_buf);
+                            ov.wp_strip_hash = h;
+                            wp_updated = true;
+                        }
+                        ov.wp_valid = true;
+                        ov.wp_live_animating = false;
+                    }
+                }
             }
         }
     } else {
@@ -938,18 +955,22 @@ fn compose_backdrop_strip(
         ov.wp_is_live = false;
         ov.wp_live_animating = false;
         ov.wp_static_streak = 0;
-        if !ov.wp_valid || switched_to_static {
+        ov.wp_black_streak = 0;
+        if !ov.wp_valid || switched_to_static || force_redraw {
             let mut probe_buf = vec![0u8; ov.wp_strip_buf.len()];
-            if capture_static_wallpaper_strip(tray_rect, &mut probe_buf)
-                && has_nonblack_pixels(&probe_buf)
-            {
-                ov.wp_strip_buf.copy_from_slice(&probe_buf);
+            if capture_static_wallpaper_strip(tray_rect, &mut probe_buf) {
+                let h = fast_hash_pixels(&probe_buf);
+                if !ov.wp_valid || switched_to_static || h != ov.wp_strip_hash {
+                    ov.wp_strip_buf.copy_from_slice(&probe_buf);
+                    ov.wp_strip_hash = h;
+                    wp_updated = true;
+                }
                 ov.wp_valid = true;
-                wp_updated = true;
             } else if !ov.wp_valid {
                 for px in ov.wp_strip_buf.chunks_exact_mut(4) {
                     px.copy_from_slice(&[36, 30, 24, 255]);
                 }
+                ov.wp_strip_hash = fast_hash_pixels(&ov.wp_strip_buf);
                 wp_updated = true;
             }
         }
@@ -1336,12 +1357,6 @@ fn separable_box_blur(src: &[u8], dst: &mut [u8], scratch: &mut [u8], w: usize, 
     }
 }
 
-fn has_nonblack_pixels(buf: &[u8]) -> bool {
-    buf.chunks_exact(4)
-        .step_by(16)
-        .any(|p| p[0] > 2 || p[1] > 2 || p[2] > 2)
-}
-
 fn fast_hash_pixels(buf: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for chunk in buf.chunks(64) {
@@ -1506,20 +1521,21 @@ pub fn render_instant_flyout_fallback(
             }
         } else {
             is_dark = true;
-            let veil = 0.24;
+            // Match render_flyout_glass_pixels body gloss + subtle lift so fallback never flashes dark->light.
+            let lift = 10.0;
             RgbaColor {
-                r: (f32::from(sr) * (1.0 - veil) + 18.0 * veil).round().clamp(0.0, 255.0) as u8,
-                g: (f32::from(sg) * (1.0 - veil) + 22.0 * veil).round().clamp(0.0, 255.0) as u8,
-                b: (f32::from(sb) * (1.0 - veil) + 30.0 * veil).round().clamp(0.0, 255.0) as u8,
-                a: 224,
+                r: (f32::from(sr) + lift).round().clamp(0.0, 255.0) as u8,
+                g: (f32::from(sg) + lift).round().clamp(0.0, 255.0) as u8,
+                b: (f32::from(sb) + lift + 2.0).round().clamp(0.0, 255.0) as u8,
+                a: 248,
             }
         }
     } else if is_dark {
-        RgbaColor { r: 22, g: 26, b: 36, a: 224 }
+        RgbaColor { r: 28, g: 32, b: 42, a: 248 }
     } else {
-        RgbaColor { r: 242, g: 246, b: 252, a: 224 }
+        RgbaColor { r: 242, g: 246, b: 252, a: 248 }
     };
-    let alpha = if is_opaque { 242 } else { 214 };
+    let alpha = if is_opaque { 244 } else { 248 };
     render_solid_rounded_panel(out_bgra, w, h, radius, tint, is_dark, alpha);
     0.299 * f32::from(tint.r) + 0.587 * f32::from(tint.g) + 0.114 * f32::from(tint.b)
 }
@@ -1586,24 +1602,20 @@ pub fn render_flyout_backdrop_cached(
             cache.wp_valid = true;
             cache.wp_is_live = true;
             cache.wp_rect = rect;
-        } else if !cache.wp_valid {
-            if capture_static_wallpaper_strip(rect, &mut cache.wp_buf)
-                && has_nonblack_pixels(&cache.wp_buf)
-            {
+        } else if !cache.wp_valid || force {
+            if capture_static_wallpaper_strip(rect, &mut cache.wp_buf) {
                 cache.wp_valid = true;
                 cache.wp_is_live = false;
                 cache.wp_rect = rect;
-            } else {
+            } else if !cache.wp_valid {
                 let fill = if is_dark { [24, 20, 18, 255] } else { [238, 234, 230, 255] };
                 for px in cache.wp_buf.chunks_exact_mut(4) {
                     px.copy_from_slice(&fill);
                 }
             }
         }
-    } else if !cache.wp_valid || cache.wp_is_live {
-        if capture_static_wallpaper_strip(rect, &mut cache.wp_buf)
-            && has_nonblack_pixels(&cache.wp_buf)
-        {
+    } else if !cache.wp_valid || cache.wp_is_live || force {
+        if capture_static_wallpaper_strip(rect, &mut cache.wp_buf) {
             cache.wp_valid = true;
             cache.wp_is_live = false;
             cache.wp_rect = rect;

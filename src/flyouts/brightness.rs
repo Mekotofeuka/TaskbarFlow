@@ -3,8 +3,9 @@
 
 use crate::display_mgr;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,6 +41,10 @@ const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
 const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
 const VCP_BRIGHTNESS: u8 = 0x10;
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Minimum interval between consecutive DDC/CI writes to the same monitor (protects MStar/Xiaomi scalers).
+const DDC_MIN_WRITE_INTERVAL: Duration = Duration::from_millis(50);
+/// Settle delay before read-back check to detect OSD/MPRT-locked brightness.
+const DDC_VERIFY_SETTLE: Duration = Duration::from_millis(55);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -130,6 +135,8 @@ pub struct MonitorBrightnessInfo {
     pub min_raw: u32,
     pub max_raw: u32,
     pub use_low_level_vcp: bool,
+    #[serde(default)]
+    pub ddc_locked: bool,
     #[serde(skip)]
     pub adapter_id: LUID,
     #[serde(skip)]
@@ -150,6 +157,103 @@ fn cached_monitors() -> &'static Mutex<Vec<MonitorBrightnessInfo>> {
 fn software_levels() -> &'static Mutex<HashMap<String, u8>> {
     static MAP: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn default_display_modes_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local)
+            .join("TaskbarFlow")
+            .join("display_modes.json")
+    } else {
+        std::env::temp_dir().join("taskbarflow_display_modes.json")
+    }
+}
+
+fn load_forced_software_file(path: &Path) -> HashSet<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|v| v.into_iter().filter(|s| !s.trim().is_empty()).collect())
+        .unwrap_or_default()
+}
+
+fn save_forced_software_file(path: &Path, set: &HashSet<String>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut list: Vec<String> = set.iter().cloned().collect();
+    list.sort();
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok()
+            && !crate::win32_api::atomic_replace_file(&tmp, path)
+        {
+            let _ = std::fs::write(path, &json);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn forced_software_devices() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(load_forced_software_file(&default_display_modes_path())))
+}
+
+pub fn is_forced_software(device_name: &str) -> bool {
+    forced_software_devices()
+        .lock()
+        .map(|g| g.contains(device_name))
+        .unwrap_or(false)
+}
+
+/// Switches a monitor between safe software dimming (0 DDC/CI writes, safe for MPRT/gaming scalers)
+/// and hardware DDC/CI. Returns `true` when the monitor is now in software mode.
+pub fn toggle_monitor_software_mode(device_name: &str) -> bool {
+    let now_sw = if let Ok(mut g) = forced_software_devices().lock() {
+        let inserted = if g.contains(device_name) {
+            g.remove(device_name);
+            false
+        } else {
+            g.insert(device_name.to_string());
+            true
+        };
+        save_forced_software_file(&default_display_modes_path(), &g);
+        inserted
+    } else {
+        return false;
+    };
+
+    if now_sw {
+        if let Ok(mut sw) = software_levels().lock() {
+            sw.entry(device_name.to_string()).or_insert(100);
+        }
+        if let Ok(mut g) = cached_monitors().lock()
+            && let Some(m) = g.iter_mut().find(|m| m.device_name == device_name)
+        {
+            m.backend = BrightnessBackend::Software;
+            m.brightness = software_levels()
+                .lock()
+                .ok()
+                .and_then(|s| s.get(device_name).copied())
+                .unwrap_or(100);
+            m.ddc_locked = false;
+        }
+    } else {
+        if let Ok(mut sw) = software_levels().lock() {
+            sw.remove(device_name);
+        }
+        let _ = apply_software_gamma_for_device(device_name, 100);
+        invalidate_cache();
+    }
+    now_sw
+}
+
+fn is_ddc_write_rejected(prev_pct: u8, target_pct: u8, readback_pct: u8) -> bool {
+    let requested_delta = target_pct.abs_diff(prev_pct);
+    if requested_delta < 5 {
+        return false;
+    }
+    readback_pct.abs_diff(prev_pct) <= 1 && readback_pct.abs_diff(target_pct) >= 4
 }
 
 fn current_night_light_params() -> &'static Mutex<(bool, u32)> {
@@ -196,22 +300,35 @@ pub fn enumerate_monitors_fast() -> Vec<MonitorBrightnessInfo> {
             .map(|m| m.friendly_name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| dev.trim_start_matches(r"\\.\").to_string());
+        let forced_sw = is_forced_software(&dev);
         let backend = if meta.is_some_and(|m| m.is_internal) {
             BrightnessBackend::InternalLcd
         } else if meta.is_some_and(|m| m.hdr_enabled) {
             BrightnessBackend::HdrSdr
+        } else if forced_sw {
+            BrightnessBackend::Software
         } else {
             BrightnessBackend::DdcCi
+        };
+        let initial_pct = if backend == BrightnessBackend::Software {
+            software_levels()
+                .lock()
+                .ok()
+                .and_then(|s| s.get(&dev).copied())
+                .unwrap_or(100)
+        } else {
+            75
         };
         out.push(MonitorBrightnessInfo {
             device_name: dev,
             friendly_name: friendly,
             is_primary,
             backend,
-            brightness: 75,
+            brightness: initial_pct,
             min_raw: 0,
             max_raw: 100,
             use_low_level_vcp: false,
+            ddc_locked: false,
             adapter_id: meta.map(|m| m.adapter_id).unwrap_or_default(),
             target_id: meta.map(|m| m.target_id).unwrap_or(0),
             bounds,
@@ -254,6 +371,7 @@ pub fn probe_all_monitors() -> Vec<MonitorBrightnessInfo> {
                 min_raw: 0,
                 max_raw: 100,
                 use_low_level_vcp: false,
+                ddc_locked: false,
                 adapter_id,
                 target_id,
                 bounds,
@@ -274,6 +392,7 @@ pub fn probe_all_monitors() -> Vec<MonitorBrightnessInfo> {
                 min_raw: 0,
                 max_raw: 100,
                 use_low_level_vcp: false,
+                ddc_locked: false,
                 adapter_id,
                 target_id,
                 bounds,
@@ -281,8 +400,10 @@ pub fn probe_all_monitors() -> Vec<MonitorBrightnessInfo> {
             continue;
         }
 
-        // 3. External monitor via direct DDC/CI (high-level GetMonitorBrightness -> low-level VCP 0x10)
-        if let Some((pct, min_raw, max_raw, low_level)) = probe_ddc_brightness(hmon) {
+        // 3. External monitor via direct DDC/CI (skipped entirely if user enabled safe software mode)
+        if !is_forced_software(&dev)
+            && let Some((pct, min_raw, max_raw, low_level)) = probe_ddc_brightness(hmon)
+        {
             out.push(MonitorBrightnessInfo {
                 device_name: dev,
                 friendly_name: friendly,
@@ -292,6 +413,7 @@ pub fn probe_all_monitors() -> Vec<MonitorBrightnessInfo> {
                 min_raw,
                 max_raw,
                 use_low_level_vcp: low_level,
+                ddc_locked: false,
                 adapter_id,
                 target_id,
                 bounds,
@@ -310,6 +432,7 @@ pub fn probe_all_monitors() -> Vec<MonitorBrightnessInfo> {
             min_raw: 0,
             max_raw: 100,
             use_low_level_vcp: false,
+            ddc_locked: false,
             adapter_id,
             target_id,
             bounds,
@@ -424,7 +547,7 @@ pub fn compute_wheel_brightness(current_pct: u8, ticks: i32, step: u8) -> u8 {
 /// actually changed, collapses rapid slider drags to the latest target per monitor, and exits
 /// cleanly after `WORKER_IDLE_TIMEOUT` so idle thread count is strictly 0.
 struct WriterState {
-    pending: HashMap<String, (MonitorBrightnessInfo, u8)>,
+    pending: HashMap<String, (MonitorBrightnessInfo, u8, u8)>,
     running: bool,
     shutdown: bool,
 }
@@ -445,9 +568,11 @@ fn writer_slot() -> &'static (Mutex<WriterState>, Condvar) {
 
 pub fn enqueue_brightness_set(info: MonitorBrightnessInfo, target_pct: u8) {
     let pct = target_pct.min(100);
+    let mut prev_pct = info.brightness;
     if let Ok(mut g) = cached_monitors().lock()
         && let Some(m) = g.iter_mut().find(|m| m.device_name == info.device_name)
     {
+        prev_pct = m.brightness;
         m.brightness = pct;
     }
 
@@ -455,7 +580,13 @@ pub fn enqueue_brightness_set(info: MonitorBrightnessInfo, target_pct: u8) {
     let mut should_spawn = false;
     if let Ok(mut st) = lock.lock() {
         st.shutdown = false;
-        st.pending.insert(info.device_name.clone(), (info, pct));
+        let baseline = st
+            .pending
+            .get(&info.device_name)
+            .map(|(_, p, _)| *p)
+            .unwrap_or(prev_pct);
+        st.pending
+            .insert(info.device_name.clone(), (info, baseline, pct));
         if !st.running {
             st.running = true;
             should_spawn = true;
@@ -463,9 +594,14 @@ pub fn enqueue_brightness_set(info: MonitorBrightnessInfo, target_pct: u8) {
         cv.notify_one();
     }
     if should_spawn {
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("tf-ddc-writer".to_string())
             .spawn(run_ddc_writer_loop);
+        if spawned.is_err()
+            && let Ok(mut st) = lock.lock()
+        {
+            st.running = false;
+        }
     }
 }
 
@@ -480,8 +616,9 @@ pub fn shutdown_writer() {
 
 fn run_ddc_writer_loop() {
     let (lock, cv) = writer_slot();
+    let mut last_ddc_write: HashMap<String, Instant> = HashMap::new();
     loop {
-        let batch: Vec<(MonitorBrightnessInfo, u8)> = {
+        let batch: Vec<(MonitorBrightnessInfo, u8, u8)> = {
             let Ok(mut st) = lock.lock() else { return };
             if st.pending.is_empty() && !st.shutdown {
                 let (guard, timeout) = match cv.wait_timeout(st, WORKER_IDLE_TIMEOUT) {
@@ -501,8 +638,40 @@ fn run_ddc_writer_loop() {
             st.pending.drain().map(|(_, v)| v).collect()
         };
 
-        for (info, pct) in batch {
-            let _ = apply_monitor_brightness_sync(&info, pct);
+        for (info, prev_pct, pct) in batch {
+            if info.backend == BrightnessBackend::DdcCi {
+                if let Some(prev_at) = last_ddc_write.get(&info.device_name) {
+                    let wait = DDC_MIN_WRITE_INTERVAL.saturating_sub(prev_at.elapsed());
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+                let ok = apply_monitor_brightness_sync(&info, pct);
+                last_ddc_write.insert(info.device_name.clone(), Instant::now());
+
+                // Read-back check after final settled write: detects OSD/MPRT-locked brightness
+                // without spamming I2C during active slider drags.
+                let still_queued = lock
+                    .lock()
+                    .map(|st| st.pending.contains_key(&info.device_name))
+                    .unwrap_or(false);
+                if ok && !still_queued && pct.abs_diff(prev_pct) >= 5 {
+                    std::thread::sleep(DDC_VERIFY_SETTLE);
+                    if let Some(readback) = read_ddc_brightness_by_device(&info.device_name) {
+                        let rejected = is_ddc_write_rejected(prev_pct, pct, readback);
+                        if let Ok(mut g) = cached_monitors().lock()
+                            && let Some(m) = g.iter_mut().find(|m| m.device_name == info.device_name)
+                        {
+                            m.ddc_locked = rejected;
+                            if rejected {
+                                m.brightness = readback;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let _ = apply_monitor_brightness_sync(&info, pct);
+            }
         }
     }
 }
@@ -726,11 +895,19 @@ fn probe_ddc_brightness(hmon: HMONITOR) -> Option<(u8, u32, u32, bool)> {
     }
 }
 
+fn read_ddc_brightness_by_device(device_name: &str) -> Option<u8> {
+    let (_, _, _, hmon) = enum_hmonitors()
+        .into_iter()
+        .find(|(d, _, _, _)| d == device_name)?;
+    probe_ddc_brightness(hmon).map(|(pct, _, _, _)| pct)
+}
+
 fn write_ddc_brightness_by_device(
     device_name: &str,
     pct: u8,
     info: &MonitorBrightnessInfo,
 ) -> bool {
+    // Safety invariant: ONLY write VCP 0x10 (luminance); never send destructive VCPs (0x04/0x05/0xD6).
     // Fresh handle lookup per write prevents stale-handle failures after sleep/wake (Twinkle Tray #1350).
     let Some((_, _, _, hmon)) = enum_hmonitors()
         .into_iter()
@@ -779,7 +956,7 @@ fn write_ddc_brightness_by_device(
             return true;
         }
         if attempt == 0 {
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     false
@@ -1331,6 +1508,7 @@ mod tests {
             min_raw: 0,
             max_raw: 100,
             use_low_level_vcp: false,
+            ddc_locked: false,
             adapter_id: LUID::default(),
             target_id: 0,
             bounds: RECT::default(),
@@ -1395,5 +1573,29 @@ mod tests {
         let st2 = keep_awake_status();
         assert_eq!(st2.mode, KeepAwakeMode::Off);
         assert!(!AWAKE_ACTIVE.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ddc_write_rejection_detects_mprt_lock() {
+        assert!(is_ddc_write_rejected(100, 60, 100));
+        assert!(is_ddc_write_rejected(80, 40, 81));
+        assert!(!is_ddc_write_rejected(100, 60, 60));
+        assert!(!is_ddc_write_rejected(100, 98, 100));
+    }
+
+    #[test]
+    fn forced_software_modes_roundtrip() {
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!("tf_disp_modes_test_{}.json", std::process::id()));
+        let mut set = HashSet::new();
+        set.insert(r"\\.\DISPLAY1".to_string());
+        save_forced_software_file(&path, &set);
+        let loaded = load_forced_software_file(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.contains(r"\\.\DISPLAY1"));
+        assert_eq!(loaded.len(), 1);
     }
 }

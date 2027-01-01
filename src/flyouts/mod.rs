@@ -113,6 +113,7 @@ const WM_CMD_MIDDLE_MUTE_VOLUME: u32 = WM_APP + 69;
 const WM_CMD_SHOW_VOL_OSD: u32 = WM_APP + 70;
 const WM_CMD_DISPLAYS_READY: u32 = WM_APP + 71;
 const WM_CMD_WHEEL_BRIGHTNESS: u32 = WM_APP + 72;
+const WM_CMD_BATTERY_READY: u32 = WM_APP + 73;
 
 const CTX_TAG_QUEUED: usize = 0;
 const CTX_TAG_CLOCK: usize = 1;
@@ -498,6 +499,7 @@ struct BackdropWorker {
     recycle: Mutex<[Vec<u8>; 2]>,
     trim_requested: AtomicBool,
     cv: Condvar,
+    ready_cv: Condvar,
 }
 
 impl BackdropWorker {
@@ -510,6 +512,34 @@ impl BackdropWorker {
 
     fn take_ready(&self, slot: usize) -> Option<BackdropResult> {
         self.ready.lock().ok().and_then(|mut g| g[slot].take())
+    }
+
+    /// Waits briefly for a matching backdrop generation before frame 0 so compact flyouts
+    /// appear with real Liquid Glass immediately (zero dark->light swap mid-animation).
+    fn take_ready_wait(&self, slot: usize, generation: u64, timeout: Duration) -> Option<BackdropResult> {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut g) = self.ready.lock() else {
+            return None;
+        };
+        loop {
+            if g[slot].as_ref().is_some_and(|r| r.generation == generation) {
+                return g[slot].take();
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let Ok((next, res)) = self.ready_cv.wait_timeout(g, rem) else {
+                return None;
+            };
+            g = next;
+            if res.timed_out() {
+                if g[slot].as_ref().is_some_and(|r| r.generation == generation) {
+                    return g[slot].take();
+                }
+                return None;
+            }
+        }
     }
 
     fn return_buffer(&self, slot: usize, buf: Vec<u8>) {
@@ -577,6 +607,7 @@ enum ContextMenuRequest {
     AppButton { label: String, sx: i32, sy: i32 },
     Network { sx: i32, sy: i32 },
     Volume { sx: i32, sy: i32 },
+    Displays { sx: i32, sy: i32 },
     Language { sx: i32, sy: i32 },
     Clock { sx: i32, sy: i32 },
     TrayIcon { src_x: i32, src_y: i32, sx: i32, sy: i32 },
@@ -938,7 +969,10 @@ impl FlyoutHandle {
             }
             return true;
         }
-        if matches!(lower.as_str(), "ctx_taskbar" | "ctx_clock" | "ctx_network" | "ctx_explorer") {
+        if matches!(
+            lower.as_str(),
+            "ctx_taskbar" | "ctx_clock" | "ctx_network" | "ctx_explorer" | "ctx_displays" | "displays_menu"
+        ) {
             let work = monitor_work_area(960, 540);
             let req = match lower.as_str() {
                 "ctx_taskbar" => ContextMenuRequest::EmptyTaskbar {
@@ -953,6 +987,19 @@ impl FlyoutHandle {
                     sx: work.right - 160,
                     sy: work.bottom,
                 },
+                "ctx_displays" | "displays_menu" => {
+                    let mut pt = POINT::default();
+                    let (sx, sy) = if lower == "displays_menu"
+                        && unsafe { GetCursorPos(&mut pt) }.is_ok()
+                    {
+                        (pt.x, pt.y)
+                    } else if let Some(rc) = crate::ipc_tray::displays_tray_icon_rect() {
+                        ((rc.left + rc.right) / 2, rc.top)
+                    } else {
+                        (work.right - 130, work.bottom)
+                    };
+                    ContextMenuRequest::Displays { sx, sy }
+                }
                 _ => ContextMenuRequest::AppButton {
                     label: "Проводник".to_string(),
                     sx: work.left + 260,
@@ -1306,6 +1353,7 @@ fn run_backdrop_worker(shared: Arc<SharedFlyoutState>) {
                 .ok()
                 .and_then(|mut r| r[slot].replace(res))
                 .map(|old| old.bg_buf);
+            shared.backdrop.ready_cv.notify_all();
             if let Some(old) = stale_buf {
                 shared.backdrop.return_buffer(slot, old);
             }
@@ -2479,6 +2527,7 @@ impl UiThreadState {
                 &cfg_snap,
                 self.flyout_hwnd,
                 WM_CMD_MEDIA_READY,
+                WM_CMD_BATTERY_READY,
             )),
             FlyoutKind::Mixer => {
                 let mut st = MixerState::open_fresh(&cfg_snap);
@@ -2511,6 +2560,9 @@ impl UiThreadState {
         self.prepare_instant_active_bg(kind == FlyoutKind::StartMenu);
         self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
         self.request_backdrop(SLOT_FLYOUT, true);
+        if kind != FlyoutKind::StartMenu {
+            self.try_await_initial_backdrop(Duration::from_millis(28));
+        }
         self.anim_start = Some(Instant::now());
         self.last_open_tick = Instant::now();
         self.last_live_bg = Instant::now();
@@ -2566,6 +2618,45 @@ impl UiThreadState {
         ops
     }
 
+    fn dispatch_context_menu_action(&mut self, action: ContextMenuAction) -> DeferredWinOps {
+        match action {
+            ContextMenuAction::OpenVolumeMixer => self.open_flyout(FlyoutKind::Mixer),
+            ContextMenuAction::OpenDisplaysFlyout => self.open_flyout(FlyoutKind::Displays),
+            ContextMenuAction::ToggleDisplaysLink => {
+                let cfg = self.cfg();
+                persist_displays_prefs(
+                    &self.shared,
+                    !cfg.displays_link_all,
+                    cfg.night_light_enabled,
+                    cfg.night_light_warmth,
+                );
+                self.close_flyout()
+            }
+            ContextMenuAction::ToggleNightLight => {
+                let cfg = self.cfg();
+                let next_on = !cfg.night_light_enabled;
+                let _ = brightness::apply_night_light_preserving_software(
+                    next_on,
+                    cfg.night_light_warmth,
+                    cfg.night_light_brightness,
+                );
+                persist_displays_prefs(
+                    &self.shared,
+                    cfg.displays_link_all,
+                    next_on,
+                    cfg.night_light_warmth,
+                );
+                self.close_flyout()
+            }
+            other => {
+                let mut close_ops = self.close_flyout();
+                close_ops.context_action = Some(other);
+                self.shared.request_rects_refresh();
+                close_ops
+            }
+        }
+    }
+
     fn open_context_menu_state(&mut self, menu: ContextMenuState, ax: i32, ay: i32) -> DeferredWinOps {
         let mut ops = DeferredWinOps::default();
         self.shared.context_menu_gen.fetch_add(1, Ordering::AcqRel);
@@ -2578,6 +2669,7 @@ impl UiThreadState {
         self.prepare_instant_active_bg(false);
         self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
         self.request_backdrop(SLOT_FLYOUT, true);
+        self.try_await_initial_backdrop(Duration::from_millis(28));
         self.anim_start = Some(Instant::now());
         self.last_open_tick = Instant::now();
         self.last_live_bg = Instant::now();
@@ -2613,6 +2705,16 @@ impl UiThreadState {
                 let menu = context_menu::build_volume_menu(ru, custom_mixer, &self.renderer);
                 self.open_context_menu_state(menu, sx, sy)
             }
+            ContextMenuRequest::Displays { sx, sy } => {
+                let cfg = self.cfg();
+                let menu = context_menu::build_displays_menu(
+                    ru,
+                    cfg.displays_link_all,
+                    cfg.night_light_enabled,
+                    &self.renderer,
+                );
+                self.open_context_menu_state(menu, sx, sy)
+            }
             ContextMenuRequest::Language { sx, sy } => {
                 let menu = context_menu::build_language_menu(ru, &self.renderer);
                 self.open_context_menu_state(menu, sx, sy)
@@ -2634,6 +2736,19 @@ impl UiThreadState {
                             return self.open_context_menu_state(menu, sx, sy);
                         }
                         _ => {}
+                    }
+                    let tip_low = info.tooltip.to_lowercase();
+                    if info.uid == 2
+                        && (tip_low.contains("экраны и яркость") || tip_low.contains("displays & brightness"))
+                    {
+                        let cfg = self.cfg();
+                        let menu = context_menu::build_displays_menu(
+                            ru,
+                            cfg.displays_link_all,
+                            cfg.night_light_enabled,
+                            &self.renderer,
+                        );
+                        return self.open_context_menu_state(menu, sx, sy);
                     }
                     let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
                     if !shift {
@@ -3521,6 +3636,36 @@ impl UiThreadState {
         }
     }
 
+    fn try_await_initial_backdrop(&mut self, timeout: Duration) {
+        if let Some(res) = self
+            .shared
+            .backdrop
+            .take_ready_wait(SLOT_FLYOUT, self.active_bg_gen, timeout)
+        {
+            if res.rect == self.active_rect {
+                let old = std::mem::replace(&mut self.active_bg, res.bg_buf);
+                self.shared.backdrop.return_buffer(SLOT_FLYOUT, old);
+                self.active_bg_rect = res.rect;
+                self.active_bg_cfg_sig = res.cfg_sig;
+                self.active_bg_luma = res.luma;
+            } else {
+                self.shared.backdrop.return_buffer(SLOT_FLYOUT, res.bg_buf);
+            }
+        }
+    }
+
+    fn current_anim_alpha_slide(&self) -> (u8, i32) {
+        if let Some(start) = self.anim_start {
+            let t = (start.elapsed().as_secs_f32() / ANIM_DURATION_SECS).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(4);
+            let alpha = (255.0 * ease).round().clamp(1.0, 255.0) as u8;
+            let slide = ((1.0 - ease) * 16.0).round() as i32;
+            (alpha, slide)
+        } else {
+            (255, 0)
+        }
+    }
+
     fn relayout_and_redraw_active(&mut self) {
         let ax = self.shared.anchor_x.load(Ordering::Acquire);
         let ay = self.shared.anchor_y.load(Ordering::Acquire);
@@ -3528,7 +3673,8 @@ impl UiThreadState {
         self.prepare_instant_active_bg(matches!(self.active, ActiveFlyout::StartMenu(_)));
         self.active_bg_gen = self.active_bg_gen.wrapping_add(1);
         self.request_backdrop(SLOT_FLYOUT, true);
-        self.redraw_active(255, 0);
+        let (alpha, slide) = self.current_anim_alpha_slide();
+        self.redraw_active(alpha, slide);
     }
 
     /// Lightweight frame-paced resize for smooth 120 FPS dropdown expand/collapse animations:
@@ -4231,14 +4377,44 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_CMD_MEDIA_READY => {
             let _ = with_ui(|st| {
                 let cfg_snap = st.cfg();
+                let mut resized = false;
+                let mut changed = false;
                 if let ActiveFlyout::Volume(vol) = &mut st.active {
                     let prev_sz = vol.desired_size(&cfg_snap);
                     if vol.sync_media() {
-                        if vol.desired_size(&cfg_snap) != prev_sz {
-                            st.relayout_and_redraw_active();
-                        } else {
-                            st.redraw_active(255, 0);
-                        }
+                        changed = true;
+                        resized = vol.desired_size(&cfg_snap) != prev_sz;
+                    }
+                }
+                if changed {
+                    if resized {
+                        st.relayout_and_redraw_active();
+                    } else {
+                        let (alpha, slide) = st.current_anim_alpha_slide();
+                        st.redraw_active(alpha, slide);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CMD_BATTERY_READY => {
+            let _ = with_ui(|st| {
+                let cfg_snap = st.cfg();
+                let mut resized = false;
+                let mut changed = false;
+                if let ActiveFlyout::Volume(vol) = &mut st.active {
+                    let prev_sz = vol.desired_size(&cfg_snap);
+                    if vol.sync_battery(&cfg_snap) {
+                        changed = true;
+                        resized = vol.desired_size(&cfg_snap) != prev_sz;
+                    }
+                }
+                if changed {
+                    if resized {
+                        st.relayout_and_redraw_active();
+                    } else {
+                        let (alpha, slide) = st.current_anim_alpha_slide();
+                        st.redraw_active(alpha, slide);
                     }
                 }
             });
@@ -4247,14 +4423,18 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_CMD_DISPLAYS_READY => {
             let _ = with_ui(|st| {
                 let cfg_snap = st.cfg();
-                if let ActiveFlyout::Displays(disp) = &mut st.active {
+                let resized = if let ActiveFlyout::Displays(disp) = &mut st.active {
                     let prev_sz = disp.desired_size(&cfg_snap);
                     let _ = disp.sync_from_probe();
-                    if disp.desired_size(&cfg_snap) != prev_sz {
-                        st.relayout_and_redraw_active();
-                    } else {
-                        st.redraw_active(255, 0);
-                    }
+                    disp.desired_size(&cfg_snap) != prev_sz
+                } else {
+                    return;
+                };
+                if resized {
+                    st.relayout_and_redraw_active();
+                } else {
+                    let (alpha, slide) = st.current_anim_alpha_slide();
+                    st.redraw_active(alpha, slide);
                 }
             });
             LRESULT(0)
@@ -4560,6 +4740,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                     DeferredWinOps::default()
                 }
                 TIMER_LIVE_TICK => {
+                    if st.anim_start.is_some() {
+                        return DeferredWinOps::default();
+                    }
                     let cfg_snap = st.cfg();
                     match &mut st.active {
                         ActiveFlyout::Clock(_) => st.redraw_active(255, 0),
@@ -4582,11 +4765,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 && !vol.is_animating() =>
                         {
                             let prev_sz = vol.desired_size(&cfg_snap);
-                            vol.refresh(&cfg_snap);
-                            if vol.desired_size(&cfg_snap) != prev_sz {
-                                st.relayout_and_redraw_active();
-                            } else {
-                                st.redraw_active(255, 0);
+                            if vol.refresh_live_tick(&cfg_snap) {
+                                if vol.desired_size(&cfg_snap) != prev_sz {
+                                    st.relayout_and_redraw_active();
+                                } else {
+                                    st.redraw_active(255, 0);
+                                }
                             }
                         }
                         ActiveFlyout::Mixer(mix)
@@ -4978,13 +5162,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                     }
                     ActiveFlyout::ContextMenu(s) if !right => {
                         if let Some(action) = s.on_click(x, y) {
-                            if matches!(action, ContextMenuAction::OpenVolumeMixer) {
-                                return st.open_flyout(FlyoutKind::Mixer);
-                            }
-                            let mut close_ops = st.close_flyout();
-                            close_ops.context_action = Some(action);
-                            st.shared.request_rects_refresh();
-                            return close_ops;
+                            return st.dispatch_context_menu_action(action);
                         }
                     }
                     _ => {}
@@ -5383,13 +5561,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                         && let Some(idx) = s.hover_idx
                         && let Some(ContextMenuRow::Item { action, .. }) = s.rows.get(idx).cloned()
                     {
-                        if matches!(action, ContextMenuAction::OpenVolumeMixer) {
-                            return st.open_flyout(FlyoutKind::Mixer);
-                        }
-                        let mut close_ops = st.close_flyout();
-                        close_ops.context_action = Some(action);
-                        st.shared.request_rects_refresh();
-                        return close_ops;
+                        return st.dispatch_context_menu_action(action);
                     }
                 }
                 DeferredWinOps::default()

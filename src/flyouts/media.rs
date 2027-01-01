@@ -11,7 +11,7 @@
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Foundation::TypedEventHandler;
@@ -44,7 +44,13 @@ const ART_RETRY_DELAY: Duration = Duration::from_millis(1500);
 const ASYNC_TIMEOUT: Duration = Duration::from_millis(450);
 const MANAGER_TIMEOUT: Duration = Duration::from_millis(1200);
 
+const INITIAL_WAIT: Duration = Duration::from_millis(45);
+const LAST_MEDIA_TTL: Duration = Duration::from_secs(20);
+
+type CachedMediaSlot = Option<(Instant, Option<MediaSnapshot>)>;
+
 static NEXT_ART_ID: AtomicU64 = AtomicU64::new(1);
+static LAST_MEDIA: OnceLock<Mutex<CachedMediaSlot>> = OnceLock::new();
 
 #[derive(Debug)]
 pub struct MediaArtwork {
@@ -105,6 +111,8 @@ enum WorkerMsg {
 struct SharedMedia {
     snapshot: Mutex<Option<MediaSnapshot>>,
     generation: AtomicU64,
+    first_done: Mutex<bool>,
+    first_cv: Condvar,
 }
 
 pub struct MediaWatcher {
@@ -118,9 +126,22 @@ pub struct MediaWatcher {
 impl MediaWatcher {
     pub fn start(notify_hwnd: HWND, notify_msg: u32) -> Self {
         let (tx, rx) = mpsc::channel::<WorkerMsg>();
+        let warm = LAST_MEDIA
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|(at, _)| at.elapsed() < LAST_MEDIA_TTL)
+                    .map(|(_, s)| s.clone())
+            });
+        let had_warm = warm.is_some();
+        let initial_cached = warm.flatten();
         let shared = Arc::new(SharedMedia {
-            snapshot: Mutex::new(None),
+            snapshot: Mutex::new(initial_cached.clone()),
             generation: AtomicU64::new(0),
+            first_done: Mutex::new(false),
+            first_cv: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let wake = tx.clone();
@@ -133,13 +154,26 @@ impl MediaWatcher {
             })
             .ok();
 
-        Self {
+        let mut watcher = Self {
             tx,
             shared,
             last_seen_gen: 0,
-            cached: None,
+            cached: initial_cached,
             handle,
+        };
+        // On cold open, wait briefly (<=45 ms) so the Volume flyout renders at final height
+        // in frame 0 without the media strip popping in mid-animation.
+        if !had_warm && watcher.handle.is_some() {
+            if let Ok(done) = watcher.shared.first_done.lock() {
+                if !*done {
+                    let _ = watcher.shared.first_cv.wait_timeout(done, INITIAL_WAIT);
+                } else {
+                    drop(done);
+                }
+            }
+            let _ = watcher.sync();
         }
+        watcher
     }
 
     /// Pulls any fresh snapshot published by the background worker without blocking.
@@ -593,6 +627,10 @@ fn run_media_worker(
 ) {
     let init_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let Some(mgr) = request_manager() else {
+        if let Ok(mut d) = shared.first_done.lock() {
+            *d = true;
+            shared.first_cv.notify_all();
+        }
         if init_ok {
             unsafe { CoUninitialize() };
         }
@@ -617,14 +655,17 @@ fn run_media_worker(
     let mut reader = MediaReader::new(wake);
     let mut last: Option<MediaSnapshot> = None;
 
-    let publish = |next: Option<MediaSnapshot>, last: &mut Option<MediaSnapshot>| {
+    let publish = |next: Option<MediaSnapshot>, last: &mut Option<MediaSnapshot>, notify_ui: bool| {
+        if let Ok(mut cache) = LAST_MEDIA.get_or_init(|| Mutex::new(None)).lock() {
+            *cache = Some((Instant::now(), next.clone()));
+        }
         if *last != next {
             *last = next.clone();
             if let Ok(mut g) = shared.snapshot.lock() {
                 *g = next;
             }
             shared.generation.fetch_add(1, Ordering::AcqRel);
-            if hwnd_raw != 0 && notify_msg != 0 {
+            if notify_ui && hwnd_raw != 0 && notify_msg != 0 {
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
@@ -637,7 +678,12 @@ fn run_media_worker(
         }
     };
 
-    publish(reader.read(&mgr), &mut last);
+    let initial_snap = reader.read(&mgr);
+    publish(initial_snap, &mut last, true);
+    if let Ok(mut d) = shared.first_done.lock() {
+        *d = true;
+        shared.first_cv.notify_all();
+    }
 
     'outer: while let Ok(msg) = rx.recv() {
         match msg {
@@ -661,7 +707,7 @@ fn run_media_worker(
                 Err(_) => break,
             }
         }
-        publish(reader.read(&mgr), &mut last);
+        publish(reader.read(&mgr), &mut last, true);
     }
 
     reader.detach();

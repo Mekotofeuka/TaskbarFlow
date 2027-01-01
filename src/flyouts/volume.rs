@@ -156,6 +156,9 @@ pub struct VolumeState {
     pub hover_y: i32,
     pub hover_x: i32,
     pending_chime_at: Option<(Instant, i32)>,
+    notify_hwnd: HWND,
+    battery_msg: u32,
+    last_full_refresh: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +168,7 @@ pub enum DragTarget {
 }
 
 impl VolumeState {
-    pub fn refresh_new(cfg: &Config, notify_hwnd: HWND, media_msg: u32) -> Self {
+    pub fn refresh_new(cfg: &Config, notify_hwnd: HWND, media_msg: u32, battery_msg: u32) -> Self {
         let media = if cfg.media_controls_enabled {
             Some(MediaWatcher::start(notify_hwnd, media_msg))
         } else {
@@ -187,6 +190,9 @@ impl VolumeState {
             hover_x: -1,
             hover_y: -1,
             pending_chime_at: None,
+            notify_hwnd,
+            battery_msg,
+            last_full_refresh: Instant::now(),
         };
         st.refresh(cfg);
         st
@@ -196,10 +202,72 @@ impl VolumeState {
         self.media.as_mut().is_some_and(MediaWatcher::sync)
     }
 
+    pub fn sync_battery(&mut self, cfg: &Config) -> bool {
+        if !cfg.bt_battery_enabled {
+            let had = !self.peripherals.is_empty();
+            self.peripherals.clear();
+            return had;
+        }
+        let snap = bt_battery::query_cached_nonblocking(self.notify_hwnd, self.battery_msg);
+        let mut changed = false;
+        let mut audio_cids = HashSet::new();
+        let mut audio_names = Vec::with_capacity(self.devices.len());
+        for dev in &mut self.devices {
+            let pct = snap.lookup_audio_device(dev.container_id.as_deref(), &dev.name);
+            if dev.battery_pct != pct {
+                dev.battery_pct = pct;
+                changed = true;
+            }
+            if let Some(ref cid) = dev.container_id {
+                audio_cids.insert(cid.clone());
+            }
+            audio_names.push(dev.name.to_ascii_lowercase());
+        }
+        let next_periph = snap.non_audio_peripherals(&audio_cids, &audio_names);
+        if self.peripherals != next_periph {
+            self.peripherals = next_periph;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Lightweight 1s live tick: polls active volume/mic without re-enumerating all PnP/audio devices.
+    pub fn refresh_live_tick(&mut self, cfg: &Config) -> bool {
+        if self.last_full_refresh.elapsed() >= Duration::from_secs(4) {
+            self.refresh(cfg);
+            return true;
+        }
+        let mut changed = false;
+        if let Some((vol, muted)) = read_master_volume_and_mute()
+            && ((vol - self.master_vol).abs() > 0.002 || muted != self.master_muted)
+        {
+            self.master_vol = vol;
+            self.master_muted = muted;
+            changed = true;
+        }
+        if cfg.mic_control_enabled {
+            let prev_v = self.mic.volume;
+            let prev_m = self.mic.muted;
+            if self.mic.poll_levels() {
+                if (self.mic.volume - prev_v).abs() > 0.002 || self.mic.muted != prev_m {
+                    changed = true;
+                }
+            } else {
+                self.mic.refresh();
+                changed = true;
+            }
+        }
+        if cfg.media_controls_enabled && self.sync_media() {
+            changed = true;
+        }
+        changed
+    }
+
     pub fn refresh(&mut self, cfg: &Config) {
+        self.last_full_refresh = Instant::now();
         let (vol, muted, mut devices) = query_audio_state();
         if cfg.bt_battery_enabled {
-            let snap = bt_battery::query_cached_snapshot(false);
+            let snap = bt_battery::query_cached_nonblocking(self.notify_hwnd, self.battery_msg);
             let mut audio_cids = HashSet::new();
             let mut audio_names = Vec::with_capacity(devices.len());
             for dev in &mut devices {
@@ -1044,13 +1112,22 @@ pub enum VolumeAction {
     Close,
 }
 
+/// Human-recognizable Edit/Rename pencil icon (hollow 45° barrel, eraser ferrule, tapered nib + write underline).
 pub(crate) fn draw_pencil_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, color: RgbaF) {
-    // Clean diagonal pencil silhouette: barrel + nib tip
-    r.draw_line(cx - 4.2, cy + 4.2, cx + 3.4, cy - 3.4, 1.6, color);
-    r.draw_line(cx - 1.8, cy + 1.8, cx + 1.0, cy - 1.0, 2.2, color);
-    r.draw_line(cx + 2.0, cy - 4.8, cx + 4.8, cy - 2.0, 1.4, color);
-    r.draw_line(cx - 4.6, cy + 4.6, cx - 2.4, cy + 4.4, 1.3, color);
-    r.draw_line(cx - 4.6, cy + 4.6, cx - 4.4, cy + 2.4, 1.3, color);
+    // Upper and lower parallel barrel edges (clear hollow interior reads as a real pencil at 12-14px)
+    r.draw_line(cx - 3.9, cy + 1.1, cx + 2.3, cy - 5.1, 1.3, color);
+    r.draw_line(cx - 1.1, cy + 3.9, cx + 5.1, cy - 2.3, 1.3, color);
+    // Eraser cap & ferrule band
+    r.draw_line(cx + 2.3, cy - 5.1, cx + 5.1, cy - 2.3, 1.35, color);
+    r.draw_line(cx + 0.8, cy - 3.6, cx + 3.6, cy - 0.8, 1.15, color);
+    // Tapered sharpened wood cone meeting at nib tip
+    let tip_x = cx - 5.4;
+    let tip_y = cy + 5.4;
+    r.draw_line(cx - 3.9, cy + 1.1, tip_x, tip_y, 1.3, color);
+    r.draw_line(cx - 1.1, cy + 3.9, tip_x, tip_y, 1.3, color);
+    r.fill_circle(cx - 4.7, cy + 4.7, 0.85, color);
+    // Short baseline stroke ("edit / rename" cue)
+    r.draw_line(cx - 0.4, cy + 5.5, cx + 5.4, cy + 5.5, 1.25, color);
 }
 
 pub(crate) fn draw_check_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, color: RgbaF) {
@@ -1499,6 +1576,9 @@ mod tests {
             hover_x: -1,
             hover_y: -1,
             pending_chime_at: None,
+            notify_hwnd: HWND::default(),
+            battery_msg: 0,
+            last_full_refresh: Instant::now(),
         };
         st.on_wheel(120);
         assert!(st.pending_chime_at.is_some());

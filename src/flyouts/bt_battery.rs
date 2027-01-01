@@ -1,6 +1,7 @@
 use crate::flyout_canvas::{FlyoutRenderer, FontKind, RgbaF, TextAlign, ThemePalette};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -14,8 +15,9 @@ use windows::Win32::Devices::Properties::{
     DEVPROP_TYPE_UINT32, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, DEVPROPKEY, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, DEVPROPKEY, GENERIC_READ, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -126,6 +128,60 @@ impl BatterySnapshot {
 }
 
 static CACHE: OnceLock<Mutex<Option<(Instant, BatterySnapshot)>>> = OnceLock::new();
+static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+/// Non-blocking snapshot for UI open paths: returns cached batteries in <0.01 ms and
+/// refreshes stale/empty cache on a one-shot background thread, notifying `notify_hwnd` when ready.
+pub fn query_cached_nonblocking(notify_hwnd: HWND, notify_msg: u32) -> BatterySnapshot {
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    let mut cached = BatterySnapshot::default();
+    let mut stale = true;
+    if let Ok(g) = cell.lock()
+        && let Some((at, snap)) = g.as_ref()
+    {
+        cached = snap.clone();
+        stale = at.elapsed() >= CACHE_TTL;
+    }
+    if stale
+        && REFRESHING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let hwnd_raw = notify_hwnd.0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("tf-bt-batt".into())
+            .spawn(move || {
+                let fresh = query_fresh_snapshot();
+                let changed = if let Ok(mut g) = CACHE
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                {
+                    let prev_same = g
+                        .as_ref()
+                        .is_some_and(|(_, old)| old.devices == fresh.devices);
+                    *g = Some((Instant::now(), fresh));
+                    !prev_same
+                } else {
+                    false
+                };
+                REFRESHING.store(false, Ordering::Release);
+                if changed && hwnd_raw != 0 && notify_msg != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut c_void)),
+                            notify_msg,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        if spawned.is_err() {
+            REFRESHING.store(false, Ordering::Release);
+        }
+    }
+    cached
+}
 
 /// Queries Bluetooth Classic/LE PnP batteries and standard Windows `HidBatt` wireless devices.
 /// Cached for 20 seconds and called ONLY while Volume/Mixer flyout is open (0 background load).

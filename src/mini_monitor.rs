@@ -113,6 +113,12 @@ struct SharedState {
     cmd_hwnd: AtomicIsize,
 }
 
+static CARD_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn is_card_open() -> bool {
+    CARD_OPEN.load(Ordering::Acquire)
+}
+
 pub struct MiniMonitorHandle {
     shared: Arc<SharedState>,
     last_targets: Vec<MiniMonitorTarget>,
@@ -186,6 +192,7 @@ impl MiniMonitorHandle {
     }
 
     fn stop_inner(&mut self) {
+        CARD_OPEN.store(false, Ordering::Release);
         let raw = self.shared.cmd_hwnd.swap(0, Ordering::AcqRel);
         if raw != 0 {
             // SAFETY: Ask worker message loop to exit cleanly and destroy all windows.
@@ -1327,6 +1334,7 @@ impl WorkerState {
         card.sticky = sticky;
         card.hover_btn = None;
         card.visible = true;
+        CARD_OPEN.store(true, Ordering::Release);
 
         // SAFETY: Position card above taskbar without stealing focus.
         unsafe {
@@ -1354,6 +1362,7 @@ impl WorkerState {
             && card.visible
         {
             card.visible = false;
+            CARD_OPEN.store(false, Ordering::Release);
             card.sticky = false;
             card.hovered = false;
             card.hover_btn = None;

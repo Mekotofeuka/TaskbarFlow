@@ -1111,6 +1111,15 @@ pub fn try_open_from_mirror(kind: FlyoutKind, anchor_x: i32, anchor_y: i32) -> b
     true
 }
 
+/// Returns true while any Liquid Flyout, thumbnail preview, or preview context menu is open.
+pub fn is_any_flyout_open() -> bool {
+    SHARED.get().is_some_and(|s| {
+        s.flyout_visible.load(Ordering::Acquire)
+            || s.preview_visible.load(Ordering::Acquire)
+            || s.preview_menu_open.load(Ordering::Acquire)
+    })
+}
+
 /// Immediately closes any open Liquid Flyout (used by `tray_mirror.rs` on non-flyout clicks).
 pub fn close_active_flyout() {
     let Some(shared) = SHARED.get() else {
@@ -7029,6 +7038,9 @@ fn create_flyout_window(class: PCWSTR, no_activate: bool, owner: Option<HWND>) -
 }
 
 fn monitor_work_area(x: i32, y: i32) -> RECT {
+    if let Some(docked) = crate::smart_autohide::docked_work_area_for_point(x, y) {
+        return docked;
+    }
     unsafe {
         let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {

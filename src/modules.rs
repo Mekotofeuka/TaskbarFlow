@@ -4,6 +4,7 @@ use crate::flyouts::FlyoutHandle;
 use crate::hook_bridge::{HookBridge, HookDiagnostics};
 use crate::liquid_glass::LiquidGlassManager;
 use crate::mini_monitor::MiniMonitorHandle;
+use crate::smart_autohide::{SmartAutohideController, SmartAutohideMode};
 use crate::tray_mirror::TrayMirrorHandle;
 use serde::{Deserialize, Serialize};
 
@@ -68,12 +69,17 @@ pub fn needs_mini_monitor(cfg: &Config) -> bool {
         && (cfg.mini_monitor_show_net || cfg.mini_monitor_show_cpu || cfg.mini_monitor_show_ram)
 }
 
+pub fn needs_smart_autohide(cfg: &Config) -> bool {
+    !cfg.paused && cfg.smart_autohide_mode != "off"
+}
+
 /// Manages live optional subsystems with strict zero-overhead teardown when disabled:
 /// a disabled module owns zero background threads, zero OS hooks, and zero overlay windows.
 pub struct ModuleRuntime {
     pub glass: LiquidGlassManager,
     pub tray_mirror: Option<TrayMirrorHandle>,
     pub mini_monitor: Option<MiniMonitorHandle>,
+    pub smart_autohide: Option<SmartAutohideController>,
     pub flyouts: Option<FlyoutHandle>,
     pub hook: Option<HookBridge>,
 }
@@ -84,6 +90,7 @@ impl ModuleRuntime {
             glass: LiquidGlassManager::new(),
             tray_mirror: None,
             mini_monitor: None,
+            smart_autohide: None,
             flyouts: None,
             hook: None,
         };
@@ -109,6 +116,17 @@ impl ModuleRuntime {
             }
         } else if let Some(mon) = self.mini_monitor.take() {
             mon.shutdown();
+        }
+
+        if needs_smart_autohide(cfg) {
+            let mode = SmartAutohideMode::from_str(&cfg.smart_autohide_mode);
+            if let Some(sa) = &mut self.smart_autohide {
+                sa.set_mode(mode);
+            } else {
+                self.smart_autohide = Some(SmartAutohideController::new(mode));
+            }
+        } else if let Some(mut sa) = self.smart_autohide.take() {
+            sa.restore_all();
         }
 
         if needs_flyouts(cfg) {
@@ -175,6 +193,9 @@ impl ModuleRuntime {
         if let Some(mon) = &self.mini_monitor {
             mon.set_session_locked(locked);
         }
+        if let Some(sa) = &mut self.smart_autohide {
+            sa.set_session_locked(locked);
+        }
         if locked && let Some(m) = &mut self.tray_mirror {
             m.clear_all();
         }
@@ -210,6 +231,9 @@ impl ModuleRuntime {
     }
 
     pub fn shutdown_all(&mut self) {
+        if let Some(mut sa) = self.smart_autohide.take() {
+            sa.restore_all();
+        }
         if let Some(mon) = self.mini_monitor.take() {
             mon.shutdown();
         }
@@ -472,12 +496,12 @@ pub fn describe_modules(cfg: &Config, daemon_running: bool) -> Vec<ModuleStatus>
         ),
         m(
             "smart_autohide",
-            ModuleStage::Planned,
-            false,
-            false,
-            &[],
-            "Smart per-monitor taskbar auto-hide on overlapping windows (planned)",
-            "Умное автоскрытие панели задач при приближении окон (в планах)",
+            ModuleStage::Available,
+            cfg.smart_autohide_mode != "off",
+            daemon_running && needs_smart_autohide(cfg),
+            &["smart_autohide_mode"],
+            "Per-monitor smart taskbar auto-hide when windows maximize or touch the taskbar (0 hooks/load when off)",
+            "Умное автоскрытие панели задач по каждому монитору при разворачивании или касании окон (0 нагрузки при выключении)",
         ),
     ]
 }
@@ -510,6 +534,7 @@ mod tests {
             flyout_start: false,
             flyout_previews: false,
             mini_monitor_mode: "off".to_string(),
+            smart_autohide_mode: "off".to_string(),
             ..Default::default()
         };
 
@@ -517,6 +542,7 @@ mod tests {
         assert!(!needs_liquid_glass(&cfg));
         assert!(!needs_tray_mirror(&cfg));
         assert!(!needs_mini_monitor(&cfg));
+        assert!(!needs_smart_autohide(&cfg));
         assert!(!needs_flyouts(&cfg));
         assert!(!needs_explorer_hook(&cfg));
     }
@@ -527,6 +553,7 @@ mod tests {
             taskbar_style: TaskbarStyleMode::LiquidGlass,
             mirror_tray_to_secondary: true,
             mini_monitor_mode: "all".to_string(),
+            smart_autohide_mode: "smart".to_string(),
             paused: true,
             ..Default::default()
         };
@@ -535,6 +562,7 @@ mod tests {
         assert!(!needs_liquid_glass(&cfg));
         assert!(!needs_tray_mirror(&cfg));
         assert!(!needs_mini_monitor(&cfg));
+        assert!(!needs_smart_autohide(&cfg));
         assert!(!needs_flyouts(&cfg));
         assert!(!needs_explorer_hook(&cfg));
     }

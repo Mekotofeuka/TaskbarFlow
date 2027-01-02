@@ -535,6 +535,9 @@ impl VolumeOsd {
 }
 
 fn monitor_work_area(x: i32, y: i32) -> RECT {
+    if let Some(docked) = crate::smart_autohide::docked_work_area_for_point(x, y) {
+        return docked;
+    }
     unsafe {
         let hm = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {

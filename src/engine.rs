@@ -6,6 +6,7 @@ use crate::mini_monitor::MiniMonitorTarget;
 use crate::modules::ModuleRuntime;
 use crate::os_compat::{self, OsProfile};
 use crate::scheduler::AutostartStatus;
+use crate::smart_autohide::{SmartAutohideController, TaskbarSyncInput};
 use crate::tray_mirror::MirrorTarget;
 use crate::win32_api::{self, OwnedRegion};
 use std::collections::HashMap;
@@ -229,7 +230,13 @@ fn run_engine(
 
     loop {
         win32_api::pump_thread_messages();
-        let any_animating = !session_locked && taskbars.values().any(|t| t.anim_start.is_some());
+        let any_smart_anim = !session_locked
+            && modules
+                .smart_autohide
+                .as_ref()
+                .is_some_and(SmartAutohideController::any_animating);
+        let any_animating = any_smart_anim
+            || (!session_locked && taskbars.values().any(|t| t.anim_start.is_some()));
         let on_battery = win32_api::is_on_battery();
         let base_poll_ms = if on_battery {
             cfg.on_battery_refresh_ms
@@ -239,16 +246,24 @@ fn run_engine(
         // WinEvent hooks wake the engine immediately on real changes; stretch idle safety poll to >=5000ms.
         let idle_poll_ms = u64::from(base_poll_ms).max(5000);
         let live_poll_ms = modules.glass.next_live_poll_ms(cfg.glass_fps, on_battery);
-        let poll_ms = if session_locked {
+        let smart_poll_ms = modules
+            .smart_autohide
+            .as_ref()
+            .and_then(SmartAutohideController::recommended_poll_ms);
+        let mut poll_ms = if session_locked {
             10_000
         } else if let Some(live_ms) = live_poll_ms {
             idle_poll_ms.min(live_ms)
         } else {
             idle_poll_ms
         };
+        if !session_locked && let Some(sp) = smart_poll_ms {
+            poll_ms = poll_ms.min(sp);
+        }
 
         // Wait either non-blocking (when vsync-animating) or sleeping cleanly on the channel.
-        let mut need_sync = false;
+        let mut need_sync = SmartAutohideController::take_hook_wakeup();
+        let mut smart_tick_only = false;
         let mut live_glass_only = false;
         let mut force_style = false;
         let mut need_reenum = false;
@@ -333,10 +348,17 @@ fn run_engine(
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if !session_locked {
-                        if last_full_sync.elapsed() >= Duration::from_millis(idle_poll_ms) {
+                        if SmartAutohideController::take_hook_wakeup()
+                            || last_full_sync.elapsed() >= Duration::from_millis(idle_poll_ms)
+                        {
                             need_sync = true;
-                        } else if live_poll_ms.is_some() {
-                            live_glass_only = true;
+                        } else {
+                            if smart_poll_ms.is_some() {
+                                smart_tick_only = true;
+                            }
+                            if live_poll_ms.is_some() {
+                                live_glass_only = true;
+                            }
                         }
                     }
                 }
@@ -389,6 +411,14 @@ fn run_engine(
             last_style_refresh = Instant::now();
         }
 
+        if smart_tick_only
+            && !need_sync
+            && !force_style
+            && sync_smart_autohide_light(&taskbars, &mut modules)
+        {
+            need_sync = true;
+        }
+
         if need_sync || force_style {
             let prev_pos_sig: Vec<(u64, i32, i32)> = taskbars
                 .iter()
@@ -425,13 +455,56 @@ fn run_engine(
             }
             last_full_sync = Instant::now();
         } else if live_glass_only {
-            refresh_live_glass_only(&taskbars, &mut modules.glass, &cfg, on_battery);
+            refresh_live_glass_only(
+                &taskbars,
+                &mut modules.glass,
+                modules.smart_autohide.as_ref(),
+                &cfg,
+                on_battery,
+            );
         }
 
-        if taskbars.values().any(|t| t.anim_start.is_some()) {
-            step_animations(&mut taskbars, &mut modules.glass, &cfg, &os_profile, on_battery);
-            if !taskbars.values().any(|t| t.anim_start.is_some()) {
-                modules.notify_rects_dirty();
+        let icons_anim = taskbars.values().any(|t| t.anim_start.is_some());
+        let smart_anim = modules
+            .smart_autohide
+            .as_ref()
+            .is_some_and(SmartAutohideController::any_animating);
+        if icons_anim || smart_anim {
+            if icons_anim {
+                step_animations(
+                    &mut taskbars,
+                    &mut modules.glass,
+                    modules.smart_autohide.as_ref(),
+                    &cfg,
+                    &os_profile,
+                    on_battery,
+                );
+                if !taskbars.values().any(|t| t.anim_start.is_some()) {
+                    modules.notify_rects_dirty();
+                }
+            }
+            if smart_anim && let Some(sa) = &mut modules.smart_autohide {
+                let updates = sa.step_animations();
+                for (tray_id, live_rect, fully_hidden) in updates {
+                    if fully_hidden {
+                        modules.glass.hide_for(tray_id);
+                    } else {
+                        modules.glass.set_offset_for(tray_id, live_rect.left, live_rect.top);
+                    }
+                }
+                if !sa.any_animating() {
+                    // Slide just finished: run one clean sync so glass/mirror/mini-monitor snap back cleanly.
+                    sync_all(
+                        &mut taskbars,
+                        &mut modules,
+                        &mut last_policy_sig,
+                        &mut last_win11_align,
+                        &os_profile,
+                        &cfg,
+                        false,
+                    );
+                    modules.notify_rects_dirty();
+                }
             }
             win32_api::dwm_flush();
         } else if last_telemetry_push.elapsed() >= Duration::from_millis(750) {
@@ -537,6 +610,9 @@ fn handle_cmd(
             CmdAction::Continue
         }
         EngineCommand::ReenumerateTaskbars => {
+            if let Some(sa) = &mut modules.smart_autohide {
+                sa.restore_all();
+            }
             taskbars.clear();
             modules.glass.invalidate_wallpaper();
             modules.notify_rects_dirty();
@@ -717,6 +793,25 @@ fn sync_all(
         .unwrap_or(0);
     let mut mirror_targets: Vec<MirrorTarget> = Vec::new();
     let mut mini_targets: Vec<MiniMonitorTarget> = Vec::new();
+
+    if let Some(sa) = &mut modules.smart_autohide {
+        let inputs: Vec<TaskbarSyncInput> = taskbars
+            .iter()
+            .filter_map(|(&tray_id, tb)| {
+                if !win32_api::is_valid_window(tb.tray_hwnd) {
+                    return None;
+                }
+                let rect = win32_api::get_window_rect(tb.tray_hwnd).unwrap_or(tb.last_tray_rect);
+                Some(TaskbarSyncInput {
+                    tray_id,
+                    tray_hwnd: tb.tray_hwnd,
+                    is_primary: tb.is_primary,
+                    current_tray_rect: rect,
+                })
+            })
+            .collect();
+        sa.evaluate_and_sync(&inputs);
+    }
 
     // Pre-compute effective styles & publish to Explorer hook ONLY when changed or forced.
     let mut policy_specs = Vec::with_capacity(taskbars.len());
@@ -908,8 +1003,15 @@ fn sync_all(
             }
         }
 
-        let autohidden = win32_api::is_taskbar_autohidden(tb.tray_hwnd, tray_rect);
-        let fs_state = if autohidden {
+        let smart_frame = modules
+            .smart_autohide
+            .as_ref()
+            .and_then(|sa| sa.monitor_frame(tray_id));
+        let smart_hidden = smart_frame.is_some_and(|f| f.fully_hidden);
+        let smart_sliding = smart_frame.is_some_and(|f| f.animating || f.slide_progress > 0.005);
+        let smart_suppress_aux = smart_frame.is_some_and(|f| f.suppress_aux_overlays);
+        let autohidden = smart_hidden || win32_api::is_taskbar_autohidden(tb.tray_hwnd, tray_rect);
+        let fs_state = if autohidden || smart_sliding {
             win32_api::TaskbarFullscreenState::None
         } else {
             win32_api::inspect_taskbar_fullscreen(tb.tray_hwnd)
@@ -973,28 +1075,34 @@ fn sync_all(
         }
 
         if effective_style == TaskbarStyleMode::LiquidGlass && !autohidden && !tb.fullscreen_covered {
-            let pills = compute_glass_pills(
-                tb,
-                cfg,
-                tray_rect,
-                parent_rect,
-                render_pos,
-                tb.icons_start_offset,
-                render_span,
-                primary_tray_w,
-                true,
-            );
-            modules.glass.update(GlassUpdate {
-                tray_id,
-                tray_hwnd: tb.tray_hwnd,
-                tray_rect,
-                pills,
-                cfg,
-                opacity: target_opacity,
-                force_redraw: false,
-                animating: tb.anim_start.is_some(),
-                on_battery,
-            });
+            if smart_sliding {
+                modules
+                    .glass
+                    .set_offset_for(tray_id, tray_rect.left, tray_rect.top);
+            } else {
+                let pills = compute_glass_pills(
+                    tb,
+                    cfg,
+                    tray_rect,
+                    parent_rect,
+                    render_pos,
+                    tb.icons_start_offset,
+                    render_span,
+                    primary_tray_w,
+                    true,
+                );
+                modules.glass.update(GlassUpdate {
+                    tray_id,
+                    tray_hwnd: tb.tray_hwnd,
+                    tray_rect,
+                    pills,
+                    cfg,
+                    opacity: target_opacity,
+                    force_redraw: false,
+                    animating: tb.anim_start.is_some(),
+                    on_battery,
+                });
+            }
         } else {
             modules.glass.hide_for(tray_id);
         }
@@ -1005,6 +1113,7 @@ fn sync_all(
             && !cfg.hide_secondary_tray
             && !tb.is_fullscreen
             && !autohidden
+            && !smart_suppress_aux
             && tb.orientation == Orientation::Horizontal
             && let Some((notify_hwnd, src_rect)) = primary_notify
         {
@@ -1044,7 +1153,11 @@ fn sync_all(
                 tray_id,
                 is_primary: tb.is_primary,
                 dst_rect,
-                occluded: tb.fullscreen_covered || tb.is_fullscreen || autohidden || !fits,
+                occluded: tb.fullscreen_covered
+                    || tb.is_fullscreen
+                    || autohidden
+                    || smart_suppress_aux
+                    || !fits,
             });
         }
     }
@@ -1420,10 +1533,54 @@ fn apply_pills_region(tray_hwnd: HWND, pills: &[GlassPill], tray_w: i32, tray_h:
     total.apply_to(tray_hwnd)
 }
 
+/// Lightweight 20Hz cursor/edge check used only while at least one monitor is hidden or peeking.
+/// Returns `true` when any monitor's visibility phase changed and needs a full overlay sync.
+fn sync_smart_autohide_light(
+    taskbars: &HashMap<u64, TaskbarState>,
+    modules: &mut ModuleRuntime,
+) -> bool {
+    let Some(sa) = &mut modules.smart_autohide else {
+        return false;
+    };
+    let prev: Vec<(u64, bool, bool)> = taskbars
+        .keys()
+        .map(|&id| {
+            let f = sa.monitor_frame(id);
+            (
+                id,
+                f.is_some_and(|x| x.fully_hidden),
+                f.is_some_and(|x| x.suppress_aux_overlays),
+            )
+        })
+        .collect();
+    let inputs: Vec<TaskbarSyncInput> = taskbars
+        .iter()
+        .filter_map(|(&tray_id, tb)| {
+            if !win32_api::is_valid_window(tb.tray_hwnd) {
+                return None;
+            }
+            let rect = win32_api::get_window_rect(tb.tray_hwnd).unwrap_or(tb.last_tray_rect);
+            Some(TaskbarSyncInput {
+                tray_id,
+                tray_hwnd: tb.tray_hwnd,
+                is_primary: tb.is_primary,
+                current_tray_rect: rect,
+            })
+        })
+        .collect();
+    sa.evaluate_and_sync(&inputs);
+    prev.iter().any(|&(id, was_hidden, was_sup)| {
+        let f = sa.monitor_frame(id);
+        f.is_some_and(|x| x.fully_hidden) != was_hidden
+            || f.is_some_and(|x| x.suppress_aux_overlays) != was_sup
+    })
+}
+
 /// Fast-path refresh for live wallpaper Liquid Glass backdrops without triggering MSAA enumeration.
 fn refresh_live_glass_only(
     taskbars: &HashMap<u64, TaskbarState>,
     glass: &mut LiquidGlassManager,
+    smart_autohide: Option<&SmartAutohideController>,
     cfg: &Config,
     on_battery: bool,
 ) {
@@ -1432,6 +1589,9 @@ fn refresh_live_glass_only(
         .unwrap_or(0);
     for (&tray_id, tb) in taskbars {
         if tb.last_effective_style != TaskbarStyleMode::LiquidGlass || tb.fullscreen_covered {
+            continue;
+        }
+        if smart_autohide.is_some_and(|sa| sa.is_hidden_or_sliding(tray_id)) {
             continue;
         }
         if tb.last_tray_rect.right <= tb.last_tray_rect.left
@@ -1478,6 +1638,7 @@ fn refresh_live_glass_only(
 fn step_animations(
     taskbars: &mut HashMap<u64, TaskbarState>,
     glass: &mut LiquidGlassManager,
+    smart_autohide: Option<&SmartAutohideController>,
     cfg: &Config,
     os_profile: &OsProfile,
     on_battery: bool,
@@ -1510,6 +1671,7 @@ fn step_animations(
 
         if tb.last_tray_rect.right > tb.last_tray_rect.left
             && tb.last_tray_rect.bottom > tb.last_tray_rect.top
+            && !smart_autohide.is_some_and(|sa| sa.is_hidden_or_sliding(tray_id))
             && !win32_api::is_taskbar_autohidden(tb.tray_hwnd, tb.last_tray_rect)
         {
             // Throttle cross-process synchronous SetWindowRgn to ~30Hz during 240Hz animations;

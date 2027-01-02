@@ -144,6 +144,8 @@ pub struct Config {
     pub mini_monitor_show_net: bool,
     pub mini_monitor_show_cpu: bool,
     pub mini_monitor_show_ram: bool,
+
+    pub smart_autohide_mode: String,
 }
 
 impl Default for Config {
@@ -229,6 +231,8 @@ impl Default for Config {
             mini_monitor_show_net: true,
             mini_monitor_show_cpu: true,
             mini_monitor_show_ram: true,
+
+            smart_autohide_mode: "off".to_string(),
         }
     }
 }
@@ -307,6 +311,12 @@ impl Config {
             "off" | "primary" | "secondary" | "all"
         ) {
             self.mini_monitor_mode = "off".to_string();
+        }
+        if !matches!(
+            self.smart_autohide_mode.as_str(),
+            "off" | "smart" | "maximized"
+        ) {
+            self.smart_autohide_mode = "off".to_string();
         }
         if self.mini_monitor_mode != "off"
             && !self.mini_monitor_show_net

@@ -47,6 +47,7 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
             | "--set-brightness"
             | "--keep-awake"
             | "--mini-monitor"
+            | "--smart-autohide"
     );
     if !is_cli {
         return None;
@@ -95,6 +96,7 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
         "--set-brightness" => handle_set_brightness(args, wants_json),
         "--keep-awake" => handle_keep_awake(args, wants_json),
         "--mini-monitor" => handle_mini_monitor_info(config_path, wants_json),
+        "--smart-autohide" => handle_smart_autohide_info(config_path, wants_json),
         _ => 0,
     };
 
@@ -130,6 +132,7 @@ HEADLESS / AI AUTOMATION COMMANDS (no mouse or screenshots needed):
   TaskbarFlow.exe --set-brightness <N|1=N>   Set monitor brightness (0..100 for all, or 1=50 for monitor #1)
   TaskbarFlow.exe --keep-awake <spec>        Keep screen on: off | 30m | 1h | 2h | on (indefinite)
   TaskbarFlow.exe --mini-monitor [--json]    Read live Network/CPU/RAM metrics and mini-monitor settings
+  TaskbarFlow.exe --smart-autohide [--json]  Show smart auto-hide mode and per-monitor visibility state
   TaskbarFlow.exe --version [--json]         Print TaskbarFlow version and cached OS info
   TaskbarFlow.exe --help                     Show this help message
 
@@ -405,6 +408,10 @@ pub fn config_schema() -> Vec<ConfigFieldSpec> {
         spec("mini_monitor_show_ram", "bool", "mini_monitor", json!(d.mini_monitor_show_ram), None, None, None,
             "Show RAM utilization percentage in mini-monitor",
             "Показывать загрузку оперативной памяти (RAM) в мини-мониторе"),
+        spec("smart_autohide_mode", "enum", "smart_autohide", json!(d.smart_autohide_mode), None, None,
+            Some(vec!["off", "smart", "maximized"]),
+            "Per-monitor smart taskbar auto-hide mode: off (0 load), smart (maximized/snapped/touching windows), or maximized (maximized/snapped only)",
+            "Умное автоскрытие панели по каждому монитору: off (0 нагрузки), smart (развёрнутые и касающиеся окна), maximized (только развёрнутые и прилипшие)"),
         spec("mic_control_enabled", "bool", "mic_and_battery", json!(d.mic_control_enabled), None, None, None,
             "Show microphone mute, slider, and live voice meter in Volume & Mixer flyouts",
             "Показывать кнопку мьюта, ползунок и уровень микрофона в окне звука и микшере"),
@@ -850,6 +857,13 @@ pub fn apply_single_setting(cfg: &mut Config, key: &str, raw: &str) -> Result<()
         "mini_monitor_show_net" => cfg.mini_monitor_show_net = parse_bool(raw)?,
         "mini_monitor_show_cpu" => cfg.mini_monitor_show_cpu = parse_bool(raw)?,
         "mini_monitor_show_ram" => cfg.mini_monitor_show_ram = parse_bool(raw)?,
+        "smart_autohide_mode" => {
+            let v = raw.to_ascii_lowercase();
+            if !matches!(v.as_str(), "off" | "smart" | "maximized") {
+                return Err("allowed values: off, smart, maximized".to_string());
+            }
+            cfg.smart_autohide_mode = v;
+        }
         _ => {
             return Err(format!(
                 "unknown setting '{key}'. Run TaskbarFlow.exe --schema --json to list valid keys"
@@ -1038,6 +1052,30 @@ fn handle_mini_monitor_info(config_path: &Path, wants_json: bool) -> i32 {
     0
 }
 
+fn handle_smart_autohide_info(config_path: &Path, wants_json: bool) -> i32 {
+    let cfg = Config::load_or_default(config_path);
+    let monitors = crate::smart_autohide::probe_once_for_cli(&cfg.smart_autohide_mode);
+    if wants_json {
+        print_json(&json!({
+            "ok": true,
+            "mode": cfg.smart_autohide_mode,
+            "monitors": monitors,
+        }));
+    } else {
+        println!("Smart Auto-Hide: mode={}", cfg.smart_autohide_mode);
+        for m in &monitors {
+            println!(
+                "  {} ({}): phase={:?}, work_area_expanded={}",
+                m.name,
+                if m.is_primary { "primary" } else { "secondary" },
+                m.phase,
+                m.work_area_expanded
+            );
+        }
+    }
+    0
+}
+
 fn parse_u8_range(raw: &str, min: u8, max: u8) -> Result<u8, String> {
     let v: u8 = raw
         .parse()
@@ -1159,6 +1197,12 @@ mod tests {
         apply_single_setting(&mut cfg, "mini_monitor_mode", "all").unwrap();
         assert_eq!(cfg.mini_monitor_mode, "all");
         assert!(apply_single_setting(&mut cfg, "mini_monitor_mode", "third").is_err());
+
+        apply_single_setting(&mut cfg, "smart_autohide_mode", "smart").unwrap();
+        assert_eq!(cfg.smart_autohide_mode, "smart");
+        apply_single_setting(&mut cfg, "smart_autohide_mode", "maximized").unwrap();
+        assert_eq!(cfg.smart_autohide_mode, "maximized");
+        assert!(apply_single_setting(&mut cfg, "smart_autohide_mode", "always").is_err());
 
         apply_single_setting(&mut cfg, "skip_resolutions", "1920, 2560").unwrap();
         assert_eq!(cfg.skip_resolutions, vec![1920, 2560]);

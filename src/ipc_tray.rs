@@ -994,7 +994,9 @@ unsafe extern "system" fn daemon_wndproc(
                 if wparam.0 == SPI_SETDESKWALLPAPER {
                     let _ = ctx.engine_tx.send(EngineCommand::InvalidateWallpaper);
                 } else if wparam.0 == SPI_SETWORKAREA {
-                    let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+                    if !crate::smart_autohide::is_internal_work_area_change() {
+                        let _ = ctx.engine_tx.send(EngineCommand::ReenumerateTaskbars);
+                    }
                 } else if let Some(section) = unsafe { read_lparam_wide_str(lparam) } {
                     if section.eq_ignore_ascii_case("TraySettings")
                         || section.eq_ignore_ascii_case("ImmersiveColorSet")

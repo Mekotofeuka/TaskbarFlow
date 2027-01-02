@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TranslateMessage,
     WINDOWPLACEMENT, WM_DWMCOLORIZATIONCOLORCHANGED, WM_DWMCOMPOSITIONCHANGED, WM_SETICON,
-    WM_THEMECHANGED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_THEMECHANGED, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
@@ -345,6 +345,7 @@ pub fn find_explorer_pid() -> Option<u32> {
 
 /// Best-effort synchronous restore invoked from our panic hook so Explorer isn't left broken.
 pub fn emergency_restore_taskbars() {
+    crate::smart_autohide::emergency_restore_all();
     for (tray_hwnd, is_primary) in enumerate_taskbar_windows() {
         if !is_valid_window(tray_hwnd) {
             continue;
@@ -992,10 +993,16 @@ fn is_true_fullscreen_rect(rect: RECT, bounds: RECT, work: RECT) -> bool {
 }
 
 fn is_window_true_fullscreen(hwnd: HWND, rect: RECT, mon: &MonitorInfo) -> bool {
+    let is_zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 };
+    // A normal maximized window with a title bar (e.g. when smart auto-hide expands work area
+    // to full monitor bounds) is NOT a true-fullscreen game or video.
+    if is_zoomed && (style & WS_CAPTION.0) == WS_CAPTION.0 {
+        return false;
+    }
     let ext = get_extended_frame_bounds(hwnd).unwrap_or(rect);
     is_true_fullscreen_rect(ext, mon.bounds, mon.work)
-        || (unsafe { !IsZoomed(hwnd).as_bool() }
-            && is_true_fullscreen_rect(rect, mon.bounds, mon.work))
+        || (!is_zoomed && is_true_fullscreen_rect(rect, mon.bounds, mon.work))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, EnumWindows, FindWindowExW,
     GW_HWNDNEXT, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
     IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA,
+    SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA,
     UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -157,6 +157,7 @@ fn capture_window_slice(
 struct BackdropOverlay {
     hwnd: HWND,
     visible: bool,
+    offset_dirty: bool,
     last_key: Option<GlassRenderKey>,
     last_bg_hash: u64,
     blurred_valid: bool,
@@ -318,6 +319,28 @@ impl LiquidGlassManager {
         }
     }
 
+    /// Moves an existing visible glass backdrop synchronously with a sliding taskbar
+    /// without triggering an expensive pixel-shader redraw.
+    pub fn set_offset_for(&mut self, tray_id: u64, left: i32, top: i32) {
+        if let Some(ov) = self.overlays.get_mut(&tray_id)
+            && ov.visible
+        {
+            ov.offset_dirty = true;
+            // SAFETY: Repositions our own overlay HWND without changing size, Z-order, or focus.
+            unsafe {
+                let _ = SetWindowPos(
+                    ov.hwnd,
+                    None,
+                    left,
+                    top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
     pub fn clear_all(&mut self) {
         self.overlays.clear();
     }
@@ -381,6 +404,7 @@ impl LiquidGlassManager {
             BackdropOverlay {
                 hwnd,
                 visible: false,
+                offset_dirty: false,
                 last_key: None,
                 last_bg_hash: 0,
                 blurred_valid: false,
@@ -499,6 +523,7 @@ impl LiquidGlassManager {
             }
             render_liquid_glass_pixels(&ov.tmp_buf, &mut ov.out_buf, w as usize, h as usize, &key);
             ov.present(tray_rect.left, tray_rect.top, w, h);
+            ov.offset_dirty = false;
             ov.last_key = Some(key);
             ov.last_bg_hash = bg_hash;
         }
@@ -509,13 +534,15 @@ impl LiquidGlassManager {
         // SAFETY: Both HWNDs are valid; SWP_NOACTIVATE never steals focus.
         unsafe {
             let need_show = !ov.visible;
+            let need_reposition = ov.offset_dirty;
             let tray_topmost = win32_api::is_window_topmost(tray_hwnd);
             let ov_topmost = win32_api::is_window_topmost(ov.hwnd);
             let band_mismatch = tray_topmost != ov_topmost;
             let already_behind = !need_show
+                && !need_reposition
                 && !band_mismatch
                 && is_overlay_directly_behind_tray(tray_hwnd, ov.hwnd);
-            if need_show || band_mismatch || !already_behind {
+            if need_show || need_reposition || band_mismatch || !already_behind {
                 if band_mismatch {
                     let band = if tray_topmost {
                         HWND_TOPMOST
@@ -532,12 +559,24 @@ impl LiquidGlassManager {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
                     );
                 }
-                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                let mut flags = SWP_NOSIZE | SWP_NOACTIVATE;
+                if !need_reposition {
+                    flags |= SWP_NOMOVE;
+                }
                 if need_show {
                     flags |= SWP_SHOWWINDOW;
                     ov.visible = true;
                 }
-                let _ = SetWindowPos(ov.hwnd, Some(tray_hwnd), 0, 0, 0, 0, flags);
+                let _ = SetWindowPos(
+                    ov.hwnd,
+                    Some(tray_hwnd),
+                    tray_rect.left,
+                    tray_rect.top,
+                    0,
+                    0,
+                    flags,
+                );
+                ov.offset_dirty = false;
             }
         }
     }

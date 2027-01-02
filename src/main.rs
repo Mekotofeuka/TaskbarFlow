@@ -14,6 +14,7 @@ mod mini_monitor;
 mod modules;
 mod os_compat;
 mod scheduler;
+mod smart_autohide;
 mod tray_mirror;
 mod ui;
 mod win32_api;

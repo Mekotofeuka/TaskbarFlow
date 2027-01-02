@@ -1735,6 +1735,21 @@
                 <label class="switch"><input type="checkbox" id="miniMonShowRam" /><span class="switch-track"></span></label>
               </div>
             </div>
+            <div class="card">
+              <div class="card-title" data-i18n="smart_ah_card_title"></div>
+              <div class="card-desc" data-i18n="smart_ah_card_desc"></div>
+              <div class="row" style="flex-wrap:wrap">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="smart_ah_mode_label"></span>
+                  <span class="row-hint" data-i18n="smart_ah_mode_hint"></span>
+                </div>
+                <div class="fps-pills" id="smartAutohidePills" role="group">
+                  <button class="fps-pill active" data-smart-ah="off" type="button" data-i18n="smart_ah_off"></button>
+                  <button class="fps-pill" data-smart-ah="smart" type="button" data-i18n="smart_ah_smart"></button>
+                  <button class="fps-pill" data-smart-ah="maximized" type="button" data-i18n="smart_ah_maximized"></button>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -2070,6 +2085,11 @@ const I18N = {
     mini_mon_net_label: 'Скорость сети (↓ / ↑)', mini_mon_net_hint: 'Скачивание и отдача в КБ/с и МБ/с без удвоения при VPN',
     mini_mon_cpu_label: 'Процессор (CPU)', mini_mon_cpu_hint: 'Общая загрузка процессора с подсветкой при перегрузе',
     mini_mon_ram_label: 'Память (RAM)', mini_mon_ram_hint: 'Занятая оперативная память в процентах',
+    smart_ah_card_title: 'Умное автоскрытие панели задач',
+    smart_ah_card_desc: 'Панель остаётся на рабочем столе и при мелких окнах, а плавно прячется только на том мониторе, где окно дошло до панели. При выключении: 0% нагрузки',
+    smart_ah_mode_label: 'Режим скрытия',
+    smart_ah_mode_hint: 'Подведите мышку к краю экрана или нажмите Win, чтобы вернуть панель; в полноэкранных играх не мешает',
+    smart_ah_off: 'Выкл', smart_ah_smart: 'Умный', smart_ah_maximized: 'Только развёрнутые',
     mic_ctrl_label: 'Микрофон в окне звука', mic_ctrl_hint: 'Быстрый мьют, ползунок и живой индикатор голоса в окне звука и микшере',
     mic_mute_all_label: 'Глушить все микрофоны сразу', mic_mute_all_hint: 'Выключает сразу все подключённые микрофоны вместо только основного',
     bt_battery_label: 'Заряд Bluetooth-устройств', bt_battery_hint: 'Показывает заряд Bluetooth-наушников, мыши и стандартных беспроводных устройств',
@@ -2226,6 +2246,11 @@ const I18N = {
     mini_mon_net_label: 'Network speed (↓ / ↑)', mini_mon_net_hint: 'Live download and upload without double-counting VPN tunnels',
     mini_mon_cpu_label: 'Processor (CPU)', mini_mon_cpu_hint: 'Overall CPU utilization with high-load highlight',
     mini_mon_ram_label: 'Memory (RAM)', mini_mon_ram_hint: 'Used system memory percentage',
+    smart_ah_card_title: 'Smart Taskbar Auto-Hide',
+    smart_ah_card_desc: 'Keeps the taskbar visible on the desktop and with small windows, smoothly hiding per monitor only when a window reaches it. Zero load when off',
+    smart_ah_mode_label: 'Hide mode',
+    smart_ah_mode_hint: 'Touch the screen edge or press Win to reveal; stays quiet during fullscreen games',
+    smart_ah_off: 'Off', smart_ah_smart: 'Smart', smart_ah_maximized: 'Maximized only',
     mic_ctrl_label: 'Microphone in sound flyouts', mic_ctrl_hint: 'Quick mute, slider, and live voice level inside Volume and Mixer',
     mic_mute_all_label: 'Mute all microphones together', mic_mute_all_hint: 'Mutes every active microphone at once instead of only the default device',
     bt_battery_label: 'Bluetooth device battery', bt_battery_hint: 'Shows battery level for Bluetooth headphones, mice, and standard HID devices',
@@ -2603,6 +2628,16 @@ function syncMiniMonitorPills() {
   const mode = String(cfg.mini_monitor_mode || 'off');
   document.querySelectorAll('#miniMonModePills .fps-pill').forEach(b => {
     const on = b.dataset.miniMode === mode;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+function syncSmartAutohidePills() {
+  if (!cfg) return;
+  const mode = String(cfg.smart_autohide_mode || 'off');
+  document.querySelectorAll('#smartAutohidePills .fps-pill').forEach(b => {
+    const on = b.dataset.smartAh === mode;
     b.classList.toggle('active', on);
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
@@ -3871,6 +3906,7 @@ function hydrateControls() {
   syncGlassFpsPills();
   syncWheelPills();
   syncMiniMonitorPills();
+  syncSmartAutohidePills();
   renderCurveGraph();
   renderPreview();
 }
@@ -4186,6 +4222,15 @@ function bindEvents() {
   bindCheck('miniMonShowNet', 'mini_monitor_show_net');
   bindCheck('miniMonShowCpu', 'mini_monitor_show_cpu');
   bindCheck('miniMonShowRam', 'mini_monitor_show_ram');
+  document.querySelectorAll('#smartAutohidePills .fps-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!cfg) return;
+      cfg.smart_autohide_mode = String(btn.dataset.smartAh || 'off');
+      syncSmartAutohidePills();
+      pushConfigDebounced();
+    });
+  });
+  bindPillArrowNav(document.getElementById('smartAutohidePills'), '.fps-pill');
 
   // Interactive custom curve editor
   bindCurveEditor();

@@ -38,7 +38,7 @@ pub fn query_status() -> AutostartStatus {
     }
 }
 
-pub fn enable(exe_path: &Path, delay_sec: u32) -> anyhow::Result<()> {
+fn build_task_xml(exe_path: &Path, delay_sec: u32) -> String {
     let delay = delay_sec.clamp(0, 60);
     let exe_escaped = xml_escape(&exe_path.to_string_lossy());
     let work_dir = exe_path
@@ -46,7 +46,7 @@ pub fn enable(exe_path: &Path, delay_sec: u32) -> anyhow::Result<()> {
         .map(|p| xml_escape(&p.to_string_lossy()))
         .unwrap_or_default();
 
-    let xml = format!(
+    format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -71,7 +71,7 @@ pub fn enable(exe_path: &Path, delay_sec: u32) -> anyhow::Result<()> {
     <AllowHardTerminate>true</AllowHardTerminate>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <Priority>4</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -82,7 +82,11 @@ pub fn enable(exe_path: &Path, delay_sec: u32) -> anyhow::Result<()> {
   </Actions>
 </Task>
 "#
-    );
+    )
+}
+
+pub fn enable(exe_path: &Path, delay_sec: u32) -> anyhow::Result<()> {
+    let xml = build_task_xml(exe_path, delay_sec);
 
     let tmp_xml = std::env::temp_dir().join(format!("taskbarflow-task-{}.xml", std::process::id()));
     let _cleanup = TempFileGuard(tmp_xml.clone());
@@ -192,6 +196,14 @@ fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_xml_uses_normal_priority_for_mouse_hooks() {
+        let xml = build_task_xml(Path::new(r"C:\Tools\TaskbarFlow.exe"), 3);
+        assert!(xml.contains("<Priority>4</Priority>"));
+        assert!(!xml.contains("<Priority>7</Priority>"));
+        assert!(xml.contains("<Delay>PT3S</Delay>"));
+    }
 
     #[test]
     fn parses_delay_from_task_xml() {

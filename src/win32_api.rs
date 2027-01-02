@@ -576,33 +576,20 @@ pub fn trim_working_set() {
     }
 }
 
-/// Hints Windows to treat cold pages of this background daemon as low-priority instead of
-/// forcing periodic `EmptyWorkingSet` page-fault storms on HDDs.
-pub fn set_low_memory_priority() {
-    #[repr(C)]
-    struct MemoryPriorityInformation {
-        memory_priority: u32,
-    }
-    const PROCESS_MEMORY_PRIORITY: u32 = 0;
-    const MEMORY_PRIORITY_LOW: u32 = 2;
-    unsafe extern "system" {
-        fn SetProcessInformation(
-            hprocess: HANDLE,
-            process_information_class: u32,
-            process_information: *const c_void,
-            process_information_size: u32,
-        ) -> i32;
-    }
-    let info = MemoryPriorityInformation {
-        memory_priority: MEMORY_PRIORITY_LOW,
+/// Ensures the daemon runs at least at `NORMAL_PRIORITY_CLASS` (Task Scheduler defaults to
+/// `BelowNormal` when `<Priority>7</Priority>` was used by older installs), preventing OS-wide
+/// `WH_MOUSE_LL` stalls and avoiding `MEMORY_PRIORITY_LOW` page-outs on the input hook thread.
+pub fn ensure_normal_process_priority() {
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS,
+        NORMAL_PRIORITY_CLASS, SetPriorityClass,
     };
     unsafe {
-        let _ = SetProcessInformation(
-            GetCurrentProcess(),
-            PROCESS_MEMORY_PRIORITY,
-            (&info as *const MemoryPriorityInformation).cast(),
-            std::mem::size_of::<MemoryPriorityInformation>() as u32,
-        );
+        let proc_handle = GetCurrentProcess();
+        let current = GetPriorityClass(proc_handle);
+        if current == BELOW_NORMAL_PRIORITY_CLASS.0 || current == IDLE_PRIORITY_CLASS.0 {
+            let _ = SetPriorityClass(proc_handle, NORMAL_PRIORITY_CLASS);
+        }
     }
 }
 

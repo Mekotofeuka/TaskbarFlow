@@ -57,8 +57,8 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
-    GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, SetWaitableTimer,
+    GetCurrentThread, GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -6091,6 +6091,11 @@ fn install_ll_hooks() {
 }
 
 fn run_input_hook_thread(shared: Arc<SharedFlyoutState>) {
+    // Keep the lock-free WH_MOUSE_LL/WH_KEYBOARD_LL thread above normal UI apps (e.g. Taskmgr Prio 10-12)
+    // so mouse movement never stalls waiting on LowLevelHooksTimeout.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     shared.hook_thread_id.store(tid, Ordering::Release);
 

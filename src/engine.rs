@@ -207,7 +207,7 @@ fn run_engine(
     let mut last_win11_align: Option<bool> = None;
     let mut session_locked = false;
 
-    win32_api::set_low_memory_priority();
+    win32_api::ensure_normal_process_priority();
     discover_taskbars(&mut taskbars);
 
     sync_all(

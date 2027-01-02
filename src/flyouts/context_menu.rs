@@ -33,6 +33,8 @@ pub enum ContextMenuAction {
     LaunchExe { target: String, args: Option<String> },
     LaunchJumpItem(JumpListEntry),
     ToggleTaskbarPin { exe_path: String, pinned_lnk: Option<String> },
+    TogglePinTopmost { hwnds: Vec<isize>, pin: bool },
+    MoveWindowsToMonitor { hwnds: Vec<isize>, monitor_index: Option<usize> },
     MinimizeToTray { hwnds: Vec<isize>, mode: String },
     RestoreHiddenWindow(isize),
     CloseHiddenWindow(isize),
@@ -114,6 +116,8 @@ pub enum MenuGlyph {
     Sun,
     Moon,
     TrayHide,
+    PinTop,
+    MoveMonitor,
 }
 
 pub struct ContextMenuState {
@@ -747,6 +751,7 @@ pub fn build_app_jump_list_menu(
     jl: AppJumpList,
     running_hwnds: Vec<isize>,
     minimize_mode: &str,
+    window_actions_enabled: bool,
     ru: bool,
     r: &FlyoutRenderer,
 ) -> ContextMenuState {
@@ -832,6 +837,65 @@ pub fn build_app_jump_list_menu(
     }
 
     if !running_hwnds.is_empty() {
+        if window_actions_enabled {
+            let any_pinned = running_hwnds
+                .iter()
+                .any(|&h| crate::window_actions::is_window_pinned(h));
+            let pin_label = if ru {
+                "Поверх всех окон"
+            } else {
+                "Always on top"
+            };
+            rows.push(ContextMenuRow::Item {
+                label: pin_label.to_string(),
+                icon_path: None,
+                glyph: Some(MenuGlyph::PinTop),
+                checked: any_pinned.then_some(true),
+                danger: false,
+                action: ContextMenuAction::TogglePinTopmost {
+                    hwnds: running_hwnds.clone(),
+                    pin: !any_pinned,
+                },
+            });
+
+            let monitors = crate::window_actions::list_monitors();
+            if monitors.len() >= 2 {
+                let cur_idx = crate::window_actions::window_monitor_index(running_hwnds[0], &monitors);
+                let targets: Vec<&crate::window_actions::MonitorTarget> = monitors
+                    .iter()
+                    .filter(|m| Some(m.index) != cur_idx)
+                    .collect();
+                let list = if targets.is_empty() {
+                    monitors.iter().collect::<Vec<_>>()
+                } else {
+                    targets
+                };
+                for m in list {
+                    let short_name = if m.friendly_name.is_empty() {
+                        String::new()
+                    } else {
+                        let s: String = m.friendly_name.chars().take(18).collect();
+                        format!(" ({s})")
+                    };
+                    let move_label = if ru {
+                        format!("Перенести на экран {}{short_name}", m.index)
+                    } else {
+                        format!("Move to screen {}{short_name}", m.index)
+                    };
+                    rows.push(ContextMenuRow::Item {
+                        label: move_label,
+                        icon_path: None,
+                        glyph: Some(MenuGlyph::MoveMonitor),
+                        checked: None,
+                        danger: false,
+                        action: ContextMenuAction::MoveWindowsToMonitor {
+                            hwnds: running_hwnds.clone(),
+                            monitor_index: Some(m.index),
+                        },
+                    });
+                }
+            }
+        }
         let m_mode = crate::tray_minimize::MinimizeToTrayMode::from_str(minimize_mode);
         if m_mode.is_enabled() {
             let tray_label = if running_hwnds.len() > 1 {
@@ -1023,6 +1087,27 @@ pub fn execute_context_action(action: ContextMenuAction) {
             pinned_lnk,
         } => {
             jump_list::toggle_taskbar_pin(&exe_path, pinned_lnk.as_deref());
+        }
+        ContextMenuAction::TogglePinTopmost { hwnds, pin } => {
+            for raw in hwnds {
+                if pin {
+                    let _ = crate::window_actions::pin_window(raw);
+                } else {
+                    let _ = crate::window_actions::unpin_window(raw);
+                }
+            }
+        }
+        ContextMenuAction::MoveWindowsToMonitor {
+            hwnds,
+            monitor_index,
+        } => {
+            let dest = match monitor_index {
+                Some(idx) => crate::window_actions::MoveDestination::MonitorIndex(idx),
+                None => crate::window_actions::MoveDestination::Next,
+            };
+            for raw in hwnds {
+                crate::window_actions::move_window_to_monitor_async(raw, dest);
+            }
         }
         ContextMenuAction::MinimizeToTray { hwnds, mode } => {
             let parsed = crate::tray_minimize::MinimizeToTrayMode::from_str(&mode);
@@ -1390,6 +1475,22 @@ fn draw_menu_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, g: MenuGlyph, c: RgbaF)
             r.draw_line(cx - 5.4, cy + 1.8, cx - 5.4, cy + 5.0, 1.3, c);
             r.draw_line(cx - 5.4, cy + 5.0, cx + 5.4, cy + 5.0, 1.3, c);
             r.draw_line(cx + 5.4, cy + 1.8, cx + 5.4, cy + 5.0, 1.3, c);
+        }
+        MenuGlyph::PinTop => {
+            // 45-degree tilted pushpin: clear head, angled collar, sharp needle to bottom-left.
+            r.draw_line(cx + 0.5, cy - 5.2, cx + 5.2, cy - 0.5, 1.5, c);
+            r.draw_line(cx + 1.5, cy - 4.2, cx - 1.6, cy - 1.0, 1.3, c);
+            r.draw_line(cx + 4.2, cy - 1.5, cx + 1.0, cy + 1.6, 1.3, c);
+            r.draw_line(cx - 2.4, cy - 1.8, cx + 1.8, cy + 2.4, 1.5, c);
+            r.draw_line(cx - 0.4, cy + 0.4, cx - 5.0, cy + 5.0, 1.4, c);
+        }
+        MenuGlyph::MoveMonitor => {
+            // Monitor rectangle with stand + right-pointing arrow crossing out of screen.
+            r.stroke_rounded_rect(cx - 6.4, cy - 4.6, 10.6, 7.6, 1.6, 1.2, c);
+            r.draw_line(cx - 3.0, cy + 4.6, cx + 0.8, cy + 4.6, 1.2, c);
+            r.draw_line(cx - 1.2, cy - 0.8, cx + 6.2, cy - 0.8, 1.4, c);
+            r.draw_line(cx + 3.6, cy - 3.2, cx + 6.2, cy - 0.8, 1.3, c);
+            r.draw_line(cx + 3.6, cy + 1.6, cx + 6.2, cy - 0.8, 1.3, c);
         }
     }
 }

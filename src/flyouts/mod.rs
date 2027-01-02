@@ -2925,6 +2925,7 @@ impl UiThreadState {
             ready.jl,
             ready.running_hwnds,
             &cfg.minimize_to_tray_mode,
+            cfg.window_actions_enabled && !cfg.paused,
             ru,
             &self.renderer,
         );
@@ -3486,9 +3487,15 @@ impl UiThreadState {
     fn show_preview(&mut self, label: String, anchor_rect: RECT) -> DeferredWinOps {
         let was_visible = self.shared.preview_visible.load(Ordering::Acquire);
         let work = monitor_work_area(anchor_rect.left, anchor_rect.top);
-        let (rect_opt, mut old_handles) = self
-            .preview
-            .load_for_group_staged(self.preview_hwnd, label.clone(), anchor_rect, work);
+        let cfg = self.cfg();
+        let show_actions = cfg.window_actions_enabled && !cfg.paused;
+        let (rect_opt, mut old_handles) = self.preview.load_for_group_staged(
+            self.preview_hwnd,
+            label.clone(),
+            anchor_rect,
+            work,
+            show_actions,
+        );
         let rect_opt = rect_opt.or_else(|| {
             let (r2, old2) = self
                 .preview
@@ -5940,6 +5947,24 @@ unsafe extern "system" fn preview_wnd_proc(
                         ops
                     }
                     PreviewClickResult::CloseIndex(idx) => st.close_preview_item(idx),
+                    PreviewClickResult::TogglePinIndex(idx) => {
+                        if let Some(item) = st.preview.items.get_mut(idx) {
+                            let res = crate::window_actions::toggle_pin_window(item.hwnd.0 as isize);
+                            item.is_pinned = res.pinned;
+                            st.redraw_preview(255, 0);
+                        }
+                        DeferredWinOps::default()
+                    }
+                    PreviewClickResult::MoveMonitorIndex(idx) => {
+                        if let Some(item) = st.preview.items.get(idx) {
+                            crate::window_actions::move_window_to_monitor_async(
+                                item.hwnd.0 as isize,
+                                crate::window_actions::MoveDestination::Next,
+                            );
+                        }
+                        st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+                        st.close_preview()
+                    }
                     PreviewClickResult::None => DeferredWinOps::default(),
                 }
             })
@@ -5962,6 +5987,7 @@ unsafe extern "system" fn preview_wnd_proc(
                     &cfg.minimize_to_tray_mode,
                 )
                 .is_enabled();
+                let allow_actions = cfg.window_actions_enabled && !cfg.paused;
                 Some((
                     Arc::clone(&st.shared),
                     idx,
@@ -5970,11 +5996,12 @@ unsafe extern "system" fn preview_wnd_proc(
                     sx,
                     sy,
                     allow_tray,
+                    allow_actions,
                     ru,
                 ))
             })
             .flatten();
-            if let Some((shared, idx, target_hwnd, group_count, sx, sy, allow_tray, ru)) = ctx {
+            if let Some((shared, idx, target_hwnd, group_count, sx, sy, allow_tray, allow_actions, ru)) = ctx {
                 shared.preview_menu_open.store(true, Ordering::Release);
                 let action = previews::show_card_context_menu(
                     hwnd,
@@ -5983,6 +6010,7 @@ unsafe extern "system" fn preview_wnd_proc(
                     target_hwnd,
                     group_count,
                     allow_tray,
+                    allow_actions,
                     ru,
                 );
                 shared.preview_menu_open.store(false, Ordering::Release);
@@ -6005,6 +6033,22 @@ unsafe extern "system" fn preview_wnd_proc(
                         let _ = crate::tray_minimize::hide_window(target_hwnd, mode);
                         st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
                         st.shared.request_rects_refresh();
+                        st.close_preview()
+                    }
+                    PreviewMenuAction::TogglePin => {
+                        let res = crate::window_actions::toggle_pin_window(target_hwnd.0 as isize);
+                        if let Some(item) = st.preview.items.get_mut(idx) {
+                            item.is_pinned = res.pinned;
+                        }
+                        st.redraw_preview(255, 0);
+                        DeferredWinOps::default()
+                    }
+                    PreviewMenuAction::MoveToMonitor(mon_idx) => {
+                        crate::window_actions::move_window_to_monitor_async(
+                            target_hwnd.0 as isize,
+                            crate::window_actions::MoveDestination::MonitorIndex(mon_idx),
+                        );
+                        st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
                         st.close_preview()
                     }
                     PreviewMenuAction::Maximize => {

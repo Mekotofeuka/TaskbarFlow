@@ -147,6 +147,7 @@ pub struct Config {
 
     pub smart_autohide_mode: String,
     pub minimize_to_tray_mode: String,
+    pub window_actions_enabled: bool,
 }
 
 impl Default for Config {
@@ -235,6 +236,7 @@ impl Default for Config {
 
             smart_autohide_mode: "off".to_string(),
             minimize_to_tray_mode: "hide".to_string(),
+            window_actions_enabled: true,
         }
     }
 }

@@ -81,6 +81,10 @@ pub fn needs_minimize_to_tray(cfg: &Config) -> bool {
     !cfg.paused && cfg.minimize_to_tray_mode != "off"
 }
 
+pub fn needs_window_actions(cfg: &Config) -> bool {
+    !cfg.paused && cfg.window_actions_enabled
+}
+
 /// Manages live optional subsystems with strict zero-overhead teardown when disabled:
 /// a disabled module owns zero background threads, zero OS hooks, and zero overlay windows.
 pub struct ModuleRuntime {
@@ -141,6 +145,10 @@ impl ModuleRuntime {
             let _ = crate::tray_minimize::restore_all();
         }
 
+        if !needs_window_actions(cfg) {
+            let _ = crate::window_actions::unpin_all_owned();
+        }
+
         if needs_flyouts(cfg) {
             if let Some(f) = &self.flyouts {
                 f.update_config(cfg.clone());
@@ -186,6 +194,7 @@ impl ModuleRuntime {
         }
         crate::tray_minimize::pulse_heartbeat();
         let _ = crate::tray_minimize::prune_stale_windows();
+        crate::window_actions::pulse_maintenance();
     }
 
     pub fn notify_rects_dirty(&self) {
@@ -245,6 +254,7 @@ impl ModuleRuntime {
     }
 
     pub fn shutdown_all(&mut self) {
+        let _ = crate::window_actions::unpin_all_owned();
         let _ = crate::tray_minimize::restore_all();
         if let Some(mut sa) = self.smart_autohide.take() {
             sa.restore_all();
@@ -527,6 +537,15 @@ pub fn describe_modules(cfg: &Config, daemon_running: bool) -> Vec<ModuleStatus>
             "Minimize any window into our ^ tray drawer with 4-tier Explorer + watchdog auto-recovery (0 load when idle/off)",
             "Сворачивание любых окон в нашу шторку трея ^ с 4-уровневым авто-возвратом через Проводник и сторож (0 нагрузки в покое)",
         ),
+        m(
+            "window_actions",
+            ModuleStage::Available,
+            cfg.window_actions_enabled,
+            daemon_running && needs_window_actions(cfg),
+            &["window_actions_enabled"],
+            "Always on Top pinning (with zero-idle recovery guard) and DPI-/maximized-aware move to another monitor",
+            "Закрепление окон поверх всех (с авто-восстановлением и 0% нагрузки в покое) и перенос на другой монитор",
+        ),
     ]
 }
 
@@ -560,6 +579,7 @@ mod tests {
             mini_monitor_mode: "off".to_string(),
             smart_autohide_mode: "off".to_string(),
             minimize_to_tray_mode: "off".to_string(),
+            window_actions_enabled: false,
             ..Default::default()
         };
 
@@ -569,6 +589,7 @@ mod tests {
         assert!(!needs_mini_monitor(&cfg));
         assert!(!needs_smart_autohide(&cfg));
         assert!(!needs_minimize_to_tray(&cfg));
+        assert!(!needs_window_actions(&cfg));
         assert!(!needs_flyouts(&cfg));
         assert!(!needs_explorer_hook(&cfg));
     }
@@ -581,6 +602,7 @@ mod tests {
             mini_monitor_mode: "all".to_string(),
             smart_autohide_mode: "smart".to_string(),
             minimize_to_tray_mode: "hide".to_string(),
+            window_actions_enabled: true,
             paused: true,
             ..Default::default()
         };
@@ -591,6 +613,7 @@ mod tests {
         assert!(!needs_mini_monitor(&cfg));
         assert!(!needs_smart_autohide(&cfg));
         assert!(!needs_minimize_to_tray(&cfg));
+        assert!(!needs_window_actions(&cfg));
         assert!(!needs_flyouts(&cfg));
         assert!(!needs_explorer_hook(&cfg));
     }

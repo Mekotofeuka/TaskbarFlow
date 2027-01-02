@@ -109,6 +109,10 @@ pub enum IpcRequest {
     SetKeepAwake { spec: String },
     MinimizeWindow { hwnd: isize },
     RestoreHidden { hwnd: Option<isize> },
+    PinWindow { hwnd: isize },
+    UnpinWindow { hwnd: isize },
+    TogglePinWindow { hwnd: isize },
+    MoveWindowToMonitor { hwnd: isize, monitor_index: Option<usize> },
 }
 
 pub fn telemetry_file_path() -> PathBuf {
@@ -256,6 +260,9 @@ pub fn run_daemon(
     }
     crate::tray_minimize::set_daemon_ipc_hwnd(hwnd);
     let _ = crate::tray_minimize::recover_orphaned_windows_on_startup();
+    if initial_cfg.window_actions_enabled && !initial_cfg.paused {
+        let _ = crate::window_actions::adopt_existing_pinned_windows();
+    }
 
     // Kernel-level zero-polling watcher for external edits to `config.toml` (CLI / AI / text editor).
     let config_watcher = spawn_config_watcher(ctx.config_path.clone(), hwnd);
@@ -307,6 +314,7 @@ pub fn run_daemon(
         let _ = WTSUnRegisterSessionNotification(hwnd);
         remove_tray_icon(hwnd, &ctx);
         remove_displays_tray_icon(hwnd, &ctx);
+        let _ = crate::window_actions::unpin_all_owned();
         let _ = crate::tray_minimize::restore_all();
         crate::flyouts::brightness::shutdown_all();
         let _ = DestroyWindow(hwnd);
@@ -1140,16 +1148,19 @@ unsafe extern "system" fn daemon_wndproc(
                 return LRESULT(0);
             }
             WM_QUERYENDSESSION => {
+                let _ = crate::window_actions::unpin_all_owned();
                 let _ = crate::tray_minimize::restore_all();
                 return LRESULT(1);
             }
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
+                    let _ = crate::window_actions::unpin_all_owned();
                     let _ = crate::tray_minimize::restore_all();
                 }
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                let _ = crate::window_actions::unpin_all_owned();
                 let _ = crate::tray_minimize::restore_all();
                 // SAFETY: Terminates the daemon message loop cleanly.
                 unsafe { PostQuitMessage(0) };
@@ -1352,6 +1363,50 @@ fn handle_ipc(hwnd: HWND, ctx: &DaemonCtx, req: IpcRequest) {
                 let _ = crate::tray_minimize::restore_all();
             }
         },
+        IpcRequest::PinWindow { hwnd } => {
+            let enabled = ctx
+                .config
+                .read()
+                .map(|c| c.window_actions_enabled && !c.paused)
+                .unwrap_or(true);
+            if enabled {
+                let _ = crate::window_actions::pin_window(hwnd);
+            }
+        }
+        IpcRequest::UnpinWindow { hwnd } => {
+            let _ = crate::window_actions::unpin_window(hwnd);
+        }
+        IpcRequest::TogglePinWindow { hwnd } => {
+            if crate::window_actions::is_window_pinned(hwnd) {
+                let _ = crate::window_actions::unpin_window(hwnd);
+            } else {
+                let enabled = ctx
+                    .config
+                    .read()
+                    .map(|c| c.window_actions_enabled && !c.paused)
+                    .unwrap_or(true);
+                if enabled {
+                    let _ = crate::window_actions::pin_window(hwnd);
+                }
+            }
+        }
+        IpcRequest::MoveWindowToMonitor {
+            hwnd,
+            monitor_index,
+        } => {
+            let enabled = ctx
+                .config
+                .read()
+                .map(|c| c.window_actions_enabled && !c.paused)
+                .unwrap_or(true);
+            if enabled {
+                let dest = match monitor_index {
+                    Some(idx) => crate::window_actions::MoveDestination::MonitorIndex(idx),
+                    None => crate::window_actions::MoveDestination::Next,
+                };
+                crate::window_actions::move_window_to_monitor_async(hwnd, dest);
+            }
+        }
     }
 }
 

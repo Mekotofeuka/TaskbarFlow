@@ -19,6 +19,7 @@ mod tray_minimize;
 mod tray_mirror;
 mod ui;
 mod win32_api;
+mod window_actions;
 
 use config::Config;
 use ipc_tray::IpcRequest;
@@ -42,6 +43,7 @@ fn install_panic_hook() {
             }
         }
         flyouts::emergency_unhook_all();
+        let _ = window_actions::unpin_all_owned();
         tray_minimize::emergency_restore_all_from_shm();
         win32_api::emergency_restore_taskbars();
     }));

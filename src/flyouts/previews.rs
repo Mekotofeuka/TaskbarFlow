@@ -30,8 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ASFW_ANY, AppendMenuW, BringWindowToTop, CreatePopupMenu,
     DestroyMenu, EnumWindows, FindWindowExW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
     GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, GW_OWNER, IsIconic, IsWindowVisible, IsZoomed, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, PostMessageW, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    GetWindowThreadProcessId, GW_OWNER, IsIconic, IsWindowVisible, IsZoomed, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SendMessageCallbackW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW,
     ShowWindowAsync, SwitchToThisWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenuEx, WM_CANCELMODE, WM_CLOSE, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
@@ -106,6 +106,7 @@ pub struct PreviewWindowItem {
     pub exe_path: String,
     pub thumb_handle: isize,
     pub fit_rect: RECT,
+    pub is_pinned: bool,
 }
 
 pub struct PreviewState {
@@ -115,6 +116,10 @@ pub struct PreviewState {
     pub items: Vec<PreviewWindowItem>,
     pub hover_idx: Option<usize>,
     pub hover_close: Option<usize>,
+    pub hover_pin: Option<usize>,
+    pub hover_move: Option<usize>,
+    pub show_window_actions: bool,
+    pub monitor_count: usize,
     pub peek_hwnd: Option<HWND>,
     pub peek_pending: Option<(HWND, Instant)>,
     pub window_rect: RECT,
@@ -129,6 +134,10 @@ impl PreviewState {
             items: Vec::new(),
             hover_idx: None,
             hover_close: None,
+            hover_pin: None,
+            hover_move: None,
+            show_window_actions: true,
+            monitor_count: 1,
             peek_hwnd: None,
             peek_pending: None,
             window_rect: RECT::default(),
@@ -151,7 +160,11 @@ impl PreviewState {
 
     /// Drives Aero Peek activation when hovering a preview card (120ms initial dwell, instant switch between cards).
     pub fn sync_live_peek(&mut self, host_hwnd: HWND) {
-        if self.is_tooltip_only() || self.hover_close.is_some() {
+        if self.is_tooltip_only()
+            || self.hover_close.is_some()
+            || self.hover_pin.is_some()
+            || self.hover_move.is_some()
+        {
             self.clear_peek();
             return;
         }
@@ -187,9 +200,14 @@ impl PreviewState {
     }
 
     pub fn clear_hover(&mut self) -> bool {
-        let changed = self.hover_idx.is_some() || self.hover_close.is_some();
+        let changed = self.hover_idx.is_some()
+            || self.hover_close.is_some()
+            || self.hover_pin.is_some()
+            || self.hover_move.is_some();
         self.hover_idx = None;
         self.hover_close = None;
+        self.hover_pin = None;
+        self.hover_move = None;
         self.clear_peek();
         changed
     }
@@ -298,6 +316,8 @@ impl PreviewState {
         self.anchor_rect = anchor_rect;
         self.hover_idx = None;
         self.hover_close = None;
+        self.hover_pin = None;
+        self.hover_move = None;
         self.window_rect = RECT {
             left: x,
             top: y,
@@ -344,6 +364,8 @@ impl PreviewState {
         self.anchor_rect = anchor_rect;
         self.hover_idx = None;
         self.hover_close = None;
+        self.hover_pin = None;
+        self.hover_move = None;
         self.window_rect = RECT {
             left: x,
             top: y,
@@ -359,6 +381,7 @@ impl PreviewState {
         label: String,
         anchor_rect: RECT,
         work_area: RECT,
+        show_window_actions: bool,
     ) -> (Option<RECT>, Vec<isize>) {
         let old_handles = self.take_existing_handles();
         self.tooltip_label = None;
@@ -368,11 +391,27 @@ impl PreviewState {
             return (None, old_handles);
         }
         let max_cards = (((work_area.right - work_area.left) - 24) / (CARD_W + CARD_GAP)).clamp(1, 6) as usize;
-        self.items = windows.into_iter().take(max_cards).collect();
+        self.show_window_actions = show_window_actions;
+        self.monitor_count = if show_window_actions {
+            crate::window_actions::monitor_count()
+        } else {
+            1
+        };
+        self.items = windows
+            .into_iter()
+            .take(max_cards)
+            .map(|mut item| {
+                item.is_pinned = show_window_actions
+                    && crate::window_actions::is_window_pinned(item.hwnd.0 as isize);
+                item
+            })
+            .collect();
         self.group_label = label;
         self.anchor_rect = anchor_rect;
         self.hover_idx = None;
         self.hover_close = None;
+        self.hover_pin = None;
+        self.hover_move = None;
 
         self.compute_window_rect(work_area);
 
@@ -440,6 +479,8 @@ impl PreviewState {
         }
         self.hover_idx = None;
         self.hover_close = None;
+        self.hover_pin = None;
+        self.hover_move = None;
         if self.items.is_empty() {
             return None;
         }
@@ -541,29 +582,51 @@ impl PreviewState {
             }
             let hpad = if single { 10.0 } else { 8.0 };
             let vpad = if single { 7.0 } else { 5.0 };
+            let show_pin = self.show_window_actions;
+            let show_move = show_pin && self.monitor_count >= 2;
+            let btn_count = 1 + usize::from(show_pin) + usize::from(show_move);
+            let reserved_right = 24.0 + (btn_count as f32) * 22.0;
+
             if !item.exe_path.is_empty() {
                 let _ = r.draw_file_icon(&item.exe_path, cx + hpad, cy + vpad + 2.0, 16.0);
             }
+            let ru = cfg.ui_lang == "ru";
+            let (header_text, header_col) = if self.hover_pin == Some(i) {
+                let lbl = if item.is_pinned {
+                    if ru { "Открепить сверху" } else { "Unpin from top" }
+                } else if ru {
+                    "Поверх всех окон"
+                } else {
+                    "Always on top"
+                };
+                (lbl, pal.accent)
+            } else if self.hover_move == Some(i) {
+                let lbl = if ru { "На другой экран" } else { "Move to screen" };
+                (lbl, pal.accent)
+            } else {
+                (item.title.as_str(), pal.text)
+            };
             r.draw_text(
-                &item.title,
+                header_text,
                 cx + hpad + 20.0,
                 cy + vpad - 2.0,
-                cw - hpad * 2.0 - 44.0,
+                (cw - hpad * 2.0 - reserved_right).max(32.0),
                 HEADER_H as f32 - 2.0,
                 FontKind::Xs,
                 TextAlign::Left,
-                pal.text,
+                header_col,
             );
-            // Close button `×`
-            let bx = cx + cw - hpad - 20.0;
+
             let by = cy + vpad;
+            // Close button `×`
+            let bx_close = cx + cw - hpad - 20.0;
             let close_hov = self.hover_close == Some(i);
             if close_hov {
-                r.fill_rounded_rect(bx, by, 20.0, 20.0, 6.0, pal.danger);
+                r.fill_rounded_rect(bx_close, by, 20.0, 20.0, 6.0, pal.danger);
             }
             r.draw_text(
                 "×",
-                bx,
+                bx_close,
                 by - 1.0,
                 20.0,
                 20.0,
@@ -575,6 +638,67 @@ impl PreviewState {
                     pal.muted
                 },
             );
+
+            // Always on Top pushpin button
+            if show_pin {
+                let bx_pin = bx_close - 22.0;
+                let pin_hov = self.hover_pin == Some(i);
+                if item.is_pinned {
+                    let fill_a = if pin_hov { 0.34 } else { 0.22 };
+                    r.fill_rounded_rect(
+                        bx_pin,
+                        by,
+                        20.0,
+                        20.0,
+                        6.0,
+                        RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, fill_a),
+                    );
+                    r.stroke_rounded_rect(
+                        bx_pin + 0.5,
+                        by + 0.5,
+                        19.0,
+                        19.0,
+                        6.0,
+                        1.0,
+                        RgbaF::new(pal.accent.r, pal.accent.g, pal.accent.b, 0.72),
+                    );
+                } else if pin_hov {
+                    r.fill_rounded_rect(bx_pin, by, 20.0, 20.0, 6.0, pal.card_active);
+                }
+                let pc = if item.is_pinned {
+                    pal.accent
+                } else if pin_hov {
+                    pal.text
+                } else {
+                    pal.muted
+                };
+                let px = bx_pin + 10.0;
+                let py = by + 10.0;
+                // 45-degree pushpin icon (tilted head + collar + needle).
+                r.draw_line(px + 0.4, py - 4.5, px + 4.5, py - 0.4, 1.5, pc);
+                r.draw_line(px + 1.2, py - 3.6, px - 1.4, py - 1.0, 1.2, pc);
+                r.draw_line(px + 3.6, py - 1.2, px + 1.0, py + 1.4, 1.2, pc);
+                r.draw_line(px - 2.2, py - 1.5, px + 1.5, py + 2.2, 1.4, pc);
+                r.draw_line(px - 0.3, py + 0.3, px - 4.4, py + 4.4, 1.3, pc);
+
+                // Move to another monitor button (shown only when >= 2 monitors exist)
+                if show_move {
+                    let bx_move = bx_pin - 22.0;
+                    let move_hov = self.hover_move == Some(i);
+                    if move_hov {
+                        r.fill_rounded_rect(bx_move, by, 20.0, 20.0, 6.0, pal.card_active);
+                    }
+                    let mc = if move_hov { pal.accent } else { pal.muted };
+                    let mx = bx_move + 10.0;
+                    let my = by + 10.0;
+                    // Screen rectangle + stand + right arrow.
+                    r.stroke_rounded_rect(mx - 5.6, my - 4.0, 9.2, 6.8, 1.4, 1.15, mc);
+                    r.draw_line(mx - 2.6, my + 4.1, mx + 0.6, my + 4.1, 1.15, mc);
+                    r.draw_line(mx - 1.0, my - 0.6, mx + 5.4, my - 0.6, 1.35, mc);
+                    r.draw_line(mx + 3.1, my - 2.7, mx + 5.4, my - 0.6, 1.25, mc);
+                    r.draw_line(mx + 3.1, my + 1.5, mx + 5.4, my - 0.6, 1.25, mc);
+                }
+            }
             // Subtle hairline border fitted tightly to the live DWM thumbnail rect (no dark letterbox bars!)
             let tr = if item.fit_rect.right > item.fit_rect.left {
                 item.fit_rect
@@ -596,35 +720,67 @@ impl PreviewState {
     pub fn on_mouse_move(&mut self, lx: i32, ly: i32) -> bool {
         let mut new_hov = None;
         let mut new_close = None;
+        let mut new_pin = None;
+        let mut new_move = None;
         let single = self.items.len() == 1;
         let hpad = if single { 10 } else { 8 };
         let vpad = if single { 7 } else { 5 };
+        let show_pin = self.show_window_actions;
+        let show_move = show_pin && self.monitor_count >= 2;
         for i in 0..self.items.len() {
             let (cx, cy, cw, ch) = card_bounds(i, single);
             if lx >= cx && lx <= cx + cw && ly >= cy && ly <= cy + ch {
                 new_hov = Some(i);
-                let bx = cx + cw - hpad - 20;
+                let bx_close = cx + cw - hpad - 20;
                 let by = cy + vpad;
-                if lx >= bx && lx <= bx + 20 && ly >= by && ly <= by + 20 {
-                    new_close = Some(i);
+                if ly >= by && ly <= by + 20 {
+                    if lx >= bx_close && lx <= bx_close + 20 {
+                        new_close = Some(i);
+                    } else if show_pin {
+                        let bx_pin = bx_close - 22;
+                        let bx_move = bx_pin - 22;
+                        if lx >= bx_pin && lx <= bx_pin + 20 {
+                            new_pin = Some(i);
+                        } else if show_move && lx >= bx_move && lx <= bx_move + 20 {
+                            new_move = Some(i);
+                        }
+                    }
                 }
                 break;
             }
         }
-        let changed = new_hov != self.hover_idx || new_close != self.hover_close;
+        let changed = new_hov != self.hover_idx
+            || new_close != self.hover_close
+            || new_pin != self.hover_pin
+            || new_move != self.hover_move;
         self.hover_idx = new_hov;
         self.hover_close = new_close;
+        self.hover_pin = new_pin;
+        self.hover_move = new_move;
         changed
     }
 
     pub fn on_click(&mut self, lx: i32, ly: i32, middle: bool) -> PreviewClickResult {
         self.on_mouse_move(lx, ly);
-        if let Some(i) = self.hover_close
-            && !middle
-            && self.items.get(i).is_some()
-        {
-            self.clear_peek();
-            return PreviewClickResult::CloseIndex(i);
+        if !middle {
+            if let Some(i) = self.hover_close
+                && self.items.get(i).is_some()
+            {
+                self.clear_peek();
+                return PreviewClickResult::CloseIndex(i);
+            }
+            if let Some(i) = self.hover_pin
+                && self.items.get(i).is_some()
+            {
+                self.clear_peek();
+                return PreviewClickResult::TogglePinIndex(i);
+            }
+            if let Some(i) = self.hover_move
+                && self.items.get(i).is_some()
+            {
+                self.clear_peek();
+                return PreviewClickResult::MoveMonitorIndex(i);
+            }
         }
         if let Some(i) = self.hover_idx
             && let Some(target_hwnd) = self.items.get(i).map(|it| it.hwnd)
@@ -651,6 +807,8 @@ pub enum PreviewClickResult {
     None,
     Activated,
     CloseIndex(usize),
+    TogglePinIndex(usize),
+    MoveMonitorIndex(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -659,6 +817,8 @@ pub enum PreviewMenuAction {
     Restore,
     Minimize,
     MinimizeToTray,
+    TogglePin,
+    MoveToMonitor(usize),
     Maximize,
     CloseOne,
     CloseAll,
@@ -670,9 +830,12 @@ const CMD_MAXIMIZE: usize = 103;
 const CMD_CLOSE_ONE: usize = 104;
 const CMD_CLOSE_ALL: usize = 105;
 const CMD_MINIMIZE_TO_TRAY: usize = 106;
+const CMD_TOGGLE_PIN: usize = 107;
+const CMD_MOVE_MONITOR_BASE: usize = 200;
 
 /// Displays a native Win32 context menu for a preview card at screen point `(sx, sy)`.
 /// Must be called outside any `UI_STATE` borrow because `TrackPopupMenuEx` runs a modal message loop.
+#[allow(clippy::too_many_arguments)]
 pub fn show_card_context_menu(
     owner_hwnd: HWND,
     sx: i32,
@@ -680,6 +843,7 @@ pub fn show_card_context_menu(
     target_hwnd: HWND,
     group_count: usize,
     allow_minimize_to_tray: bool,
+    allow_window_actions: bool,
     ru: bool,
 ) -> PreviewMenuAction {
     unsafe {
@@ -705,6 +869,41 @@ pub fn show_card_context_menu(
             let _ = AppendMenuW(menu, MF_STRING, CMD_MINIMIZE_TO_TRAY, PCWSTR(tray_lbl.as_ptr()));
         }
         let _ = AppendMenuW(menu, max_flags, CMD_MAXIMIZE, PCWSTR(max_lbl.as_ptr()));
+
+        let mut move_targets: Vec<usize> = Vec::new();
+        if allow_window_actions {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let pinned = crate::window_actions::is_window_pinned(target_hwnd.0 as isize);
+            let pin_lbl = HSTRING::from(if ru { "Поверх всех окон" } else { "Always on top" });
+            let pin_flags = if pinned { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, pin_flags, CMD_TOGGLE_PIN, PCWSTR(pin_lbl.as_ptr()));
+
+            let monitors = crate::window_actions::list_monitors();
+            if monitors.len() >= 2 {
+                let cur_idx = crate::window_actions::window_monitor_index(
+                    target_hwnd.0 as isize,
+                    &monitors,
+                );
+                for m in monitors.iter().filter(|m| Some(m.index) != cur_idx) {
+                    let short = if m.friendly_name.is_empty() {
+                        String::new()
+                    } else {
+                        let s: String = m.friendly_name.chars().take(18).collect();
+                        format!(" ({s})")
+                    };
+                    let txt = if ru {
+                        format!("Перенести на экран {}{short}", m.index)
+                    } else {
+                        format!("Move to screen {}{short}", m.index)
+                    };
+                    let lbl = HSTRING::from(txt);
+                    let cmd_id = CMD_MOVE_MONITOR_BASE + move_targets.len();
+                    move_targets.push(m.index);
+                    let _ = AppendMenuW(menu, MF_STRING, cmd_id, PCWSTR(lbl.as_ptr()));
+                }
+            }
+        }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE_ONE, PCWSTR(close_lbl.as_ptr()));
         if group_count > 1 {
@@ -733,9 +932,14 @@ pub fn show_card_context_menu(
             CMD_RESTORE => PreviewMenuAction::Restore,
             CMD_MINIMIZE => PreviewMenuAction::Minimize,
             CMD_MINIMIZE_TO_TRAY => PreviewMenuAction::MinimizeToTray,
+            CMD_TOGGLE_PIN => PreviewMenuAction::TogglePin,
             CMD_MAXIMIZE => PreviewMenuAction::Maximize,
             CMD_CLOSE_ONE => PreviewMenuAction::CloseOne,
             CMD_CLOSE_ALL => PreviewMenuAction::CloseAll,
+            c if c >= CMD_MOVE_MONITOR_BASE => move_targets
+                .get(c - CMD_MOVE_MONITOR_BASE)
+                .copied()
+                .map_or(PreviewMenuAction::None, PreviewMenuAction::MoveToMonitor),
             _ => PreviewMenuAction::None,
         }
     }
@@ -1092,6 +1296,7 @@ fn enumerate_taskbar_app_windows() -> Vec<PreviewWindowItem> {
                 exe_path,
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             });
         }
         BOOL(1)
@@ -1393,6 +1598,7 @@ mod tests {
                 exe_path: r"C:\Windows\explorer.exe".to_string(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
             PreviewWindowItem {
                 hwnd: HWND(11 as *mut _),
@@ -1400,6 +1606,7 @@ mod tests {
                 exe_path: r"E:\Steam\bin\cef\cef.win64\steamwebhelper.exe".to_string(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
             PreviewWindowItem {
                 hwnd: HWND(12 as *mut _),
@@ -1407,6 +1614,7 @@ mod tests {
                 exe_path: r"E:\Программы\Telegram Desktop\Telegram.exe".to_string(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
             PreviewWindowItem {
                 hwnd: HWND(13 as *mut _),
@@ -1414,6 +1622,7 @@ mod tests {
                 exe_path: r"E:\Opera GX\opera.exe".to_string(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
             PreviewWindowItem {
                 hwnd: HWND(14 as *mut _),
@@ -1421,6 +1630,7 @@ mod tests {
                 exe_path: r"C:\Windows\System32\Taskmgr.exe".to_string(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
         ];
         assert_eq!(
@@ -1454,6 +1664,7 @@ mod tests {
                 exe_path: r"C:\Apps\T3 Code (Nightly).exe".to_string(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
             PreviewWindowItem {
                 hwnd: HWND(2 as *mut _),
@@ -1461,6 +1672,7 @@ mod tests {
                 exe_path: r"E:\Программы\TaskbarFlow\TaskbarFlow.exe".to_string(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
         ];
         let matched = match_windows_for_label("TaskbarFlow — 1 запущенное окно", windows);
@@ -1477,6 +1689,7 @@ mod tests {
                 exe_path: r"C:\Windows\explorer.exe".to_string(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
             PreviewWindowItem {
                 hwnd: HWND(11 as *mut _),
@@ -1484,6 +1697,7 @@ mod tests {
                 exe_path: r"C:\Steam\steam.exe".to_string(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
         ];
         let matched = match_windows_for_label("Проводник — 1 запущенное окно", windows);
@@ -1499,6 +1713,7 @@ mod tests {
             exe_path: r"C:\Windows\explorer.exe".to_string(),
             thumb_handle: 0,
             fit_rect: RECT::default(),
+            is_pinned: false,
         };
         let mut reg = WindowOrderRegistry::default();
         // EnumWindows returns front-to-back: W3 (newest/active), W2, W1 (oldest).
@@ -1534,6 +1749,7 @@ mod tests {
                 exe_path: String::new(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
             PreviewWindowItem {
                 hwnd: HWND(2 as *mut _),
@@ -1541,6 +1757,7 @@ mod tests {
                 exe_path: String::new(),
                 thumb_handle: 0,
                 fit_rect: RECT::default(),
+                is_pinned: false,
             },
         ];
         let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };

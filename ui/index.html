@@ -1765,6 +1765,17 @@
                 </div>
               </div>
             </div>
+            <div class="card">
+              <div class="card-title" data-i18n="win_actions_card_title"></div>
+              <div class="card-desc" data-i18n="win_actions_card_desc"></div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-label" data-i18n="win_actions_enable_label"></span>
+                  <span class="row-hint" data-i18n="win_actions_enable_hint"></span>
+                </div>
+                <label class="switch"><input type="checkbox" id="windowActionsEnabled" /><span class="switch-track"></span></label>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -2110,6 +2121,10 @@ const I18N = {
     min_tray_mode_label: 'Режим скрытия',
     min_tray_mode_hint: 'Полное скрытие убирает окно с панели и из Alt+Tab; второй режим оставляет окно в Alt+Tab',
     min_tray_off: 'Выкл', min_tray_hide: 'Полное скрытие', min_tray_alttab: 'Оставлять в Alt+Tab',
+    win_actions_card_title: 'Управление окнами',
+    win_actions_card_desc: 'Закрепление любого окна поверх всех с авто-восстановлением и перенос на другой монитор (в правом меню окна и кнопками на превью). В покое: 0% нагрузки',
+    win_actions_enable_label: 'Поверх всех окон и перенос между экранами',
+    win_actions_enable_hint: 'При выходе из TaskbarFlow закрепление автоматически снимается только с помеченных нами окон',
     mic_ctrl_label: 'Микрофон в окне звука', mic_ctrl_hint: 'Быстрый мьют, ползунок и живой индикатор голоса в окне звука и микшере',
     mic_mute_all_label: 'Глушить все микрофоны сразу', mic_mute_all_hint: 'Выключает сразу все подключённые микрофоны вместо только основного',
     bt_battery_label: 'Заряд Bluetooth-устройств', bt_battery_hint: 'Показывает заряд Bluetooth-наушников, мыши и стандартных беспроводных устройств',
@@ -2276,6 +2291,10 @@ const I18N = {
     min_tray_mode_label: 'Hide mode',
     min_tray_mode_hint: 'Full hide removes the window from both the taskbar and Alt+Tab; the alternate mode keeps it in Alt+Tab',
     min_tray_off: 'Off', min_tray_hide: 'Full hide', min_tray_alttab: 'Keep in Alt+Tab',
+    win_actions_card_title: 'Window Actions',
+    win_actions_card_desc: 'Reliable Always on Top pinning with auto-recovery and smart Move to another screen (in right-click menus and preview cards). Zero idle load',
+    win_actions_enable_label: 'Always on top & move between screens',
+    win_actions_enable_hint: 'Exiting TaskbarFlow cleanly unpins only windows pinned by us, leaving other apps untouched',
     mic_ctrl_label: 'Microphone in sound flyouts', mic_ctrl_hint: 'Quick mute, slider, and live voice level inside Volume and Mixer',
     mic_mute_all_label: 'Mute all microphones together', mic_mute_all_hint: 'Mutes every active microphone at once instead of only the default device',
     bt_battery_label: 'Bluetooth device battery', bt_battery_hint: 'Shows battery level for Bluetooth headphones, mice, and standard HID devices',
@@ -3932,6 +3951,7 @@ function hydrateControls() {
   setChk('miniMonShowNet', cfg.mini_monitor_show_net ?? true);
   setChk('miniMonShowCpu', cfg.mini_monitor_show_cpu ?? true);
   setChk('miniMonShowRam', cfg.mini_monitor_show_ram ?? true);
+  setChk('windowActionsEnabled', cfg.window_actions_enabled ?? true);
   setVal('flyoutRounding', cfg.flyout_rounding ?? 18);
   setVal('flyoutPreviewDelay', cfg.flyout_preview_delay_ms ?? 140);
 
@@ -4228,6 +4248,7 @@ function bindEvents() {
   bindCheck('flyoutPreviews', 'flyout_previews');
   bindCheck('middleClickMuteVolume', 'middle_click_mute_volume');
   bindCheck('middleClickClosePreview', 'middle_click_close_preview');
+  bindCheck('windowActionsEnabled', 'window_actions_enabled');
   document.querySelectorAll('#wheelModePills .fps-pill').forEach(btn => {
     btn.addEventListener('click', () => {
       if (!cfg) return;

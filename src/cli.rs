@@ -51,6 +51,11 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
             | "--hidden-windows"
             | "--minimize-window"
             | "--restore-hidden"
+            | "--pinned-windows"
+            | "--pin-window"
+            | "--unpin-window"
+            | "--toggle-pin"
+            | "--move-window"
     );
     if !is_cli {
         return None;
@@ -103,6 +108,11 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
         "--hidden-windows" => handle_hidden_windows_info(config_path, wants_json),
         "--minimize-window" => handle_minimize_window(args, wants_json),
         "--restore-hidden" => handle_restore_hidden(args, wants_json),
+        "--pinned-windows" => handle_pinned_windows_info(config_path, wants_json),
+        "--pin-window" => handle_pin_window_cmd(args, PinCliOp::Pin, wants_json),
+        "--unpin-window" => handle_pin_window_cmd(args, PinCliOp::Unpin, wants_json),
+        "--toggle-pin" => handle_pin_window_cmd(args, PinCliOp::Toggle, wants_json),
+        "--move-window" => handle_move_window_cmd(args, wants_json),
         _ => 0,
     };
 
@@ -142,6 +152,11 @@ HEADLESS / AI AUTOMATION COMMANDS (no mouse or screenshots needed):
   TaskbarFlow.exe --hidden-windows [--json]  List windows currently minimized into our ^ tray drawer
   TaskbarFlow.exe --minimize-window <hwnd>   Minimize a window handle into our ^ tray drawer via daemon
   TaskbarFlow.exe --restore-hidden [hwnd]    Restore one window or all minimized-to-tray windows
+  TaskbarFlow.exe --pinned-windows [--json]  List windows currently pinned Always on Top
+  TaskbarFlow.exe --pin-window <hwnd>        Pin a window Always on Top via daemon recovery guard
+  TaskbarFlow.exe --unpin-window <hwnd>      Unpin an Always on Top window
+  TaskbarFlow.exe --toggle-pin <hwnd>        Toggle Always on Top state for a window
+  TaskbarFlow.exe --move-window <hwnd> [N]   Move a window to next monitor or screen #N (DPI & maximized aware)
   TaskbarFlow.exe --version [--json]         Print TaskbarFlow version and cached OS info
   TaskbarFlow.exe --help                     Show this help message
 
@@ -425,6 +440,9 @@ pub fn config_schema() -> Vec<ConfigFieldSpec> {
             Some(vec!["off", "hide", "keep_alt_tab"]),
             "Minimize any window to ^ tray drawer: hide (full hide + 4-tier auto-recovery), keep_alt_tab (unlosable: stays in Alt+Tab), or off",
             "Сворачивание окон в шторку ^: hide (полное скрытие + 4-уровневый авто-возврат), keep_alt_tab (остаётся в Alt+Tab), или off"),
+        spec("window_actions_enabled", "bool", "window_actions", json!(d.window_actions_enabled), None, None, None,
+            "Enable Always on Top pinning (with zero-idle recovery guard) and Move to another monitor in menus & previews",
+            "Включить закрепление окон поверх всех (с авто-восстановлением) и перенос на другой монитор в меню и превью"),
         spec("mic_control_enabled", "bool", "mic_and_battery", json!(d.mic_control_enabled), None, None, None,
             "Show microphone mute, slider, and live voice meter in Volume & Mixer flyouts",
             "Показывать кнопку мьюта, ползунок и уровень микрофона в окне звука и микшере"),
@@ -884,6 +902,7 @@ pub fn apply_single_setting(cfg: &mut Config, key: &str, raw: &str) -> Result<()
             }
             cfg.minimize_to_tray_mode = v;
         }
+        "window_actions_enabled" => cfg.window_actions_enabled = parse_bool(raw)?,
         _ => {
             return Err(format!(
                 "unknown setting '{key}'. Run TaskbarFlow.exe --schema --json to list valid keys"
@@ -1212,6 +1231,156 @@ fn handle_restore_hidden(args: &[String], wants_json: bool) -> i32 {
     0
 }
 
+#[derive(Clone, Copy)]
+enum PinCliOp {
+    Pin,
+    Unpin,
+    Toggle,
+}
+
+fn handle_pinned_windows_info(config_path: &Path, wants_json: bool) -> i32 {
+    let cfg = Config::load_or_default(config_path);
+    let windows = crate::window_actions::list_pinned_windows();
+    let monitors = crate::window_actions::list_monitors();
+    if wants_json {
+        print_json(&json!({
+            "ok": true,
+            "enabled": cfg.window_actions_enabled,
+            "count": windows.len(),
+            "windows": windows,
+            "monitors": monitors,
+        }));
+    } else {
+        println!(
+            "Window Actions: enabled={}, pinned={}, monitors={}",
+            cfg.window_actions_enabled,
+            windows.len(),
+            monitors.len()
+        );
+        for w in &windows {
+            println!(
+                "  hwnd={} pid={} topmost={} title={}",
+                w.hwnd, w.owner_pid, w.is_topmost_now, w.title
+            );
+        }
+    }
+    0
+}
+
+fn handle_pin_window_cmd(args: &[String], op: PinCliOp, wants_json: bool) -> i32 {
+    let usage = match op {
+        PinCliOp::Pin => "Usage: TaskbarFlow.exe --pin-window <hwnd>",
+        PinCliOp::Unpin => "Usage: TaskbarFlow.exe --unpin-window <hwnd>",
+        PinCliOp::Toggle => "Usage: TaskbarFlow.exe --toggle-pin <hwnd>",
+    };
+    let Some(raw) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let hwnd = match parse_hwnd_arg(raw) {
+        Ok(h) if h != 0 => h,
+        Ok(_) => {
+            eprintln!("HWND must be non-zero");
+            return 2;
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let req = match op {
+        PinCliOp::Pin => ipc_tray::IpcRequest::PinWindow { hwnd },
+        PinCliOp::Unpin => ipc_tray::IpcRequest::UnpinWindow { hwnd },
+        PinCliOp::Toggle => ipc_tray::IpcRequest::TogglePinWindow { hwnd },
+    };
+    let sent = ipc_tray::send_ipc(&req);
+    if sent {
+        // Give async SetWindowPos a brief moment to settle before inspecting live state.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let pinned_now = crate::window_actions::is_window_pinned(hwnd);
+        if wants_json {
+            print_json(&json!({
+                "ok": true,
+                "via": "daemon",
+                "hwnd": hwnd,
+                "pinned": pinned_now,
+            }));
+        } else {
+            println!("HWND {hwnd}: pinned={pinned_now} (via daemon)");
+        }
+        return 0;
+    }
+    // Fallback when daemon is stopped: allow direct unpin/pin for scripts.
+    let res = match op {
+        PinCliOp::Pin => crate::window_actions::pin_window(hwnd),
+        PinCliOp::Unpin => crate::window_actions::unpin_window(hwnd),
+        PinCliOp::Toggle => crate::window_actions::toggle_pin_window(hwnd),
+    };
+    if wants_json {
+        print_json(&json!({
+            "ok": matches!(res.outcome, crate::window_actions::PinOutcome::Pinned | crate::window_actions::PinOutcome::Unpinned),
+            "via": "direct",
+            "result": res,
+        }));
+    } else {
+        println!("HWND {}: {:?} (direct)", res.hwnd, res.outcome);
+    }
+    if matches!(
+        res.outcome,
+        crate::window_actions::PinOutcome::Pinned | crate::window_actions::PinOutcome::Unpinned
+    ) {
+        0
+    } else {
+        1
+    }
+}
+
+fn handle_move_window_cmd(args: &[String], wants_json: bool) -> i32 {
+    let pos_args: Vec<&str> = args
+        .iter()
+        .skip(1)
+        .filter(|a| !a.starts_with("--"))
+        .map(String::as_str)
+        .collect();
+    let Some(&raw_hwnd) = pos_args.first() else {
+        eprintln!("Usage: TaskbarFlow.exe --move-window <hwnd> [next|<monitor_index>]");
+        return 2;
+    };
+    let hwnd = match parse_hwnd_arg(raw_hwnd) {
+        Ok(h) if h != 0 => h,
+        Ok(_) => {
+            eprintln!("HWND must be non-zero");
+            return 2;
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let dest = match pos_args.get(1).copied() {
+        None | Some("next") => crate::window_actions::MoveDestination::Next,
+        Some(spec) => match spec.parse::<usize>() {
+            Ok(idx) if idx >= 1 => crate::window_actions::MoveDestination::MonitorIndex(idx),
+            _ => {
+                eprintln!("Invalid monitor target '{spec}'. Expected 'next' or 1-based screen index");
+                return 2;
+            }
+        },
+    };
+    let res = crate::window_actions::move_window_to_monitor(hwnd, dest);
+    if wants_json {
+        print_json(&res);
+    } else if res.ok {
+        println!(
+            "Moved HWND {} from screen {} to screen {} ({})",
+            res.hwnd, res.from_monitor, res.to_monitor, res.to_name
+        );
+    } else {
+        eprintln!("Failed to move HWND {}: {}", res.hwnd, res.reason);
+    }
+    if res.ok { 0 } else { 1 }
+}
+
 fn parse_u8_range(raw: &str, min: u8, max: u8) -> Result<u8, String> {
     let v: u8 = raw
         .parse()
@@ -1347,6 +1516,12 @@ mod tests {
         apply_single_setting(&mut cfg, "minimize_to_tray_mode", "off").unwrap();
         assert_eq!(cfg.minimize_to_tray_mode, "off");
         assert!(apply_single_setting(&mut cfg, "minimize_to_tray_mode", "magic").is_err());
+
+        apply_single_setting(&mut cfg, "window_actions_enabled", "false").unwrap();
+        assert!(!cfg.window_actions_enabled);
+        apply_single_setting(&mut cfg, "window_actions_enabled", "true").unwrap();
+        assert!(cfg.window_actions_enabled);
+        assert!(apply_single_setting(&mut cfg, "window_actions_enabled", "maybe").is_err());
 
         apply_single_setting(&mut cfg, "skip_resolutions", "1920, 2560").unwrap();
         assert_eq!(cfg.skip_resolutions, vec![1920, 2560]);

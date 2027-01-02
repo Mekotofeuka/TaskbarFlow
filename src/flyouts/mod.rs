@@ -1261,18 +1261,18 @@ fn run_rects_sync_thread(shared: Arc<SharedFlyoutState>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let mut last_full = Instant::now() - Duration::from_secs(20);
+    let mut last_full: Option<Instant> = None;
     while !shared.shutdown_requested.load(Ordering::Acquire) {
         if !shared.session_locked.load(Ordering::Acquire) {
             previews::pulse_thumbnail_heartbeat();
             tray_overflow::pulse_overflow_heartbeat();
             let dirty = shared.rects_dirty.swap(false, Ordering::AcqRel);
-            if dirty || last_full.elapsed() >= Duration::from_secs(15) {
+            if dirty || last_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
                 if let Some(pid) = win32_api::find_explorer_pid() {
                     shared.explorer_pid.store(pid, Ordering::Release);
                 }
                 refresh_hit_rects(&shared);
-                last_full = Instant::now();
+                last_full = Some(Instant::now());
             }
         }
         if shared.shutdown_requested.load(Ordering::Acquire) {
@@ -1577,24 +1577,24 @@ struct UiThreadState {
     preview_pinned_until: Option<Instant>,
     preview_click_pinned: bool,
     preview_leave_since: Option<Instant>,
-    last_preview_closed: Instant,
-    last_preview_switch: Instant,
+    last_preview_closed: Option<Instant>,
+    last_preview_switch: Option<Instant>,
     last_hover_pt: POINT,
     was_on_taskbar_icons: bool,
     any_mouse_btn_was_down: bool,
     last_buttons_gen: u64,
-    last_buttons_refresh_req: Instant,
+    last_buttons_refresh_req: Option<Instant>,
     hover_candidate: Option<(String, RECT, Instant)>,
     switch_candidate: Option<(String, RECT, Instant)>,
     tray_hover_candidate: Option<(String, RECT, Instant)>,
-    last_open_tick: Instant,
+    last_open_tick: Option<Instant>,
     last_closed: Option<(FlyoutKind, RECT, Instant)>,
     last_live_bg: Instant,
     prev_foreground: HWND,
     promoted_taskbar: Option<HWND>,
     promoted_tray_was_topmost: bool,
     unmarked_fullscreen: Vec<HWND>,
-    last_tray_guard: Instant,
+    last_tray_guard: Option<Instant>,
     focus_retry_pending: bool,
     caret_timer_active: bool,
     start_icons_prewarmed: bool,
@@ -1602,7 +1602,7 @@ struct UiThreadState {
     preview_tracking_mouse: bool,
     idle_since: Option<Instant>,
     idle_trimmed: bool,
-    last_reminder_check: Instant,
+    last_reminder_check: Option<Instant>,
     registered_mic_hotkey: Option<String>,
     mic_toast_hwnd: HWND,
     mic_toast_renderer: Option<FlyoutRenderer>,
@@ -1832,7 +1832,6 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
     shared.preview_hwnd.store(preview_hwnd.0 as isize, Ordering::Release);
     renderer.set_icon_notify_hwnd(flyout_hwnd);
 
-    let past = Instant::now() - Duration::from_secs(5);
     let st = Box::new(UiThreadState {
         shared: Arc::clone(&shared),
         renderer,
@@ -1859,24 +1858,24 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         preview_pinned_until: None,
         preview_click_pinned: false,
         preview_leave_since: None,
-        last_preview_closed: past,
-        last_preview_switch: past,
+        last_preview_closed: None,
+        last_preview_switch: None,
         last_hover_pt: POINT { x: i32::MIN, y: i32::MIN },
         was_on_taskbar_icons: false,
         any_mouse_btn_was_down: false,
         last_buttons_gen: 0,
-        last_buttons_refresh_req: past,
+        last_buttons_refresh_req: None,
         hover_candidate: None,
         switch_candidate: None,
         tray_hover_candidate: None,
-        last_open_tick: past,
+        last_open_tick: None,
         last_closed: None,
         last_live_bg: Instant::now(),
         prev_foreground: HWND::default(),
         promoted_taskbar: None,
         promoted_tray_was_topmost: false,
         unmarked_fullscreen: Vec::new(),
-        last_tray_guard: past,
+        last_tray_guard: None,
         focus_retry_pending: false,
         caret_timer_active: false,
         start_icons_prewarmed: false,
@@ -1884,7 +1883,7 @@ fn run_flyout_ui_thread(shared: Arc<SharedFlyoutState>) {
         preview_tracking_mouse: false,
         idle_since: Some(Instant::now()),
         idle_trimmed: false,
-        last_reminder_check: past,
+        last_reminder_check: None,
         registered_mic_hotkey: None,
         mic_toast_hwnd: HWND::default(),
         mic_toast_renderer: None,
@@ -2507,7 +2506,7 @@ impl UiThreadState {
         // clicking the same icon on another monitor transfers the flyout there instead of closing.
         if self.active.kind() == Some(kind)
             && same_monitor
-            && self.last_open_tick.elapsed() > Duration::from_millis(120)
+            && self.last_open_tick.is_none_or(|t| t.elapsed() > Duration::from_millis(120))
         {
             let mut close_ops = self.close_flyout();
             if kind == FlyoutKind::StartMenu && !self.prev_foreground.is_invalid() {
@@ -2580,7 +2579,7 @@ impl UiThreadState {
             self.try_await_initial_backdrop(Duration::from_millis(28));
         }
         self.anim_start = Some(Instant::now());
-        self.last_open_tick = Instant::now();
+        self.last_open_tick = Some(Instant::now());
         self.last_live_bg = Instant::now();
         self.idle_since = None;
         self.idle_trimmed = false;
@@ -2603,7 +2602,7 @@ impl UiThreadState {
         let target_tray = win32_api::find_taskbar_for_point(cx, cy);
         self.promoted_taskbar = target_tray;
         self.promoted_tray_was_topmost = target_tray.is_some_and(win32_api::is_window_topmost);
-        self.last_tray_guard = Instant::now() - Duration::from_millis(50);
+        self.last_tray_guard = None;
         if let Some(tray) = target_tray {
             let fs_hwnds = win32_api::find_fullscreen_windows_on_monitor(tray);
             for &h in &fs_hwnds {
@@ -2687,7 +2686,7 @@ impl UiThreadState {
         self.request_backdrop(SLOT_FLYOUT, true);
         self.try_await_initial_backdrop(Duration::from_millis(28));
         self.anim_start = Some(Instant::now());
-        self.last_open_tick = Instant::now();
+        self.last_open_tick = Some(Instant::now());
         self.last_live_bg = Instant::now();
         self.idle_since = None;
         self.idle_trimmed = false;
@@ -3021,7 +3020,9 @@ impl UiThreadState {
         let Some(tray) = self.promoted_taskbar else {
             return;
         };
-        if !win32_api::is_valid_window(tray) || self.last_tray_guard.elapsed() < Duration::from_millis(40) {
+        if !win32_api::is_valid_window(tray)
+            || self.last_tray_guard.is_some_and(|t| t.elapsed() < Duration::from_millis(40))
+        {
             return;
         }
         let is_topmost = win32_api::is_window_topmost(tray);
@@ -3036,7 +3037,7 @@ impl UiThreadState {
             return;
         }
         self.promoted_tray_was_topmost = false;
-        self.last_tray_guard = Instant::now();
+        self.last_tray_guard = Some(Instant::now());
         let fs_hwnds = win32_api::find_fullscreen_windows_on_monitor(tray);
         for &h in &fs_hwnds {
             if !self.unmarked_fullscreen.contains(&h) {
@@ -3062,7 +3063,9 @@ impl UiThreadState {
                 self.active_rect.top + slide,
                 alpha,
             );
-            if self.focus_retry_pending && self.last_open_tick.elapsed() >= Duration::from_millis(55) {
+            if self.focus_retry_pending
+                && self.last_open_tick.is_none_or(|t| t.elapsed() >= Duration::from_millis(55))
+            {
                 self.focus_retry_pending = false;
                 if unsafe { GetForegroundWindow() } != self.flyout_hwnd {
                     ops.focus_hwnd = Some(self.flyout_hwnd);
@@ -3464,7 +3467,7 @@ impl UiThreadState {
         self.shared.preview_b.store(rect.bottom, Ordering::Release);
         self.shared.preview_visible.store(true, Ordering::Release);
         self.preview_leave_since = None;
-        self.last_preview_switch = Instant::now();
+        self.last_preview_switch = Some(Instant::now());
         ops.hide_explorer_tooltips_pid = self.shared.explorer_pid.load(Ordering::Acquire);
 
         // Zero-flash staging: UpdateLayeredWindow resizes & paints host surface BEFORE thumbnails become visible.
@@ -3549,7 +3552,7 @@ impl UiThreadState {
         if !self.shared.preview_visible.swap(false, Ordering::AcqRel) {
             return ops;
         }
-        self.last_preview_closed = Instant::now();
+        self.last_preview_closed = Some(Instant::now());
         self.preview_tracking_mouse = false;
         self.preview.unregister_all();
         self.preview.items.clear();
@@ -3757,10 +3760,10 @@ impl UiThreadState {
     }
 
     fn maybe_check_due_reminders(&mut self) {
-        if self.last_reminder_check.elapsed() < REMINDER_CHECK_INTERVAL {
+        if self.last_reminder_check.is_some_and(|t| t.elapsed() < REMINDER_CHECK_INTERVAL) {
             return;
         }
-        self.last_reminder_check = Instant::now();
+        self.last_reminder_check = Some(Instant::now());
         let ru = self.cfg().ui_lang == "ru";
         for (title, body) in clock::check_due_reminders(ru) {
             crate::ipc_tray::show_tray_notification(&title, &body);
@@ -3962,7 +3965,7 @@ impl UiThreadState {
                     let settled = match &self.switch_candidate {
                         Some((prev, _, since)) if prev == &lbl => {
                             since.elapsed() >= PREVIEW_SWITCH_SETTLE
-                                && self.last_preview_switch.elapsed() >= PREVIEW_SWITCH_DEBOUNCE
+                                && self.last_preview_switch.is_none_or(|t| t.elapsed() >= PREVIEW_SWITCH_DEBOUNCE)
                         }
                         _ => {
                             self.switch_candidate = Some((lbl.clone(), r, Instant::now()));
@@ -4010,7 +4013,7 @@ impl UiThreadState {
         }
 
         // Brief cooldown after closing prevents immediate re-open oscillation on the exact same pixel.
-        if self.last_preview_closed.elapsed() < PREVIEW_CLOSE_COOLDOWN {
+        if self.last_preview_closed.is_some_and(|t| t.elapsed() < PREVIEW_CLOSE_COOLDOWN) {
             return DeferredWinOps::default();
         }
 
@@ -4076,8 +4079,11 @@ impl UiThreadState {
             if are_overflow_enabled(&self.shared) {
                 tray_overflow::set_native_overflow_cloaked(true);
             }
-            if self.last_buttons_refresh_req.elapsed() >= Duration::from_millis(400) {
-                self.last_buttons_refresh_req = Instant::now();
+            if self
+                .last_buttons_refresh_req
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
+            {
+                self.last_buttons_refresh_req = Some(Instant::now());
                 self.shared.request_rects_refresh();
             }
         }
@@ -4104,8 +4110,12 @@ impl UiThreadState {
 
         let Some((lbl, rect)) = self.hit_cached_taskbar_button(pt) else {
             self.hover_candidate = None;
-            if moved && self.last_buttons_refresh_req.elapsed() >= Duration::from_millis(500) {
-                self.last_buttons_refresh_req = Instant::now();
+            if moved
+                && self
+                    .last_buttons_refresh_req
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+            {
+                self.last_buttons_refresh_req = Some(Instant::now());
                 self.shared.request_rects_refresh();
             }
             return DeferredWinOps::default();
@@ -4714,7 +4724,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                     if matches!(st.active, ActiveFlyout::TrayOverflow(_)) {
                         return DeferredWinOps::default();
                     }
-                    if st.last_open_tick.elapsed() > Duration::from_millis(260) {
+                    if st.last_open_tick.is_none_or(|t| t.elapsed() > Duration::from_millis(260)) {
                         st.close_flyout()
                     } else {
                         DeferredWinOps::default()

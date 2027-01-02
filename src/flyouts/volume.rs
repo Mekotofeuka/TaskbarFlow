@@ -1209,8 +1209,24 @@ thread_local! {
 
 fn invalidate_audio_cache() {
     AUDIO_CACHE.with(|c| {
-        *c.borrow_mut() = None;
+        if let Ok(mut slot) = c.try_borrow_mut() {
+            *slot = None;
+        }
     });
+}
+
+fn cache_audio_endpoint(ep: IAudioEndpointVolume) {
+    AUDIO_CACHE.with(|c| {
+        if let Ok(mut slot) = c.try_borrow_mut() {
+            *slot = Some(CachedAudioHandles { endpoint: ep });
+        }
+    });
+}
+
+/// Clones the cached COM pointer and releases the `RefCell` borrow BEFORE any STA COM call
+/// (COM calls on STA threads can pump re-entrant Win32 messages).
+fn cached_audio_endpoint() -> Option<IAudioEndpointVolume> {
+    AUDIO_CACHE.with(|c| c.try_borrow().ok()?.as_ref().map(|h| h.endpoint.clone()))
 }
 
 fn query_audio_state() -> (f32, bool, Vec<AudioDevice>) {
@@ -1239,9 +1255,7 @@ fn query_audio_state() -> (f32, bool, Vec<AudioDevice>) {
                 })
                 .unwrap_or((0.5, false));
             if let Some(ep) = ep_opt {
-                AUDIO_CACHE.with(|c| {
-                    *c.borrow_mut() = Some(CachedAudioHandles { endpoint: ep });
-                });
+                cache_audio_endpoint(ep);
             } else {
                 invalidate_audio_cache();
             }
@@ -1392,18 +1406,12 @@ pub(crate) fn snap_volume_and_mute(raw: f32) -> (f32, bool) {
 
 pub(crate) fn set_master_volume_and_mute(v: f32, mute: Option<bool>) {
     let clamped = v.clamp(0.0, 1.0);
-    let cached_ok = AUDIO_CACHE.with(|c| {
-        let borrow = c.borrow();
-        let Some(h) = borrow.as_ref() else {
-            return false;
-        };
-        unsafe {
-            let mut ok = h.endpoint.SetMasterVolumeLevelScalar(clamped, &VOLUME_EVENT_CTX).is_ok();
-            if let Some(m) = mute {
-                ok &= h.endpoint.SetMute(m, &VOLUME_EVENT_CTX).is_ok();
-            }
-            ok
+    let cached_ok = cached_audio_endpoint().is_some_and(|ep| unsafe {
+        let mut ok = ep.SetMasterVolumeLevelScalar(clamped, &VOLUME_EVENT_CTX).is_ok();
+        if let Some(m) = mute {
+            ok &= ep.SetMute(m, &VOLUME_EVENT_CTX).is_ok();
         }
+        ok
     });
     if cached_ok {
         return;
@@ -1425,14 +1433,10 @@ pub(crate) fn set_master_volume_and_mute(v: f32, mute: Option<bool>) {
 }
 
 pub(crate) fn read_master_volume_and_mute() -> Option<(f32, bool)> {
-    let cached = AUDIO_CACHE.with(|c| {
-        let borrow = c.borrow();
-        let h = borrow.as_ref()?;
-        unsafe {
-            let v = h.endpoint.GetMasterVolumeLevelScalar().ok()?;
-            let m = h.endpoint.GetMute().ok()?.as_bool();
-            Some((v, m))
-        }
+    let cached = cached_audio_endpoint().and_then(|ep| unsafe {
+        let v = ep.GetMasterVolumeLevelScalar().ok()?;
+        let m = ep.GetMute().ok()?.as_bool();
+        Some((v, m))
     });
     if cached.is_some() {
         return cached;
@@ -1448,21 +1452,14 @@ pub(crate) fn read_master_volume_and_mute() -> Option<(f32, bool)> {
         let ep = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
         let v = ep.GetMasterVolumeLevelScalar().ok()?;
         let m = ep.GetMute().ok()?.as_bool();
-        AUDIO_CACHE.with(|c| {
-            *c.borrow_mut() = Some(CachedAudioHandles { endpoint: ep });
-        });
+        cache_audio_endpoint(ep);
         Some((v, m))
     }
 }
 
 pub(crate) fn set_master_mute(muted: bool) {
-    let cached_ok = AUDIO_CACHE.with(|c| {
-        let borrow = c.borrow();
-        let Some(h) = borrow.as_ref() else {
-            return false;
-        };
-        unsafe { h.endpoint.SetMute(muted, &VOLUME_EVENT_CTX).is_ok() }
-    });
+    let cached_ok = cached_audio_endpoint()
+        .is_some_and(|ep| unsafe { ep.SetMute(muted, &VOLUME_EVENT_CTX).is_ok() });
     if cached_ok {
         return;
     }

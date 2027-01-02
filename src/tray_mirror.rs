@@ -467,7 +467,7 @@ fn unhook_all(hooks: [HWINEVENTHOOK; 2]) {
 }
 
 fn disarm_popup_watch() {
-    if let Some(pw) = POPUP_WATCH.with(|w| w.borrow_mut().take()) {
+    if let Some(pw) = POPUP_WATCH.with(|w| w.try_borrow_mut().ok().and_then(|mut slot| slot.take())) {
         unhook_all(pw.hooks);
     }
 }
@@ -500,13 +500,21 @@ fn arm_popup_watch(shared: &Arc<SharedMirrorState>, popup: u64) {
     .map(|(min, max)| unsafe {
         SetWinEventHook(min, max, None, Some(popup_watch_proc), pid, 0, WINEVENT_OUTOFCONTEXT)
     });
-    POPUP_WATCH.with(|w| {
-        *w.borrow_mut() = Some(PopupWatch {
-            hooks,
-            popup,
-            shared: Arc::clone(shared),
-        });
+    let stored = POPUP_WATCH.with(|w| {
+        if let Ok(mut slot) = w.try_borrow_mut() {
+            *slot = Some(PopupWatch {
+                hooks,
+                popup,
+                shared: Arc::clone(shared),
+            });
+            true
+        } else {
+            false
+        }
     });
+    if !stored {
+        unhook_all(hooks);
+    }
 }
 
 unsafe extern "system" fn popup_watch_proc(
@@ -523,7 +531,7 @@ unsafe extern "system" fn popup_watch_proc(
     }
     let id = win32_api::hwnd_to_u64(hwnd);
     let fired = POPUP_WATCH.with(|w| {
-        let mut slot = w.borrow_mut();
+        let mut slot = w.try_borrow_mut().ok()?;
         if slot.as_ref().is_some_and(|pw| pw.popup == id) {
             slot.take()
         } else {

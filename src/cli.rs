@@ -13,6 +13,30 @@ use windows::Win32::System::Console::{
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn write_line_safe(w: &mut dyn Write, args: std::fmt::Arguments<'_>) {
+    let _ = w.write_fmt(args).and_then(|()| w.write_all(b"\n"));
+}
+
+/// Pipe-safe `println!`: ignores closed-pipe errors (Windows 109/232) instead of panicking.
+macro_rules! println {
+    () => {{
+        write_line_safe(&mut std::io::stdout().lock(), format_args!(""));
+    }};
+    ($($arg:tt)*) => {{
+        write_line_safe(&mut std::io::stdout().lock(), format_args!($($arg)*));
+    }};
+}
+
+/// Pipe-safe `eprintln!`: ignores closed-pipe errors (Windows 109/232) instead of panicking.
+macro_rules! eprintln {
+    () => {{
+        write_line_safe(&mut std::io::stderr().lock(), format_args!(""));
+    }};
+    ($($arg:tt)*) => {{
+        write_line_safe(&mut std::io::stderr().lock(), format_args!($($arg)*));
+    }};
+}
+
 /// Attaches to the parent console only when stdout is NOT already redirected to a pipe/file/console.
 /// Keeps piped output (`$(...)`, `> out.json`, agent tool capture) 100% intact for windows-subsystem binaries.
 pub fn attach_console_if_needed() {
@@ -1532,5 +1556,21 @@ mod tests {
         assert!(apply_single_setting(&mut cfg, "primary_opacity", "5").is_err());
         assert!(apply_single_setting(&mut cfg, "ui_theme", "rainbow").is_err());
         assert!(apply_single_setting(&mut cfg, "unknown_key", "1").is_err());
+    }
+
+    #[test]
+    fn write_line_safe_ignores_closed_pipe_errors() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(109))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::from_raw_os_error(232))
+            }
+        }
+
+        let mut w = BrokenPipeWriter;
+        write_line_safe(&mut w, format_args!("status={}", "ok"));
     }
 }

@@ -25,9 +25,12 @@ use config::Config;
 use ipc_tray::IpcRequest;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+
+static IS_DAEMON_PROCESS: AtomicBool = AtomicBool::new(false);
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -42,10 +45,14 @@ fn install_panic_hook() {
                 let _ = writeln!(f, "[pid={}] panic: {info}", std::process::id());
             }
         }
-        flyouts::emergency_unhook_all();
-        let _ = window_actions::unpin_all_owned();
-        tray_minimize::emergency_restore_all_from_shm();
-        win32_api::emergency_restore_taskbars();
+        // Only the daemon process owns hooks/pinned windows/taskbar styling; CLI and UI
+        // helpers must never disrupt a running daemon if they panic.
+        if IS_DAEMON_PROCESS.load(Ordering::Acquire) {
+            flyouts::emergency_unhook_all();
+            let _ = window_actions::unpin_all_owned();
+            tray_minimize::emergency_restore_all_from_shm();
+            win32_api::emergency_restore_taskbars();
+        }
     }));
 }
 
@@ -108,10 +115,12 @@ fn main() {
     let os_profile = os_compat::OsProfile::load_or_detect(&config_path, false);
 
     if daemon_only {
+        IS_DAEMON_PROCESS.store(true, Ordering::Release);
         let _ = ipc_tray::run_daemon(cfg, config_path, os_profile, false);
     } else if ipc_tray::find_daemon_hwnd().is_some() {
         let _ = ui::run_ui(config_path);
     } else {
+        IS_DAEMON_PROCESS.store(true, Ordering::Release);
         let _ = ipc_tray::run_daemon(cfg, config_path, os_profile, true);
     }
 }

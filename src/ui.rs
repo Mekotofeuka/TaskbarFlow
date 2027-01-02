@@ -222,8 +222,13 @@ pub fn run_ui(config_path: PathBuf) -> anyhow::Result<()> {
     });
 
     let mut revealed = false;
+    let mut exiting = false;
 
     event_loop.run(move |event, _, control_flow| {
+        if exiting || matches!(event, Event::LoopDestroyed) {
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
         *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {}
@@ -232,6 +237,7 @@ pub fn run_ui(config_path: PathBuf) -> anyhow::Result<()> {
                 ..
             } => {
                 display_mgr::revert_pending_if_any();
+                exiting = true;
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
@@ -312,6 +318,7 @@ pub fn run_ui(config_path: PathBuf) -> anyhow::Result<()> {
                     }
                     UiMessage::CloseWindow => {
                         display_mgr::revert_pending_if_any();
+                        exiting = true;
                         *control_flow = ControlFlow::Exit;
                     }
                     UiMessage::Ready => {
@@ -372,6 +379,7 @@ pub fn run_ui(config_path: PathBuf) -> anyhow::Result<()> {
                     UiMessage::StopDaemon => {
                         display_mgr::revert_pending_if_any();
                         let _ = ipc_tray::send_ipc(&IpcRequest::StopDaemon);
+                        exiting = true;
                         *control_flow = ControlFlow::Exit;
                     }
                     UiMessage::StopLegacyTaskbarX => {

@@ -885,7 +885,7 @@ struct StripWindow {
     hovered: bool,
     visible: bool,
     is_light_backdrop: bool,
-    last_luma_sample: Instant,
+    last_luma_sample: Option<Instant>,
 }
 
 impl Drop for StripWindow {
@@ -1784,10 +1784,10 @@ impl WorkerState {
 
 impl StripWindow {
     fn refresh_backdrop_luma(&mut self, cfg: &Config, force: bool) {
-        if !force && self.last_luma_sample.elapsed() < Duration::from_secs(3) {
+        if !force && self.last_luma_sample.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
             return;
         }
-        self.last_luma_sample = Instant::now();
+        self.last_luma_sample = Some(Instant::now());
         self.is_light_backdrop = match cfg.taskbar_style {
             TaskbarStyleMode::LiquidGlass
             | TaskbarStyleMode::Transparent
@@ -2059,7 +2059,7 @@ fn create_strip_window(cmd_hwnd: HWND, target: MiniMonitorTarget) -> Option<Stri
         hovered: false,
         visible: false,
         is_light_backdrop: false,
-        last_luma_sample: Instant::now() - Duration::from_secs(10),
+        last_luma_sample: None,
     })
 }
 

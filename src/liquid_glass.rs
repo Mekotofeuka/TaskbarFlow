@@ -172,11 +172,11 @@ struct BackdropOverlay {
     wp_static_streak: u8,
     wp_black_streak: u8,
     wp_strip_hash: u64,
-    last_wp_capture: Instant,
+    last_wp_capture: Option<Instant>,
 
     // Cached overlapping-window signature & capture timestamps to avoid 400ms full-window PrintWindow readbacks.
     last_overlap_sig: Vec<(u64, RECT, RECT)>,
-    last_overlap_capture: Instant,
+    last_overlap_capture: Option<Instant>,
     overlap_valid: bool,
 
     src_buf: Vec<u8>,
@@ -417,9 +417,9 @@ impl LiquidGlassManager {
                 wp_static_streak: 0,
                 wp_black_streak: 0,
                 wp_strip_hash: 0,
-                last_wp_capture: Instant::now() - Duration::from_secs(10),
+                last_wp_capture: None,
                 last_overlap_sig: Vec::new(),
-                last_overlap_capture: Instant::now() - Duration::from_secs(10),
+                last_overlap_capture: None,
                 overlap_valid: false,
                 src_buf: Vec::new(),
                 tmp_buf: Vec::new(),
@@ -896,7 +896,9 @@ fn compose_backdrop_strip(
         .collect();
     let overlap_ext: Vec<RECT> = overlapping.iter().map(|(_, _, ext)| *ext).collect();
     let fully_occluded = is_rect_fully_covered(tray_rect, &overlap_ext);
-    let overlap_elapsed = ov.last_overlap_capture.elapsed();
+    let overlap_elapsed = ov
+        .last_overlap_capture
+        .map_or(Duration::MAX, |t| t.elapsed());
     let need_overlap_capture = should_recapture_overlap(
         &ov.last_overlap_sig,
         &cur_sig,
@@ -913,7 +915,7 @@ fn compose_backdrop_strip(
         let &(whwnd, wrect, erect) = &overlapping[0];
         if capture_window_slice(whwnd, wrect, erect, tray_rect, &mut ov.src_buf) {
             ov.last_overlap_sig = cur_sig;
-            ov.last_overlap_capture = Instant::now();
+            ov.last_overlap_capture = Some(Instant::now());
             ov.overlap_valid = true;
             return true;
         }
@@ -930,7 +932,8 @@ fn compose_backdrop_strip(
             false
         } else if glass_fps >= 5 {
             let hz = if on_battery { glass_fps.min(15) } else { glass_fps };
-            ov.last_wp_capture.elapsed() >= Duration::from_millis((1000 / u64::from(hz)).max(4))
+            ov.last_wp_capture
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis((1000 / u64::from(hz)).max(4)))
         } else {
             let active_interval = if on_battery {
                 LIVE_ECO_INTERVAL_BAT
@@ -942,7 +945,7 @@ fn compose_backdrop_strip(
             } else {
                 LIVE_IDLE_PROBE_INTERVAL
             };
-            ov.last_wp_capture.elapsed() >= min_interval
+            ov.last_wp_capture.is_none_or(|t| t.elapsed() >= min_interval)
         };
         if should_capture {
             let ok = capture_window_slice(
@@ -952,7 +955,7 @@ fn compose_backdrop_strip(
                 tray_rect,
                 &mut ov.wp_strip_buf,
             );
-            ov.last_wp_capture = Instant::now();
+            ov.last_wp_capture = Some(Instant::now());
             if ok {
                 ov.wp_black_streak = 0;
                 let h = fast_hash_pixels(&ov.wp_strip_buf);
@@ -1024,7 +1027,7 @@ fn compose_backdrop_strip(
         let _ = capture_window_slice(whwnd, wrect, erect, tray_rect, &mut ov.src_buf);
     }
     ov.last_overlap_sig = cur_sig;
-    ov.last_overlap_capture = Instant::now();
+    ov.last_overlap_capture = Some(Instant::now());
     ov.overlap_valid = true;
     true
 }

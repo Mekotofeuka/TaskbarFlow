@@ -88,13 +88,13 @@ struct TaskbarState {
     last_effective_style: TaskbarStyleMode,
     last_target_opacity: u8,
     last_applied_style: Option<(TaskbarStyleMode, crate::config::RgbaColor)>,
-    last_style_reassert: Instant,
+    last_style_reassert: Option<Instant>,
     composition_synced: bool,
     last_opacity: Option<u8>,
     last_region_sig: Option<RegionSig>,
     region_initialized: bool,
-    last_region_anim_push: Instant,
-    last_glass_anim_push: Instant,
+    last_region_anim_push: Option<Instant>,
+    last_glass_anim_push: Option<Instant>,
     last_hide_start: Option<bool>,
     last_hide_tray: Option<bool>,
     has_maximized: bool,
@@ -197,10 +197,10 @@ fn run_engine(
     let mut modules = ModuleRuntime::new(&cfg, &engine_tx);
     let mut cached_autostart = crate::scheduler::query_status();
     let mut cached_legacy_running = win32_api::is_legacy_taskbarx_running();
-    let mut last_enum_check = Instant::now() - Duration::from_secs(20);
+    let mut last_enum_check: Option<Instant> = None;
     let mut last_full_sync = Instant::now();
-    let mut last_telemetry_push = Instant::now() - Duration::from_secs(10);
-    let mut last_style_refresh = Instant::now() - Duration::from_secs(10);
+    let mut last_telemetry_push: Option<Instant> = None;
+    let mut last_style_refresh: Option<Instant> = None;
     let mut last_legacy_check = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut last_policy_sig: Vec<(u64, TaskbarStyleMode, crate::config::RgbaColor)> = Vec::new();
@@ -383,14 +383,18 @@ fn run_engine(
         let any_dead = taskbars
             .values()
             .any(|t| !win32_api::is_valid_window(t.tray_hwnd) || !win32_api::is_valid_window(t.tasklist_hwnd));
-        if need_reenum || any_dead || taskbars.is_empty() || last_enum_check.elapsed() >= Duration::from_secs(15) {
+        if need_reenum
+            || any_dead
+            || taskbars.is_empty()
+            || last_enum_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+        {
             discover_taskbars(&mut taskbars);
             let live_ids: Vec<u64> = taskbars.keys().copied().collect();
             modules.glass.retain_live(&live_ids);
             if need_reenum {
                 modules.glass.invalidate_wallpaper();
             }
-            last_enum_check = Instant::now();
+            last_enum_check = Some(Instant::now());
             force_style = true;
             need_sync = true;
         }
@@ -406,9 +410,9 @@ fn run_engine(
         } else {
             Duration::from_secs(1)
         };
-        if any_styled && last_style_refresh.elapsed() >= refresh_interval {
+        if any_styled && last_style_refresh.is_none_or(|t| t.elapsed() >= refresh_interval) {
             force_style = true;
-            last_style_refresh = Instant::now();
+            last_style_refresh = Some(Instant::now());
         }
 
         if smart_tick_only
@@ -451,7 +455,7 @@ fn run_engine(
                     &modules,
                     &telemetry_shared,
                 );
-                last_telemetry_push = Instant::now();
+                last_telemetry_push = Some(Instant::now());
             }
             last_full_sync = Instant::now();
         } else if live_glass_only {
@@ -507,7 +511,7 @@ fn run_engine(
                 }
             }
             win32_api::dwm_flush();
-        } else if last_telemetry_push.elapsed() >= Duration::from_millis(750) {
+        } else if last_telemetry_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(750)) {
             let ui_open = win32_api::is_studio_ui_open();
             let legacy_interval = if ui_open {
                 Duration::from_secs(8)
@@ -523,7 +527,7 @@ fn run_engine(
             } else {
                 Duration::from_secs(5)
             };
-            if last_telemetry_push.elapsed() >= telem_interval {
+            if last_telemetry_push.is_none_or(|t| t.elapsed() >= telem_interval) {
                 publish_telemetry(
                     &taskbars,
                     &cfg,
@@ -532,7 +536,7 @@ fn run_engine(
                     &modules,
                     &telemetry_shared,
                 );
-                last_telemetry_push = Instant::now();
+                last_telemetry_push = Some(Instant::now());
             }
         }
     }
@@ -712,13 +716,13 @@ fn discover_taskbars(taskbars: &mut HashMap<u64, TaskbarState>) {
                 last_effective_style: TaskbarStyleMode::Default,
                 last_target_opacity: 100,
                 last_applied_style: None,
-                last_style_reassert: Instant::now() - Duration::from_secs(10),
+                last_style_reassert: None,
                 composition_synced: false,
                 last_opacity: None,
                 last_region_sig: None,
                 region_initialized: false,
-                last_region_anim_push: Instant::now() - Duration::from_secs(1),
-                last_glass_anim_push: Instant::now() - Duration::from_secs(1),
+                last_region_anim_push: None,
+                last_glass_anim_push: None,
                 last_hide_start: None,
                 last_hide_tray: None,
                 has_maximized: false,
@@ -883,7 +887,7 @@ fn sync_all(
         let style_pair = (effective_style, cfg.style_color);
         let periodic_glass_heal = effective_style == TaskbarStyleMode::LiquidGlass
             && !tb.fullscreen_covered
-            && tb.last_style_reassert.elapsed() >= Duration::from_secs(6);
+            && tb.last_style_reassert.is_none_or(|t| t.elapsed() >= Duration::from_secs(6));
         if force_style || tb.last_applied_style != Some(style_pair) || periodic_glass_heal {
             if effective_style == TaskbarStyleMode::Default {
                 if tb.last_applied_style.is_some_and(|(m, _)| m != TaskbarStyleMode::Default) {
@@ -898,10 +902,10 @@ fn sync_all(
                     TaskbarStyleMode::Transparent,
                     crate::config::RgbaColor::default(),
                 );
-                tb.last_style_reassert = Instant::now();
+                tb.last_style_reassert = Some(Instant::now());
             } else {
                 win32_api::apply_accent_style(tb.tray_hwnd, effective_style, cfg.style_color);
-                tb.last_style_reassert = Instant::now();
+                tb.last_style_reassert = Some(Instant::now());
             }
             tb.last_applied_style = Some(style_pair);
         }
@@ -1676,7 +1680,11 @@ fn step_animations(
         {
             // Throttle cross-process synchronous SetWindowRgn to ~30Hz during 240Hz animations;
             // always apply exact final region when animation completes.
-            if !still_animating || tb.last_region_anim_push.elapsed() >= Duration::from_millis(33) {
+            if !still_animating
+                || tb
+                    .last_region_anim_push
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(33))
+            {
                 sync_region(
                     tb,
                     cfg,
@@ -1688,13 +1696,16 @@ fn step_animations(
                     cur_span,
                     primary_tray_w,
                 );
-                tb.last_region_anim_push = now;
+                tb.last_region_anim_push = Some(now);
             }
             // Throttle Liquid Glass CPU pixel shader to ~60Hz during 240Hz icon slides
             // while icons keep sliding at full VSync; always paint exact final frame on completion.
             if tb.last_effective_style == TaskbarStyleMode::LiquidGlass
                 && !tb.fullscreen_covered
-                && (!still_animating || tb.last_glass_anim_push.elapsed() >= Duration::from_millis(16))
+                && (!still_animating
+                    || tb
+                        .last_glass_anim_push
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(16)))
             {
                 let pills = compute_glass_pills(
                     tb,
@@ -1718,7 +1729,7 @@ fn step_animations(
                     animating: still_animating,
                     on_battery,
                 });
-                tb.last_glass_anim_push = now;
+                tb.last_glass_anim_push = Some(now);
             }
         }
     }

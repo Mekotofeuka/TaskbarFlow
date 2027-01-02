@@ -658,6 +658,7 @@ pub enum PreviewMenuAction {
     None,
     Restore,
     Minimize,
+    MinimizeToTray,
     Maximize,
     CloseOne,
     CloseAll,
@@ -668,6 +669,7 @@ const CMD_MINIMIZE: usize = 102;
 const CMD_MAXIMIZE: usize = 103;
 const CMD_CLOSE_ONE: usize = 104;
 const CMD_CLOSE_ALL: usize = 105;
+const CMD_MINIMIZE_TO_TRAY: usize = 106;
 
 /// Displays a native Win32 context menu for a preview card at screen point `(sx, sy)`.
 /// Must be called outside any `UI_STATE` borrow because `TrackPopupMenuEx` runs a modal message loop.
@@ -677,6 +679,7 @@ pub fn show_card_context_menu(
     sy: i32,
     target_hwnd: HWND,
     group_count: usize,
+    allow_minimize_to_tray: bool,
     ru: bool,
 ) -> PreviewMenuAction {
     unsafe {
@@ -688,6 +691,7 @@ pub fn show_card_context_menu(
 
         let restore_lbl = HSTRING::from(if ru { "Восстановить" } else { "Restore" });
         let min_lbl = HSTRING::from(if ru { "Свернуть" } else { "Minimize" });
+        let tray_lbl = HSTRING::from(if ru { "Свернуть в трей" } else { "Minimize to tray" });
         let max_lbl = HSTRING::from(if ru { "Развернуть" } else { "Maximize" });
         let close_lbl = HSTRING::from(if ru { "Закрыть окно" } else { "Close window" });
 
@@ -697,6 +701,9 @@ pub fn show_card_context_menu(
 
         let _ = AppendMenuW(menu, restore_flags, CMD_RESTORE, PCWSTR(restore_lbl.as_ptr()));
         let _ = AppendMenuW(menu, min_flags, CMD_MINIMIZE, PCWSTR(min_lbl.as_ptr()));
+        if allow_minimize_to_tray {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_MINIMIZE_TO_TRAY, PCWSTR(tray_lbl.as_ptr()));
+        }
         let _ = AppendMenuW(menu, max_flags, CMD_MAXIMIZE, PCWSTR(max_lbl.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE_ONE, PCWSTR(close_lbl.as_ptr()));
@@ -725,6 +732,7 @@ pub fn show_card_context_menu(
         match cmd {
             CMD_RESTORE => PreviewMenuAction::Restore,
             CMD_MINIMIZE => PreviewMenuAction::Minimize,
+            CMD_MINIMIZE_TO_TRAY => PreviewMenuAction::MinimizeToTray,
             CMD_MAXIMIZE => PreviewMenuAction::Maximize,
             CMD_CLOSE_ONE => PreviewMenuAction::CloseOne,
             CMD_CLOSE_ALL => PreviewMenuAction::CloseAll,

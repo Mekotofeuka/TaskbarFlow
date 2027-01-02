@@ -34,6 +34,23 @@ const TRAY_PREF_SYNC_MAGIC: usize = 0x5446_5052; // "TFPR"
 const OVERFLOW_SYNC_MAGIC: usize = 0x5446_4F56; // "TFOV"
 const OVERFLOW_HEARTBEAT_TIMEOUT_MS: u64 = 5_000;
 
+const HIDDEN_SHM_MAGIC: u32 = 0x5446_4857; // "TFHW"
+const HIDDEN_SHM_VERSION: u32 = 1;
+const HIDDEN_SYNC_MAGIC: usize = 0x5446_4857; // "TFHW"
+const MAX_HIDDEN_WINDOWS: usize = 64;
+const HIDDEN_WAIT_TIMEOUT_MS: u32 = 10_000;
+const HIDDEN_HANG_TIMEOUT_MS: u64 = 10_000;
+const HIDDEN_FAST_HANG_MS: u64 = 5_000;
+const HIDDEN_MODE_KEEP_ALT_TAB: u32 = 2;
+
+const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+const WT_EXECUTEONLYONCE: u32 = 0x0000_0008;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const CLSCTX_INPROC_SERVER: u32 = 0x1;
+const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
+const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
 const WM_NULL: u32 = 0x0000;
 const WM_SHOWWINDOW: u32 = 0x0018;
 const WM_WINDOWPOSCHANGING: u32 = 0x0046;
@@ -90,6 +107,65 @@ struct SharedTrayPrefCmd {
 }
 
 const _: () = assert!(core::mem::size_of::<SharedTrayPrefCmd>() == 1384);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HiddenWindowSlot {
+    hwnd: u64,
+    owner_pid: u32,
+    hide_mode: u32,
+    was_maximized: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct SharedHiddenTable {
+    magic: u32,
+    version: u32,
+    table_size: u32,
+    daemon_pid: AtomicU32,
+    daemon_ipc_hwnd: AtomicU64,
+    heartbeat_tick: AtomicU64,
+    seq: AtomicU32,
+    recovered_flag: AtomicU32,
+    count: AtomicU32,
+    _pad: u32,
+    entries: [HiddenWindowSlot; MAX_HIDDEN_WINDOWS],
+}
+
+const _: () = assert!(core::mem::size_of::<HiddenWindowSlot>() == 24);
+const _: () = assert!(core::mem::size_of::<SharedHiddenTable>() == 48 + 24 * MAX_HIDDEN_WINDOWS);
+
+#[repr(C)]
+struct ITaskbarListVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    hr_init: unsafe extern "system" fn(*mut c_void) -> i32,
+    add_tab: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+    delete_tab: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+    activate_tab: usize,
+    set_active_alt: usize,
+}
+
+#[repr(C)]
+struct ITaskbarListRaw {
+    vtbl: *const ITaskbarListVtbl,
+}
+
+const CLSID_TASKBAR_LIST: Guid = Guid {
+    data1: 0x56FD_F344,
+    data2: 0xFD6D,
+    data3: 0x11D0,
+    data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+};
+
+const IID_ITASKBAR_LIST: Guid = Guid {
+    data1: 0x56FD_F342,
+    data2: 0xFD6D,
+    data3: 0x11D0,
+    data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -219,6 +295,8 @@ struct SharedPolicyTable {
 
 type NtUserSetWcaFn = unsafe extern "system" fn(isize, *mut WindowCompositionAttribData) -> i32;
 
+type WaitOrTimerCallbackFn = unsafe extern "system" fn(*mut c_void, u8);
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
@@ -235,6 +313,16 @@ unsafe extern "system" {
     fn UnmapViewOfFile(base: *const c_void) -> i32;
     fn CloseHandle(h: *mut c_void) -> i32;
     fn GetTickCount64() -> u64;
+    fn OpenProcess(desired_access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+    fn RegisterWaitForSingleObject(
+        ph_new_wait_object: *mut *mut c_void,
+        h_object: *mut c_void,
+        callback: WaitOrTimerCallbackFn,
+        context: *mut c_void,
+        milliseconds: u32,
+        flags: u32,
+    ) -> i32;
+    fn UnregisterWaitEx(wait_handle: *mut c_void, completion_event: *mut c_void) -> i32;
 }
 
 #[link(name = "user32")]
@@ -244,10 +332,26 @@ unsafe extern "system" {
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
     fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn IsWindow(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+    fn ShowWindowAsync(hwnd: isize, cmd_show: i32) -> i32;
+    fn RemovePropW(hwnd: isize, lp_string: *const u16) -> *mut c_void;
+    fn SendMessageTimeoutW(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        flags: u32,
+        timeout_ms: u32,
+        result: *mut usize,
+    ) -> isize;
 }
 
 #[link(name = "ole32")]
 unsafe extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
     fn CoCreateInstance(
         rclsid: *const Guid,
         p_unk_outer: *mut c_void,
@@ -275,6 +379,13 @@ static TRAY_PREF_MAP_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static TRAY_PREF_MAP_VIEW: AtomicUsize = AtomicUsize::new(0);
 static IN_TRAY_PREF: AtomicBool = AtomicBool::new(false);
 static IN_OVERFLOW_SYNC: AtomicBool = AtomicBool::new(false);
+static HIDDEN_MAP_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static HIDDEN_MAP_VIEW: AtomicUsize = AtomicUsize::new(0);
+static HIDDEN_WAIT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static HIDDEN_DAEMON_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static HIDDEN_WATCHED_PID: AtomicU32 = AtomicU32::new(0);
+static HIDDEN_WATCH_LOCK: AtomicBool = AtomicBool::new(false);
+static HIDDEN_RESTORING: AtomicBool = AtomicBool::new(false);
 /// Cached true OS build number queried once per `explorer.exe` process via `ntdll!RtlGetVersion`.
 static CACHED_WIN_BUILD: AtomicU32 = AtomicU32::new(0);
 const WIN11_MIN_BUILD: u32 = 22_000;
@@ -401,6 +512,9 @@ pub unsafe extern "system" fn CallWndProcHook(code: i32, wparam: usize, lparam: 
         let cwp = unsafe { &*(lparam as *const CwpStruct) };
         if cwp.message == WM_NULL && cwp.wparam == TRAY_PREF_SYNC_MAGIC {
             unsafe { process_tray_pref_cmd() };
+        }
+        if cwp.message == WM_NULL && cwp.wparam == HIDDEN_SYNC_MAGIC {
+            unsafe { sync_hidden_watcher() };
         }
         let thumb_interesting = cwp.message == WM_SHOWWINDOW
             || cwp.message == WM_WINDOWPOSCHANGING
@@ -989,6 +1103,7 @@ unsafe fn sync_overflow_cloak(hwnd: isize) {
         return;
     }
     let _guard = AtomicFlagGuard(&IN_OVERFLOW_SYNC);
+    unsafe { check_hidden_hang_fast() };
     let suppress = unsafe { should_suppress_overflow() };
     let want_cloak = suppress && unsafe { GetAsyncKeyState(VK_SHIFT) >= 0 };
     let mut cloaked: i32 = 0;
@@ -1345,6 +1460,398 @@ unsafe fn process_tray_pref_cmd() {
 
     result_hr_ref.store(hr, Ordering::Release);
     done_seq_ref.store(seq, Ordering::Release);
+}
+
+// ============================================================================
+// Explorer-side Kernel-Wait Auto-Recovery for Minimized-to-Tray Windows
+// ============================================================================
+
+const HIDDEN_MAPPING_NAME_W: &[u16] = &[
+    b'L' as u16, b'o' as u16, b'c' as u16, b'a' as u16, b'l' as u16, b'\\' as u16,
+    b'T' as u16, b'a' as u16, b's' as u16, b'k' as u16, b'b' as u16, b'a' as u16,
+    b'r' as u16, b'F' as u16, b'l' as u16, b'o' as u16, b'w' as u16, b'_' as u16,
+    b'H' as u16, b'i' as u16, b'd' as u16, b'd' as u16, b'e' as u16, b'n' as u16,
+    b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16,
+    b's' as u16, b'_' as u16, b'v' as u16, b'1' as u16, 0,
+];
+
+const HIDDEN_PROP_W: &[u16] = &[
+    b'T' as u16, b'a' as u16, b's' as u16, b'k' as u16, b'b' as u16, b'a' as u16,
+    b'r' as u16, b'F' as u16, b'l' as u16, b'o' as u16, b'w' as u16, b'_' as u16,
+    b'H' as u16, b'i' as u16, b'd' as u16, b'd' as u16, b'e' as u16, b'n' as u16,
+    b'T' as u16, b'o' as u16, b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, 0,
+];
+
+unsafe fn get_hidden_table() -> Option<*mut SharedHiddenTable> {
+    let existing = HIDDEN_MAP_VIEW.load(Ordering::Acquire);
+    if existing != 0 {
+        return Some(existing as *mut SharedHiddenTable);
+    }
+    let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ_WRITE, 0, HIDDEN_MAPPING_NAME_W.as_ptr()) };
+    if mapping.is_null() {
+        return None;
+    }
+    let view = unsafe {
+        MapViewOfFile(
+            mapping,
+            FILE_MAP_READ_WRITE,
+            0,
+            0,
+            core::mem::size_of::<SharedHiddenTable>(),
+        )
+    };
+    if view.is_null() {
+        unsafe { CloseHandle(mapping) };
+        return None;
+    }
+    if HIDDEN_MAP_VIEW
+        .compare_exchange(0, view as usize, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        HIDDEN_MAP_HANDLE.store(mapping as usize, Ordering::Release);
+        Some(view as *mut SharedHiddenTable)
+    } else {
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(mapping);
+        }
+        let live = HIDDEN_MAP_VIEW.load(Ordering::Acquire);
+        (live != 0).then_some(live as *mut SharedHiddenTable)
+    }
+}
+
+unsafe fn valid_hidden_table() -> Option<*mut SharedHiddenTable> {
+    let ptr = unsafe { get_hidden_table()? };
+    let magic = unsafe { ptr::read_volatile(ptr::addr_of!((*ptr).magic)) };
+    let version = unsafe { ptr::read_volatile(ptr::addr_of!((*ptr).version)) };
+    let sz = unsafe { ptr::read_volatile(ptr::addr_of!((*ptr).table_size)) };
+    if magic != HIDDEN_SHM_MAGIC
+        || version != HIDDEN_SHM_VERSION
+        || sz != core::mem::size_of::<SharedHiddenTable>() as u32
+    {
+        return None;
+    }
+    Some(ptr)
+}
+
+unsafe fn add_taskbar_tab_in_explorer(hwnd: isize) {
+    let co_hr = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+    let need_uninit = co_hr >= 0;
+    let mut raw: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_TASKBAR_LIST,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ITASKBAR_LIST,
+            &mut raw,
+        )
+    };
+    if hr >= 0 && !raw.is_null() {
+        let obj = raw as *mut ITaskbarListRaw;
+        let vtbl = unsafe { &*(*obj).vtbl };
+        if unsafe { (vtbl.hr_init)(raw) } >= 0 {
+            let _ = unsafe { (vtbl.add_tab)(raw, hwnd) };
+        }
+        unsafe { (vtbl.release)(raw) };
+    }
+    if need_uninit {
+        unsafe { CoUninitialize() };
+    }
+}
+
+unsafe fn restore_all_hidden_from_shm() {
+    if HIDDEN_RESTORING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _guard = AtomicFlagGuard(&HIDDEN_RESTORING);
+
+    let Some(ptr) = (unsafe { valid_hidden_table() }) else {
+        return;
+    };
+    let count = unsafe { (*ptr::addr_of!((*ptr).count)).load(Ordering::Acquire) } as usize;
+    if count == 0 {
+        return;
+    }
+    let n = count.min(MAX_HIDDEN_WINDOWS);
+    let mut snapshot = [HiddenWindowSlot {
+        hwnd: 0,
+        owner_pid: 0,
+        hide_mode: 0,
+        was_maximized: 0,
+        _pad: 0,
+    }; MAX_HIDDEN_WINDOWS];
+    for (i, dst) in snapshot.iter_mut().take(n).enumerate() {
+        *dst = unsafe { ptr::read_volatile(ptr::addr_of!((*ptr).entries[i])) };
+    }
+
+    for slot in snapshot.iter().take(n) {
+        let hwnd = slot.hwnd as isize;
+        if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+            continue;
+        }
+        let mut live_pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut live_pid) };
+        if slot.owner_pid != 0 && live_pid != slot.owner_pid {
+            continue;
+        }
+        unsafe {
+            let _ = RemovePropW(hwnd, HIDDEN_PROP_W.as_ptr());
+        }
+        if slot.hide_mode == HIDDEN_MODE_KEEP_ALT_TAB {
+            unsafe {
+                add_taskbar_tab_in_explorer(hwnd);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+        } else {
+            unsafe {
+                let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                if IsIconic(hwnd) != 0 {
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        (*ptr::addr_of!((*ptr).count)).store(0, Ordering::Release);
+        (*ptr::addr_of!((*ptr).recovered_flag)).store(1, Ordering::Release);
+        (*ptr::addr_of!((*ptr).seq)).fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+unsafe fn disarm_hidden_watcher_handles(close_daemon: bool) {
+    let old_wait = HIDDEN_WAIT_HANDLE.swap(0, Ordering::AcqRel);
+    if old_wait != 0 {
+        unsafe {
+            let _ = UnregisterWaitEx(old_wait as *mut c_void, ptr::null_mut());
+        }
+    }
+    if close_daemon {
+        HIDDEN_WATCHED_PID.store(0, Ordering::Release);
+        let old_proc = HIDDEN_DAEMON_HANDLE.swap(0, Ordering::AcqRel);
+        if old_proc != 0 {
+            unsafe { CloseHandle(old_proc as *mut c_void) };
+        }
+    }
+}
+
+unsafe fn try_acquire_watch_lock() -> Option<AtomicFlagGuard> {
+    for _ in 0..50_000 {
+        if HIDDEN_WATCH_LOCK
+            .compare_exchange_weak(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(AtomicFlagGuard(&HIDDEN_WATCH_LOCK));
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+unsafe extern "system" fn on_daemon_wait_fired(_ctx: *mut c_void, timed_out: u8) {
+    let should_restore = {
+        let Some(_guard) = (unsafe { try_acquire_watch_lock() }) else {
+            return;
+        };
+        let old_wait = HIDDEN_WAIT_HANDLE.swap(0, Ordering::AcqRel);
+        if old_wait != 0 {
+            unsafe {
+                let _ = UnregisterWaitEx(old_wait as *mut c_void, ptr::null_mut());
+            }
+        }
+
+        if timed_out == 0 {
+            unsafe { disarm_hidden_watcher_handles(true) };
+            true
+        } else {
+            let Some(ptr) = (unsafe { valid_hidden_table() }) else {
+                unsafe { disarm_hidden_watcher_handles(true) };
+                return;
+            };
+            let count = unsafe { (*ptr::addr_of!((*ptr).count)).load(Ordering::Acquire) };
+            let pid = unsafe { (*ptr::addr_of!((*ptr).daemon_pid)).load(Ordering::Acquire) };
+            let watched_pid = HIDDEN_WATCHED_PID.load(Ordering::Acquire);
+            if count == 0 || pid == 0 || pid != watched_pid {
+                unsafe { disarm_hidden_watcher_handles(true) };
+                return;
+            }
+
+            let hb = unsafe { (*ptr::addr_of!((*ptr).heartbeat_tick)).load(Ordering::Acquire) };
+            let now = unsafe { GetTickCount64() };
+            let stale = hb != 0 && now.wrapping_sub(hb) > HIDDEN_HANG_TIMEOUT_MS;
+            let ipc_hwnd = if stale {
+                (unsafe { (*ptr::addr_of!((*ptr).daemon_ipc_hwnd)).load(Ordering::Acquire) })
+                    as isize
+            } else {
+                0
+            };
+            if !stale {
+                let h_proc = HIDDEN_DAEMON_HANDLE.load(Ordering::Acquire) as *mut c_void;
+                if !h_proc.is_null() {
+                    let mut new_wait: *mut c_void = ptr::null_mut();
+                    let ok = unsafe {
+                        RegisterWaitForSingleObject(
+                            &mut new_wait,
+                            h_proc,
+                            on_daemon_wait_fired,
+                            ptr::null_mut(),
+                            HIDDEN_WAIT_TIMEOUT_MS,
+                            WT_EXECUTEONLYONCE,
+                        )
+                    };
+                    if ok != 0 && !new_wait.is_null() {
+                        HIDDEN_WAIT_HANDLE.store(new_wait as usize, Ordering::Release);
+                    }
+                }
+                return;
+            }
+            // Drop lock before potentially 2s SendMessageTimeoutW, then re-check.
+            drop(_guard);
+
+            let mut res: usize = 0;
+            let responsive = ipc_hwnd != 0
+                && unsafe {
+                    SendMessageTimeoutW(
+                        ipc_hwnd,
+                        WM_NULL,
+                        0,
+                        0,
+                        SMTO_ABORTIFHUNG,
+                        2_000,
+                        &mut res,
+                    )
+                } != 0;
+            let Some(_guard2) = (unsafe { try_acquire_watch_lock() }) else {
+                return;
+            };
+            if HIDDEN_WATCHED_PID.load(Ordering::Acquire) != watched_pid {
+                return;
+            }
+            if !responsive {
+                unsafe { disarm_hidden_watcher_handles(true) };
+                true
+            } else {
+                let h_proc = HIDDEN_DAEMON_HANDLE.load(Ordering::Acquire) as *mut c_void;
+                if !h_proc.is_null() && HIDDEN_WAIT_HANDLE.load(Ordering::Acquire) == 0 {
+                    let mut new_wait: *mut c_void = ptr::null_mut();
+                    let ok = unsafe {
+                        RegisterWaitForSingleObject(
+                            &mut new_wait,
+                            h_proc,
+                            on_daemon_wait_fired,
+                            ptr::null_mut(),
+                            HIDDEN_WAIT_TIMEOUT_MS,
+                            WT_EXECUTEONLYONCE,
+                        )
+                    };
+                    if ok != 0 && !new_wait.is_null() {
+                        HIDDEN_WAIT_HANDLE.store(new_wait as usize, Ordering::Release);
+                    }
+                }
+                false
+            }
+        }
+    };
+
+    if should_restore {
+        unsafe { restore_all_hidden_from_shm() };
+    }
+}
+
+/// Fast non-blocking hang check when the user clicks `^` on the taskbar.
+unsafe fn check_hidden_hang_fast() {
+    let Some(ptr) = (unsafe { valid_hidden_table() }) else {
+        return;
+    };
+    let count = unsafe { (*ptr::addr_of!((*ptr).count)).load(Ordering::Acquire) };
+    if count == 0 {
+        return;
+    }
+    let hb = unsafe { (*ptr::addr_of!((*ptr).heartbeat_tick)).load(Ordering::Acquire) };
+    let now = unsafe { GetTickCount64() };
+    if hb != 0 && now.wrapping_sub(hb) > HIDDEN_FAST_HANG_MS {
+        let ipc_hwnd = unsafe { (*ptr::addr_of!((*ptr).daemon_ipc_hwnd)).load(Ordering::Acquire) } as isize;
+        let mut res: usize = 0;
+        let responsive = ipc_hwnd != 0
+            && unsafe {
+                SendMessageTimeoutW(
+                    ipc_hwnd,
+                    WM_NULL,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG,
+                    300,
+                    &mut res,
+                )
+            } != 0;
+        if !responsive {
+            if let Some(_g) = unsafe { try_acquire_watch_lock() } {
+                unsafe { disarm_hidden_watcher_handles(true) };
+            }
+            unsafe { restore_all_hidden_from_shm() };
+        }
+    }
+}
+
+/// Arms or disarms the zero-CPU kernel wait on `TaskbarFlow.exe` inside `explorer.exe`.
+unsafe fn sync_hidden_watcher() {
+    let Some(_guard) = (unsafe { try_acquire_watch_lock() }) else {
+        return;
+    };
+
+    let Some(ptr) = (unsafe { valid_hidden_table() }) else {
+        unsafe { disarm_hidden_watcher_handles(true) };
+        return;
+    };
+    let count = unsafe { (*ptr::addr_of!((*ptr).count)).load(Ordering::Acquire) };
+    let pid = unsafe { (*ptr::addr_of!((*ptr).daemon_pid)).load(Ordering::Acquire) };
+    if count == 0 || pid == 0 {
+        unsafe { disarm_hidden_watcher_handles(true) };
+        return;
+    }
+
+    if HIDDEN_WATCHED_PID.load(Ordering::Acquire) == pid
+        && HIDDEN_WAIT_HANDLE.load(Ordering::Acquire) != 0
+        && HIDDEN_DAEMON_HANDLE.load(Ordering::Acquire) != 0
+    {
+        return;
+    }
+
+    // Pin DLL permanently in explorer.exe before registering a threadpool callback (crucial on Win11).
+    if !unsafe { pin_self() } {
+        return;
+    }
+
+    unsafe { disarm_hidden_watcher_handles(true) };
+    let h_proc = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if h_proc.is_null() {
+        unsafe { restore_all_hidden_from_shm() };
+        return;
+    }
+
+    HIDDEN_DAEMON_HANDLE.store(h_proc as usize, Ordering::Release);
+    HIDDEN_WATCHED_PID.store(pid, Ordering::Release);
+
+    let mut new_wait: *mut c_void = ptr::null_mut();
+    let ok = unsafe {
+        RegisterWaitForSingleObject(
+            &mut new_wait,
+            h_proc,
+            on_daemon_wait_fired,
+            ptr::null_mut(),
+            HIDDEN_WAIT_TIMEOUT_MS,
+            WT_EXECUTEONLYONCE,
+        )
+    };
+    if ok != 0 && !new_wait.is_null() {
+        HIDDEN_WAIT_HANDLE.store(new_wait as usize, Ordering::Release);
+    } else {
+        unsafe { disarm_hidden_watcher_handles(true) };
+    }
 }
 
 #[cfg(test)]

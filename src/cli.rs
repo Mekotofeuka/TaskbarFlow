@@ -48,6 +48,9 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
             | "--keep-awake"
             | "--mini-monitor"
             | "--smart-autohide"
+            | "--hidden-windows"
+            | "--minimize-window"
+            | "--restore-hidden"
     );
     if !is_cli {
         return None;
@@ -97,6 +100,9 @@ pub fn try_handle_cli(args: &[String], config_path: &Path) -> Option<i32> {
         "--keep-awake" => handle_keep_awake(args, wants_json),
         "--mini-monitor" => handle_mini_monitor_info(config_path, wants_json),
         "--smart-autohide" => handle_smart_autohide_info(config_path, wants_json),
+        "--hidden-windows" => handle_hidden_windows_info(config_path, wants_json),
+        "--minimize-window" => handle_minimize_window(args, wants_json),
+        "--restore-hidden" => handle_restore_hidden(args, wants_json),
         _ => 0,
     };
 
@@ -133,6 +139,9 @@ HEADLESS / AI AUTOMATION COMMANDS (no mouse or screenshots needed):
   TaskbarFlow.exe --keep-awake <spec>        Keep screen on: off | 30m | 1h | 2h | on (indefinite)
   TaskbarFlow.exe --mini-monitor [--json]    Read live Network/CPU/RAM metrics and mini-monitor settings
   TaskbarFlow.exe --smart-autohide [--json]  Show smart auto-hide mode and per-monitor visibility state
+  TaskbarFlow.exe --hidden-windows [--json]  List windows currently minimized into our ^ tray drawer
+  TaskbarFlow.exe --minimize-window <hwnd>   Minimize a window handle into our ^ tray drawer via daemon
+  TaskbarFlow.exe --restore-hidden [hwnd]    Restore one window or all minimized-to-tray windows
   TaskbarFlow.exe --version [--json]         Print TaskbarFlow version and cached OS info
   TaskbarFlow.exe --help                     Show this help message
 
@@ -412,6 +421,10 @@ pub fn config_schema() -> Vec<ConfigFieldSpec> {
             Some(vec!["off", "smart", "maximized"]),
             "Per-monitor smart taskbar auto-hide mode: off (0 load), smart (maximized/snapped/touching windows), or maximized (maximized/snapped only)",
             "Умное автоскрытие панели по каждому монитору: off (0 нагрузки), smart (развёрнутые и касающиеся окна), maximized (только развёрнутые и прилипшие)"),
+        spec("minimize_to_tray_mode", "enum", "minimize_to_tray", json!(d.minimize_to_tray_mode), None, None,
+            Some(vec!["off", "hide", "keep_alt_tab"]),
+            "Minimize any window to ^ tray drawer: hide (full hide + 4-tier auto-recovery), keep_alt_tab (unlosable: stays in Alt+Tab), or off",
+            "Сворачивание окон в шторку ^: hide (полное скрытие + 4-уровневый авто-возврат), keep_alt_tab (остаётся в Alt+Tab), или off"),
         spec("mic_control_enabled", "bool", "mic_and_battery", json!(d.mic_control_enabled), None, None, None,
             "Show microphone mute, slider, and live voice meter in Volume & Mixer flyouts",
             "Показывать кнопку мьюта, ползунок и уровень микрофона в окне звука и микшере"),
@@ -864,6 +877,13 @@ pub fn apply_single_setting(cfg: &mut Config, key: &str, raw: &str) -> Result<()
             }
             cfg.smart_autohide_mode = v;
         }
+        "minimize_to_tray_mode" => {
+            let v = raw.to_ascii_lowercase();
+            if !matches!(v.as_str(), "off" | "hide" | "keep_alt_tab") {
+                return Err("allowed values: off, hide, keep_alt_tab".to_string());
+            }
+            cfg.minimize_to_tray_mode = v;
+        }
         _ => {
             return Err(format!(
                 "unknown setting '{key}'. Run TaskbarFlow.exe --schema --json to list valid keys"
@@ -1076,6 +1096,122 @@ fn handle_smart_autohide_info(config_path: &Path, wants_json: bool) -> i32 {
     0
 }
 
+fn handle_hidden_windows_info(config_path: &Path, wants_json: bool) -> i32 {
+    let cfg = Config::load_or_default(config_path);
+    let mut windows: Vec<crate::tray_minimize::HiddenWindowInfo> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let path = std::path::PathBuf::from(local)
+            .join("TaskbarFlow")
+            .join("hidden_windows.json");
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(parsed) =
+                serde_json::from_str::<Vec<crate::tray_minimize::HiddenWindowInfo>>(&text)
+        {
+            windows = parsed;
+        }
+    }
+    if wants_json {
+        print_json(&json!({
+            "ok": true,
+            "mode": cfg.minimize_to_tray_mode,
+            "count": windows.len(),
+            "windows": windows,
+        }));
+    } else {
+        println!(
+            "Minimize to Tray: mode={}, hidden={}",
+            cfg.minimize_to_tray_mode,
+            windows.len()
+        );
+        for w in &windows {
+            println!("  hwnd={} pid={} title={}", w.hwnd, w.owner_pid, w.title);
+        }
+    }
+    0
+}
+
+fn parse_hwnd_arg(raw: &str) -> Result<isize, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        isize::from_str_radix(hex, 16).map_err(|_| format!("invalid hex HWND '{raw}'"))
+    } else {
+        trimmed
+            .parse::<isize>()
+            .map_err(|_| format!("invalid HWND '{raw}'"))
+    }
+}
+
+fn handle_minimize_window(args: &[String], wants_json: bool) -> i32 {
+    let Some(raw) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
+        eprintln!("Usage: TaskbarFlow.exe --minimize-window <hwnd>");
+        return 2;
+    };
+    let hwnd = match parse_hwnd_arg(raw) {
+        Ok(h) if h != 0 => h,
+        Ok(_) => {
+            eprintln!("HWND must be non-zero");
+            return 2;
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let sent = ipc_tray::send_ipc(&ipc_tray::IpcRequest::MinimizeWindow { hwnd });
+    if wants_json {
+        print_json(&json!({ "ok": sent, "hwnd": hwnd }));
+    } else if sent {
+        println!("Sent minimize-to-tray request for HWND {hwnd}");
+    } else {
+        eprintln!("TaskbarFlow daemon is not running");
+    }
+    if sent { 0 } else { 1 }
+}
+
+fn handle_restore_hidden(args: &[String], wants_json: bool) -> i32 {
+    let target = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with("--"))
+        .map(String::as_str);
+    let hwnd_opt = match target {
+        None | Some("all") => None,
+        Some(raw) => match parse_hwnd_arg(raw) {
+            Ok(h) if h != 0 => Some(h),
+            Ok(_) => {
+                eprintln!("HWND must be non-zero");
+                return 2;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        },
+    };
+    let sent = ipc_tray::send_ipc(&ipc_tray::IpcRequest::RestoreHidden { hwnd: hwnd_opt });
+    if sent {
+        if wants_json {
+            print_json(&json!({ "ok": true, "via": "daemon", "hwnd": hwnd_opt }));
+        } else {
+            println!("Restore request sent to TaskbarFlow daemon");
+        }
+        return 0;
+    }
+    // Fallback when daemon is not running: rescue orphaned windows directly!
+    let restored = match hwnd_opt {
+        Some(h) => usize::from(crate::tray_minimize::restore_window(
+            windows::Win32::Foundation::HWND(h as *mut std::ffi::c_void),
+        )),
+        None => crate::tray_minimize::recover_orphaned_windows_on_startup(),
+    };
+    if wants_json {
+        print_json(&json!({ "ok": true, "via": "direct_recovery", "restored": restored }));
+    } else {
+        println!("Recovered {restored} hidden window(s) directly");
+    }
+    0
+}
+
 fn parse_u8_range(raw: &str, min: u8, max: u8) -> Result<u8, String> {
     let v: u8 = raw
         .parse()
@@ -1203,6 +1339,14 @@ mod tests {
         apply_single_setting(&mut cfg, "smart_autohide_mode", "maximized").unwrap();
         assert_eq!(cfg.smart_autohide_mode, "maximized");
         assert!(apply_single_setting(&mut cfg, "smart_autohide_mode", "always").is_err());
+
+        apply_single_setting(&mut cfg, "minimize_to_tray_mode", "hide").unwrap();
+        assert_eq!(cfg.minimize_to_tray_mode, "hide");
+        apply_single_setting(&mut cfg, "minimize_to_tray_mode", "keep_alt_tab").unwrap();
+        assert_eq!(cfg.minimize_to_tray_mode, "keep_alt_tab");
+        apply_single_setting(&mut cfg, "minimize_to_tray_mode", "off").unwrap();
+        assert_eq!(cfg.minimize_to_tray_mode, "off");
+        assert!(apply_single_setting(&mut cfg, "minimize_to_tray_mode", "magic").is_err());
 
         apply_single_setting(&mut cfg, "skip_resolutions", "1920, 2560").unwrap();
         assert_eq!(cfg.skip_resolutions, vec![1920, 2560]);

@@ -60,7 +60,11 @@ pub fn needs_flyouts(cfg: &Config) -> bool {
 }
 
 pub fn needs_explorer_hook(cfg: &Config) -> bool {
-    !cfg.paused && (needs_styling(cfg) || cfg.flyout_previews || cfg.flyout_tray_overflow)
+    !cfg.paused
+        && (needs_styling(cfg)
+            || cfg.flyout_previews
+            || cfg.flyout_tray_overflow
+            || needs_minimize_to_tray(cfg))
 }
 
 pub fn needs_mini_monitor(cfg: &Config) -> bool {
@@ -71,6 +75,10 @@ pub fn needs_mini_monitor(cfg: &Config) -> bool {
 
 pub fn needs_smart_autohide(cfg: &Config) -> bool {
     !cfg.paused && cfg.smart_autohide_mode != "off"
+}
+
+pub fn needs_minimize_to_tray(cfg: &Config) -> bool {
+    !cfg.paused && cfg.minimize_to_tray_mode != "off"
 }
 
 /// Manages live optional subsystems with strict zero-overhead teardown when disabled:
@@ -129,6 +137,10 @@ impl ModuleRuntime {
             sa.restore_all();
         }
 
+        if !needs_minimize_to_tray(cfg) {
+            let _ = crate::tray_minimize::restore_all();
+        }
+
         if needs_flyouts(cfg) {
             if let Some(f) = &self.flyouts {
                 f.update_config(cfg.clone());
@@ -172,6 +184,8 @@ impl ModuleRuntime {
         if let Some(h) = &self.hook {
             h.pulse_heartbeat();
         }
+        crate::tray_minimize::pulse_heartbeat();
+        let _ = crate::tray_minimize::prune_stale_windows();
     }
 
     pub fn notify_rects_dirty(&self) {
@@ -231,6 +245,7 @@ impl ModuleRuntime {
     }
 
     pub fn shutdown_all(&mut self) {
+        let _ = crate::tray_minimize::restore_all();
         if let Some(mut sa) = self.smart_autohide.take() {
             sa.restore_all();
         }
@@ -503,6 +518,15 @@ pub fn describe_modules(cfg: &Config, daemon_running: bool) -> Vec<ModuleStatus>
             "Per-monitor smart taskbar auto-hide when windows maximize or touch the taskbar (0 hooks/load when off)",
             "Умное автоскрытие панели задач по каждому монитору при разворачивании или касании окон (0 нагрузки при выключении)",
         ),
+        m(
+            "minimize_to_tray",
+            ModuleStage::Available,
+            cfg.minimize_to_tray_mode != "off",
+            daemon_running && needs_minimize_to_tray(cfg),
+            &["minimize_to_tray_mode"],
+            "Minimize any window into our ^ tray drawer with 4-tier Explorer + watchdog auto-recovery (0 load when idle/off)",
+            "Сворачивание любых окон в нашу шторку трея ^ с 4-уровневым авто-возвратом через Проводник и сторож (0 нагрузки в покое)",
+        ),
     ]
 }
 
@@ -535,6 +559,7 @@ mod tests {
             flyout_previews: false,
             mini_monitor_mode: "off".to_string(),
             smart_autohide_mode: "off".to_string(),
+            minimize_to_tray_mode: "off".to_string(),
             ..Default::default()
         };
 
@@ -543,6 +568,7 @@ mod tests {
         assert!(!needs_tray_mirror(&cfg));
         assert!(!needs_mini_monitor(&cfg));
         assert!(!needs_smart_autohide(&cfg));
+        assert!(!needs_minimize_to_tray(&cfg));
         assert!(!needs_flyouts(&cfg));
         assert!(!needs_explorer_hook(&cfg));
     }
@@ -554,6 +580,7 @@ mod tests {
             mirror_tray_to_secondary: true,
             mini_monitor_mode: "all".to_string(),
             smart_autohide_mode: "smart".to_string(),
+            minimize_to_tray_mode: "hide".to_string(),
             paused: true,
             ..Default::default()
         };
@@ -563,6 +590,7 @@ mod tests {
         assert!(!needs_tray_mirror(&cfg));
         assert!(!needs_mini_monitor(&cfg));
         assert!(!needs_smart_autohide(&cfg));
+        assert!(!needs_minimize_to_tray(&cfg));
         assert!(!needs_flyouts(&cfg));
         assert!(!needs_explorer_hook(&cfg));
     }

@@ -60,6 +60,15 @@ pub enum TrayOverflowAction {
     Redraw,
     Close,
     Promoted,
+    RestoreHiddenWindow(isize),
+    RestoreAllHidden,
+    HiddenWindowMenu {
+        hwnd: isize,
+        title: String,
+        total_hidden: usize,
+        sx: i32,
+        sy: i32,
+    },
     ContextMenu {
         title: String,
         owner_hwnd: isize,
@@ -70,6 +79,25 @@ pub enum TrayOverflowAction {
         sx: i32,
         sy: i32,
     },
+}
+
+#[derive(Debug)]
+pub struct HiddenTrayEntry {
+    pub hwnd: isize,
+    pub title: String,
+    pub exe_path: String,
+    pub hicon: HICON,
+}
+
+impl Drop for HiddenTrayEntry {
+    fn drop(&mut self) {
+        if !self.hicon.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(self.hicon);
+            }
+            self.hicon = HICON::default();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -98,20 +126,53 @@ impl Drop for OverflowIcon {
     }
 }
 
+const HIDDEN_HEADER_H: i32 = 26;
+const HIDDEN_SEP_GAP: i32 = 12;
+
 pub struct TrayOverflowState {
     pub icons: Vec<OverflowIcon>,
+    pub hidden_windows: Vec<HiddenTrayEntry>,
     pub hover_idx: Option<usize>,
+    pub hover_hidden_idx: Option<usize>,
+    pub hover_restore_all: bool,
     pub drag_idx: Option<usize>,
     pub drag_start_sx: i32,
     pub drag_start_sy: i32,
     pub drag_active: bool,
 }
 
+fn load_hidden_entries(mut prev: Option<&mut HashMap<isize, HICON>>) -> Vec<HiddenTrayEntry> {
+    let list = crate::tray_minimize::list_hidden_windows();
+    let mut out = Vec::with_capacity(list.len());
+    for info in list {
+        let hicon = prev
+            .as_deref_mut()
+            .and_then(|m| m.remove(&info.hwnd))
+            .filter(|h| !h.is_invalid())
+            .unwrap_or_else(|| {
+                crate::tray_minimize::extract_window_icon_copy(
+                    HWND(info.hwnd as *mut c_void),
+                    &info.exe_path,
+                )
+            });
+        out.push(HiddenTrayEntry {
+            hwnd: info.hwnd,
+            title: info.title,
+            exe_path: info.exe_path,
+            hicon,
+        });
+    }
+    out
+}
+
 impl TrayOverflowState {
     pub fn refresh_new() -> Self {
         Self {
             icons: read_overflow_icons(None),
+            hidden_windows: load_hidden_entries(None),
             hover_idx: None,
+            hover_hidden_idx: None,
+            hover_restore_all: false,
             drag_idx: None,
             drag_start_sx: 0,
             drag_start_sy: 0,
@@ -125,12 +186,24 @@ impl TrayOverflowState {
             .iter()
             .map(|ic| (ic.owner_hwnd.0 as isize, ic.uid, ic.raw_hicon, ic.tooltip.clone()))
             .collect();
+        let old_hidden_sig: Vec<(isize, String)> = self
+            .hidden_windows
+            .iter()
+            .map(|h| (h.hwnd, h.title.clone()))
+            .collect();
 
         let mut prev_map: HashMap<(isize, u32), (u64, HICON)> =
             HashMap::with_capacity(self.icons.len());
         for ic in &mut self.icons {
             let owned = std::mem::take(&mut ic.hicon);
             prev_map.insert((ic.owner_hwnd.0 as isize, ic.uid), (ic.raw_hicon, owned));
+        }
+
+        let mut prev_hidden_icons: HashMap<isize, HICON> =
+            HashMap::with_capacity(self.hidden_windows.len());
+        for h in &mut self.hidden_windows {
+            let owned = std::mem::take(&mut h.hicon);
+            prev_hidden_icons.insert(h.hwnd, owned);
         }
 
         let fresh = read_overflow_icons(Some(&mut prev_map));
@@ -142,16 +215,38 @@ impl TrayOverflowState {
             }
         }
 
+        let fresh_hidden = load_hidden_entries(Some(&mut prev_hidden_icons));
+        for (_, h) in prev_hidden_icons {
+            if !h.is_invalid() {
+                unsafe {
+                    let _ = DestroyIcon(h);
+                }
+            }
+        }
+
         let new_sig: Vec<(isize, u32, u64, String)> = fresh
             .iter()
             .map(|ic| (ic.owner_hwnd.0 as isize, ic.uid, ic.raw_hicon, ic.tooltip.clone()))
             .collect();
-        let changed = old_sig != new_sig;
+        let new_hidden_sig: Vec<(isize, String)> = fresh_hidden
+            .iter()
+            .map(|h| (h.hwnd, h.title.clone()))
+            .collect();
+        let changed = old_sig != new_sig || old_hidden_sig != new_hidden_sig;
         self.icons = fresh;
+        self.hidden_windows = fresh_hidden;
         if let Some(hi) = self.hover_idx
             && hi >= self.icons.len()
         {
             self.hover_idx = None;
+        }
+        if let Some(hhi) = self.hover_hidden_idx
+            && hhi >= self.hidden_windows.len()
+        {
+            self.hover_hidden_idx = None;
+        }
+        if self.hidden_windows.is_empty() {
+            self.hover_restore_all = false;
         }
         if let Some(di) = self.drag_idx
             && di >= self.icons.len()
@@ -169,26 +264,69 @@ impl TrayOverflowState {
                 batch.push((icon.exe_path.clone(), 22));
             }
         }
+        for hw in &self.hidden_windows {
+            if hw.hicon.is_invalid() && !hw.exe_path.is_empty() {
+                batch.push((hw.exe_path.clone(), 22));
+            }
+        }
         if !batch.is_empty() {
             r.prewarm_icons(batch);
         }
     }
 
+    fn layout_metrics(&self) -> (i32, i32, i32, i32) {
+        let native_count = self.icons.len() as i32;
+        let hidden_count = self.hidden_windows.len() as i32;
+        let max_section = native_count.max(hidden_count).max(1);
+        let cols = if hidden_count > 0 {
+            max_section.clamp(3, COLS)
+        } else {
+            max_section.clamp(2, COLS)
+        };
+        let native_rows = if native_count > 0 {
+            (native_count + cols - 1) / cols
+        } else {
+            0
+        };
+        let hidden_rows = if hidden_count > 0 {
+            (hidden_count + cols - 1) / cols
+        } else {
+            0
+        };
+        let hidden_header_y = if native_rows > 0 {
+            PAD + native_rows * TILE_SIZE + (native_rows - 1).max(0) * TILE_GAP + HIDDEN_SEP_GAP
+        } else {
+            PAD
+        };
+        (cols, native_rows, hidden_rows, hidden_header_y)
+    }
+
+    fn restore_all_pill_rect(&self, w: i32, header_y: i32) -> (i32, i32, i32, i32) {
+        let pill_w = 78;
+        let pill_h = 20;
+        (w - PAD - pill_w, header_y + 1, pill_w, pill_h)
+    }
+
     pub fn desired_size(&self) -> (i32, i32) {
-        let count = self.icons.len().max(1) as i32;
-        let cols = count.clamp(2, COLS);
-        let rows = (count + cols - 1) / cols;
+        let (cols, native_rows, hidden_rows, hidden_header_y) = self.layout_metrics();
         let w = PAD * 2 + cols * TILE_SIZE + (cols - 1).max(0) * TILE_GAP;
-        let h = PAD * 2 + rows * TILE_SIZE + (rows - 1).max(0) * TILE_GAP + FOOTER_H;
-        (w.max(204), h.clamp(100, 420))
+        let content_h = if hidden_rows > 0 {
+            let tiles_y = hidden_header_y + HIDDEN_HEADER_H;
+            tiles_y + hidden_rows * TILE_SIZE + (hidden_rows - 1).max(0) * TILE_GAP + PAD + FOOTER_H
+        } else {
+            let rows = native_rows.max(1);
+            PAD * 2 + rows * TILE_SIZE + (rows - 1).max(0) * TILE_GAP + FOOTER_H
+        };
+        let min_w = if hidden_rows > 0 { 228 } else { 204 };
+        (w.max(min_w), content_h.clamp(100, 520))
     }
 
     pub fn render(&self, r: &mut FlyoutRenderer, cfg: &Config, w: i32, h: i32) {
         let pal = r.palette(cfg);
         let ru = cfg.ui_lang == "ru";
-        let cols = (self.icons.len().max(1) as i32).clamp(2, COLS);
+        let (cols, native_rows, hidden_rows, hidden_header_y) = self.layout_metrics();
 
-        if self.icons.is_empty() {
+        if self.icons.is_empty() && self.hidden_windows.is_empty() {
             r.draw_text(
                 if ru { "Нет скрытых значков" } else { "No hidden icons" },
                 12.0,
@@ -253,12 +391,132 @@ impl TrayOverflowState {
             }
         }
 
+        if hidden_rows > 0 {
+            if native_rows > 0 {
+                let sep_y = (hidden_header_y - HIDDEN_SEP_GAP / 2) as f32;
+                r.draw_line(
+                    PAD as f32,
+                    sep_y,
+                    (w - PAD) as f32,
+                    sep_y,
+                    1.0,
+                    pal.border,
+                );
+            }
+            let (px, py, pw, ph) = self.restore_all_pill_rect(w, hidden_header_y);
+            r.draw_text(
+                if ru { "Свёрнутые окна" } else { "Minimized windows" },
+                PAD as f32,
+                hidden_header_y as f32,
+                (px - PAD - 6).max(60) as f32,
+                22.0,
+                FontKind::Xs,
+                TextAlign::Left,
+                pal.muted,
+            );
+            let pill_bg = if self.hover_restore_all {
+                pal.accent_soft
+            } else {
+                pal.card_bg
+            };
+            r.fill_rounded_rect(px as f32, py as f32, pw as f32, ph as f32, 7.0, pill_bg);
+            r.stroke_rounded_rect(
+                px as f32,
+                py as f32,
+                pw as f32,
+                ph as f32,
+                7.0,
+                1.0,
+                if self.hover_restore_all {
+                    pal.accent
+                } else {
+                    pal.border
+                },
+            );
+            r.draw_text(
+                if ru { "Вернуть все" } else { "Restore all" },
+                px as f32,
+                py as f32,
+                pw as f32,
+                ph as f32,
+                FontKind::Xs,
+                TextAlign::Center,
+                if self.hover_restore_all {
+                    pal.accent
+                } else {
+                    pal.text
+                },
+            );
+
+            let tiles_y = hidden_header_y + HIDDEN_HEADER_H;
+            for (i, hw) in self.hidden_windows.iter().enumerate() {
+                let col = (i as i32) % cols;
+                let row = (i as i32) / cols;
+                let tx = (PAD + col * (TILE_SIZE + TILE_GAP)) as f32;
+                let ty = (tiles_y + row * (TILE_SIZE + TILE_GAP)) as f32;
+                let hov = self.hover_hidden_idx == Some(i);
+                let tile_bg = if hov {
+                    pal.card_hover
+                } else if pal.text.r < 0.5 {
+                    crate::flyout_canvas::RgbaF::rgb(18, 28, 46, 0.08)
+                } else {
+                    pal.card_bg
+                };
+                r.fill_rounded_rect(tx, ty, TILE_SIZE as f32, TILE_SIZE as f32, 12.0, tile_bg);
+                r.stroke_rounded_rect(
+                    tx,
+                    ty,
+                    TILE_SIZE as f32,
+                    TILE_SIZE as f32,
+                    12.0,
+                    1.0,
+                    if hov { pal.accent } else { pal.border },
+                );
+
+                let icon_box = 22.0f32;
+                let icon_off = (TILE_SIZE as f32 - icon_box) * 0.5;
+                let drew = if !hw.hicon.is_invalid() {
+                    r.draw_hicon(hw.hicon, tx + icon_off, ty + icon_off, icon_box)
+                } else {
+                    false
+                };
+                if !drew && !hw.exe_path.is_empty() {
+                    let _ = r.draw_file_icon(&hw.exe_path, tx + icon_off, ty + icon_off, icon_box);
+                } else if !drew {
+                    let initial = hw.title.chars().next().unwrap_or('•').to_string();
+                    r.draw_text(
+                        &initial,
+                        tx,
+                        ty,
+                        TILE_SIZE as f32,
+                        TILE_SIZE as f32,
+                        FontKind::BodyBold,
+                        TextAlign::Center,
+                        pal.text,
+                    );
+                }
+                // Subtle accent corner dot visually marks a minimized window vs native tray icons.
+                r.fill_circle(tx + TILE_SIZE as f32 - 7.5, ty + 7.5, 2.5, pal.accent);
+            }
+        }
+
         let tip = if self.drag_active {
             Some(if ru {
                 "Отпустите над панелью задач, чтобы закрепить в трее"
             } else {
                 "Drop on taskbar to pin to tray"
             })
+        } else if self.hover_restore_all {
+            Some(if ru {
+                "Вернуть все свёрнутые окна на панель задач"
+            } else {
+                "Restore all minimized windows to taskbar"
+            })
+        } else if let Some(hhi) = self.hover_hidden_idx {
+            self.hidden_windows
+                .get(hhi)
+                .map(|hw| hw.title.as_str())
+                .filter(|t| !t.is_empty())
         } else {
             self.hover_idx
                 .and_then(|i| self.icons.get(i))
@@ -287,7 +545,9 @@ impl TrayOverflowState {
                 return true;
             }
         }
-        let cols = (self.icons.len().max(1) as i32).clamp(2, COLS);
+        let (cols, _native_rows, hidden_rows, hidden_header_y) = self.layout_metrics();
+        let (w, _) = self.desired_size();
+
         let mut found = None;
         for i in 0..self.icons.len() {
             let col = (i as i32) % cols;
@@ -299,8 +559,34 @@ impl TrayOverflowState {
                 break;
             }
         }
-        let changed = found != self.hover_idx;
+
+        let mut found_hidden = None;
+        let mut found_restore_all = false;
+        if hidden_rows > 0 {
+            let (px, py, pw, ph) = self.restore_all_pill_rect(w, hidden_header_y);
+            if lx >= px && lx <= px + pw && ly >= py && ly <= py + ph {
+                found_restore_all = true;
+            } else {
+                let tiles_y = hidden_header_y + HIDDEN_HEADER_H;
+                for i in 0..self.hidden_windows.len() {
+                    let col = (i as i32) % cols;
+                    let row = (i as i32) / cols;
+                    let tx = PAD + col * (TILE_SIZE + TILE_GAP);
+                    let ty = tiles_y + row * (TILE_SIZE + TILE_GAP);
+                    if lx >= tx && lx <= tx + TILE_SIZE && ly >= ty && ly <= ty + TILE_SIZE {
+                        found_hidden = Some(i);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let changed = found != self.hover_idx
+            || found_hidden != self.hover_hidden_idx
+            || found_restore_all != self.hover_restore_all;
         self.hover_idx = found;
+        self.hover_hidden_idx = found_hidden;
+        self.hover_restore_all = found_restore_all;
         changed
     }
 
@@ -316,6 +602,23 @@ impl TrayOverflowState {
         shift: bool,
     ) -> TrayOverflowAction {
         self.on_mouse_move(lx, ly, screen_x, screen_y);
+        if self.hover_restore_all && !right {
+            return TrayOverflowAction::RestoreAllHidden;
+        }
+        if let Some(hhi) = self.hover_hidden_idx
+            && let Some(hw) = self.hidden_windows.get(hhi)
+        {
+            if right {
+                return TrayOverflowAction::HiddenWindowMenu {
+                    hwnd: hw.hwnd,
+                    title: hw.title.clone(),
+                    total_hidden: self.hidden_windows.len(),
+                    sx: screen_x,
+                    sy: screen_y,
+                };
+            }
+            return TrayOverflowAction::RestoreHiddenWindow(hw.hwnd);
+        }
         let Some(i) = self.hover_idx else {
             return TrayOverflowAction::None;
         };

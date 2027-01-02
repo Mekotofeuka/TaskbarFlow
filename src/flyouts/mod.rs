@@ -621,6 +621,13 @@ enum ContextMenuRequest {
         sx: i32,
         sy: i32,
     },
+    HiddenWindow {
+        hwnd: isize,
+        title: String,
+        total_hidden: usize,
+        sx: i32,
+        sy: i32,
+    },
 }
 
 struct ReadyJumpListMenu {
@@ -2841,6 +2848,22 @@ impl UiThreadState {
                 );
                 self.open_context_menu_state(menu, sx, sy)
             }
+            ContextMenuRequest::HiddenWindow {
+                hwnd,
+                title,
+                total_hidden,
+                sx,
+                sy,
+            } => {
+                let menu = context_menu::build_hidden_window_menu(
+                    hwnd,
+                    &title,
+                    total_hidden,
+                    ru,
+                    &self.renderer,
+                );
+                self.open_context_menu_state(menu, sx, sy)
+            }
             ContextMenuRequest::AppButton { label, sx, sy } => {
                 let menu_gen = self.shared.context_menu_gen.fetch_add(1, Ordering::AcqRel) + 1;
                 let shared = Arc::clone(&self.shared);
@@ -2896,10 +2919,12 @@ impl UiThreadState {
         {
             return DeferredWinOps::default();
         }
-        let ru = self.cfg().ui_lang == "ru";
+        let cfg = self.cfg();
+        let ru = cfg.ui_lang == "ru";
         let menu = context_menu::build_app_jump_list_menu(
             ready.jl,
             ready.running_hwnds,
+            &cfg.minimize_to_tray_mode,
             ru,
             &self.renderer,
         );
@@ -5095,6 +5120,35 @@ unsafe extern "system" fn flyout_wnd_proc(
                                 st.shared.request_rects_refresh();
                                 return st.close_flyout();
                             }
+                            TrayOverflowAction::RestoreHiddenWindow(target_hwnd) => {
+                                let _ = crate::tray_minimize::restore_window(HWND(
+                                    target_hwnd as *mut c_void,
+                                ));
+                                st.shared.request_rects_refresh();
+                                return st.close_flyout();
+                            }
+                            TrayOverflowAction::RestoreAllHidden => {
+                                let _ = crate::tray_minimize::restore_all();
+                                st.shared.request_rects_refresh();
+                                return st.close_flyout();
+                            }
+                            TrayOverflowAction::HiddenWindowMenu {
+                                hwnd: target_hwnd,
+                                title,
+                                total_hidden,
+                                sx,
+                                sy,
+                            } => {
+                                return st.handle_context_menu_request(
+                                    ContextMenuRequest::HiddenWindow {
+                                        hwnd: target_hwnd,
+                                        title,
+                                        total_hidden,
+                                        sx,
+                                        sy,
+                                    },
+                                );
+                            }
                             TrayOverflowAction::ContextMenu {
                                 title,
                                 owner_hwnd,
@@ -5902,7 +5956,12 @@ unsafe extern "system" fn preview_wnd_proc(
                 let item = st.preview.items.get(idx)?;
                 let sx = st.preview.window_rect.left + x;
                 let sy = st.preview.window_rect.top + y;
-                let ru = st.cfg().ui_lang == "ru";
+                let cfg = st.cfg();
+                let ru = cfg.ui_lang == "ru";
+                let allow_tray = crate::tray_minimize::MinimizeToTrayMode::from_str(
+                    &cfg.minimize_to_tray_mode,
+                )
+                .is_enabled();
                 Some((
                     Arc::clone(&st.shared),
                     idx,
@@ -5910,13 +5969,22 @@ unsafe extern "system" fn preview_wnd_proc(
                     st.preview.items.len(),
                     sx,
                     sy,
+                    allow_tray,
                     ru,
                 ))
             })
             .flatten();
-            if let Some((shared, idx, target_hwnd, group_count, sx, sy, ru)) = ctx {
+            if let Some((shared, idx, target_hwnd, group_count, sx, sy, allow_tray, ru)) = ctx {
                 shared.preview_menu_open.store(true, Ordering::Release);
-                let action = previews::show_card_context_menu(hwnd, sx, sy, target_hwnd, group_count, ru);
+                let action = previews::show_card_context_menu(
+                    hwnd,
+                    sx,
+                    sy,
+                    target_hwnd,
+                    group_count,
+                    allow_tray,
+                    ru,
+                );
                 shared.preview_menu_open.store(false, Ordering::Release);
                 let ops = with_ui(|st| match action {
                     PreviewMenuAction::None => DeferredWinOps::default(),
@@ -5928,6 +5996,15 @@ unsafe extern "system" fn preview_wnd_proc(
                     PreviewMenuAction::Minimize => {
                         previews::minimize_target_window(target_hwnd);
                         st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+                        st.close_preview()
+                    }
+                    PreviewMenuAction::MinimizeToTray => {
+                        let mode = crate::tray_minimize::MinimizeToTrayMode::from_str(
+                            &st.cfg().minimize_to_tray_mode,
+                        );
+                        let _ = crate::tray_minimize::hide_window(target_hwnd, mode);
+                        st.shared.last_taskbar_click_ms.store(mono_ms(), Ordering::Release);
+                        st.shared.request_rects_refresh();
                         st.close_preview()
                     }
                     PreviewMenuAction::Maximize => {

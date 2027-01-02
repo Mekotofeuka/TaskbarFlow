@@ -146,6 +146,7 @@ pub struct Config {
     pub mini_monitor_show_ram: bool,
 
     pub smart_autohide_mode: String,
+    pub minimize_to_tray_mode: String,
 }
 
 impl Default for Config {
@@ -233,6 +234,7 @@ impl Default for Config {
             mini_monitor_show_ram: true,
 
             smart_autohide_mode: "off".to_string(),
+            minimize_to_tray_mode: "hide".to_string(),
         }
     }
 }
@@ -317,6 +319,12 @@ impl Config {
             "off" | "smart" | "maximized"
         ) {
             self.smart_autohide_mode = "off".to_string();
+        }
+        if !matches!(
+            self.minimize_to_tray_mode.as_str(),
+            "off" | "hide" | "keep_alt_tab"
+        ) {
+            self.minimize_to_tray_mode = "hide".to_string();
         }
         if self.mini_monitor_mode != "off"
             && !self.mini_monitor_show_net

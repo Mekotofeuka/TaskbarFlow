@@ -47,7 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_COPYDATA,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
     WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
@@ -106,6 +107,8 @@ pub enum IpcRequest {
     SetAutostart { enabled: bool, delay_sec: u32 },
     OpenFlyout { kind: String },
     SetKeepAwake { spec: String },
+    MinimizeWindow { hwnd: isize },
+    RestoreHidden { hwnd: Option<isize> },
 }
 
 pub fn telemetry_file_path() -> PathBuf {
@@ -251,6 +254,8 @@ pub fn run_daemon(
     if let Ok(mut h) = ctx.daemon_hwnd.write() {
         *h = hwnd.0 as usize;
     }
+    crate::tray_minimize::set_daemon_ipc_hwnd(hwnd);
+    let _ = crate::tray_minimize::recover_orphaned_windows_on_startup();
 
     // Kernel-level zero-polling watcher for external edits to `config.toml` (CLI / AI / text editor).
     let config_watcher = spawn_config_watcher(ctx.config_path.clone(), hwnd);
@@ -302,6 +307,7 @@ pub fn run_daemon(
         let _ = WTSUnRegisterSessionNotification(hwnd);
         remove_tray_icon(hwnd, &ctx);
         remove_displays_tray_icon(hwnd, &ctx);
+        let _ = crate::tray_minimize::restore_all();
         crate::flyouts::brightness::shutdown_all();
         let _ = DestroyWindow(hwnd);
     }
@@ -1133,7 +1139,18 @@ unsafe extern "system" fn daemon_wndproc(
                 }
                 return LRESULT(0);
             }
+            WM_QUERYENDSESSION => {
+                let _ = crate::tray_minimize::restore_all();
+                return LRESULT(1);
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    let _ = crate::tray_minimize::restore_all();
+                }
+                return LRESULT(0);
+            }
             WM_DESTROY => {
+                let _ = crate::tray_minimize::restore_all();
                 // SAFETY: Terminates the daemon message loop cleanly.
                 unsafe { PostQuitMessage(0) };
                 return LRESULT(0);
@@ -1315,6 +1332,26 @@ fn handle_ipc(hwnd: HWND, ctx: &DaemonCtx, req: IpcRequest) {
                 crate::flyouts::brightness::set_keep_awake(mode, secs);
             }
         }
+        IpcRequest::MinimizeWindow { hwnd } => {
+            let mode_str = ctx
+                .config
+                .read()
+                .map(|c| c.minimize_to_tray_mode.clone())
+                .unwrap_or_else(|_| "hide".to_string());
+            let mode = crate::tray_minimize::MinimizeToTrayMode::from_str(&mode_str);
+            let _ = crate::tray_minimize::hide_window(
+                HWND(hwnd as *mut std::ffi::c_void),
+                mode,
+            );
+        }
+        IpcRequest::RestoreHidden { hwnd } => match hwnd {
+            Some(raw) => {
+                let _ = crate::tray_minimize::restore_window(HWND(raw as *mut std::ffi::c_void));
+            }
+            None => {
+                let _ = crate::tray_minimize::restore_all();
+            }
+        },
     }
 }
 

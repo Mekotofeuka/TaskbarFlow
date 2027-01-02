@@ -15,6 +15,7 @@ mod modules;
 mod os_compat;
 mod scheduler;
 mod smart_autohide;
+mod tray_minimize;
 mod tray_mirror;
 mod ui;
 mod win32_api;
@@ -41,11 +42,23 @@ fn install_panic_hook() {
             }
         }
         flyouts::emergency_unhook_all();
+        tray_minimize::emergency_restore_all_from_shm();
         win32_api::emergency_restore_taskbars();
     }));
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--tray-watchdog") {
+        let pid = args.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let ipc_hwnd = args
+            .get(2)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0) as isize;
+        tray_minimize::run_watchdog_main(pid, ipc_hwnd);
+        return;
+    }
+
     install_panic_hook();
 
     // SAFETY: Set Per-Monitor V2 DPI awareness and prevent ghosting before any window creation.
@@ -54,7 +67,6 @@ fn main() {
     }
     win32_api::disable_ghosting();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let config_path = Config::config_path();
 
     if let Some(exit_code) = cli::try_handle_cli(&args, &config_path) {

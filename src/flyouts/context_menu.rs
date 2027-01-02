@@ -33,6 +33,10 @@ pub enum ContextMenuAction {
     LaunchExe { target: String, args: Option<String> },
     LaunchJumpItem(JumpListEntry),
     ToggleTaskbarPin { exe_path: String, pinned_lnk: Option<String> },
+    MinimizeToTray { hwnds: Vec<isize>, mode: String },
+    RestoreHiddenWindow(isize),
+    CloseHiddenWindow(isize),
+    RestoreAllHidden,
     CloseWindows(Vec<isize>),
     CascadeWindows,
     TileWindowsHorizontal,
@@ -109,6 +113,7 @@ pub enum MenuGlyph {
     Spark,
     Sun,
     Moon,
+    TrayHide,
 }
 
 pub struct ContextMenuState {
@@ -741,6 +746,7 @@ pub fn build_clock_menu(ru: bool, r: &FlyoutRenderer) -> ContextMenuState {
 pub fn build_app_jump_list_menu(
     jl: AppJumpList,
     running_hwnds: Vec<isize>,
+    minimize_mode: &str,
     ru: bool,
     r: &FlyoutRenderer,
 ) -> ContextMenuState {
@@ -826,6 +832,31 @@ pub fn build_app_jump_list_menu(
     }
 
     if !running_hwnds.is_empty() {
+        let m_mode = crate::tray_minimize::MinimizeToTrayMode::from_str(minimize_mode);
+        if m_mode.is_enabled() {
+            let tray_label = if running_hwnds.len() > 1 {
+                if ru {
+                    format!("Свернуть все в трей ({})", running_hwnds.len())
+                } else {
+                    format!("Minimize all to tray ({})", running_hwnds.len())
+                }
+            } else if ru {
+                "Свернуть в трей".to_string()
+            } else {
+                "Minimize to tray".to_string()
+            };
+            rows.push(ContextMenuRow::Item {
+                label: tray_label,
+                icon_path: None,
+                glyph: Some(MenuGlyph::TrayHide),
+                checked: None,
+                danger: false,
+                action: ContextMenuAction::MinimizeToTray {
+                    hwnds: running_hwnds.clone(),
+                    mode: m_mode.as_str().to_string(),
+                },
+            });
+        }
         let close_label = if running_hwnds.len() > 1 {
             if ru {
                 format!("Закрыть все окна ({})", running_hwnds.len())
@@ -847,6 +878,53 @@ pub fn build_app_jump_list_menu(
         });
     }
 
+    ContextMenuState::from_rows(rows, r)
+}
+
+/// Builds a Liquid Glass context menu for a window minimized into our `^` tray drawer.
+pub fn build_hidden_window_menu(
+    hwnd: isize,
+    title: &str,
+    total_hidden: usize,
+    ru: bool,
+    r: &FlyoutRenderer,
+) -> ContextMenuState {
+    let mut rows = Vec::new();
+    let clean = title.trim();
+    if !clean.is_empty() {
+        rows.push(ContextMenuRow::Header(clean.to_string()));
+    }
+    rows.push(ContextMenuRow::Item {
+        label: if ru { "Восстановить окно" } else { "Restore window" }.into(),
+        icon_path: None,
+        glyph: Some(MenuGlyph::Windows),
+        checked: None,
+        danger: false,
+        action: ContextMenuAction::RestoreHiddenWindow(hwnd),
+    });
+    if total_hidden > 1 {
+        rows.push(ContextMenuRow::Item {
+            label: if ru {
+                format!("Вернуть все окна ({total_hidden})")
+            } else {
+                format!("Restore all windows ({total_hidden})")
+            },
+            icon_path: None,
+            glyph: Some(MenuGlyph::Eye),
+            checked: None,
+            danger: false,
+            action: ContextMenuAction::RestoreAllHidden,
+        });
+    }
+    rows.push(ContextMenuRow::Separator);
+    rows.push(ContextMenuRow::Item {
+        label: if ru { "Закрыть окно" } else { "Close window" }.into(),
+        icon_path: None,
+        glyph: Some(MenuGlyph::Close),
+        checked: None,
+        danger: true,
+        action: ContextMenuAction::CloseHiddenWindow(hwnd),
+    });
     ContextMenuState::from_rows(rows, r)
 }
 
@@ -945,6 +1023,23 @@ pub fn execute_context_action(action: ContextMenuAction) {
             pinned_lnk,
         } => {
             jump_list::toggle_taskbar_pin(&exe_path, pinned_lnk.as_deref());
+        }
+        ContextMenuAction::MinimizeToTray { hwnds, mode } => {
+            let parsed = crate::tray_minimize::MinimizeToTrayMode::from_str(&mode);
+            let list: Vec<HWND> = hwnds
+                .into_iter()
+                .map(|raw| HWND(raw as *mut std::ffi::c_void))
+                .collect();
+            let _ = crate::tray_minimize::hide_windows(&list, parsed);
+        }
+        ContextMenuAction::RestoreHiddenWindow(raw) => {
+            let _ = crate::tray_minimize::restore_window(HWND(raw as *mut std::ffi::c_void));
+        }
+        ContextMenuAction::CloseHiddenWindow(raw) => {
+            let _ = crate::tray_minimize::close_hidden_window(HWND(raw as *mut std::ffi::c_void));
+        }
+        ContextMenuAction::RestoreAllHidden => {
+            let _ = crate::tray_minimize::restore_all();
         }
         ContextMenuAction::CloseWindows(hwnds) => {
             for raw in hwnds {
@@ -1286,6 +1381,15 @@ fn draw_menu_glyph(r: &FlyoutRenderer, cx: f32, cy: f32, g: MenuGlyph, c: RgbaF)
         }
         MenuGlyph::Moon => {
             r.fill_crescent_moon(cx, cy, 5.2, c);
+        }
+        MenuGlyph::TrayHide => {
+            // Downward arrow pointing into a tray U-bracket.
+            r.draw_line(cx, cy - 5.2, cx, cy + 1.4, 1.4, c);
+            r.draw_line(cx - 2.8, cy - 1.4, cx, cy + 1.6, 1.3, c);
+            r.draw_line(cx + 2.8, cy - 1.4, cx, cy + 1.6, 1.3, c);
+            r.draw_line(cx - 5.4, cy + 1.8, cx - 5.4, cy + 5.0, 1.3, c);
+            r.draw_line(cx - 5.4, cy + 5.0, cx + 5.4, cy + 5.0, 1.3, c);
+            r.draw_line(cx + 5.4, cy + 1.8, cx + 5.4, cy + 5.0, 1.3, c);
         }
     }
 }
